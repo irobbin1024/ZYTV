@@ -58,7 +58,7 @@ for i in $(seq 1 30); do
   fi
   sleep 1
 done
-[ "$STATE" = "device" ] || die "连不上 $IP（状态：${STATE:-无}）。检查：电视和 Mac 同一网段、电视已开「网络调试」、IP 没写错"
+[ "$STATE" = "device" ] || die "连不上 ${IP}（状态：${STATE:-无}）。检查：电视和 Mac 同一网段、电视已开「网络调试」、IP 没写错"
 echo "    已连接：$("$ADB" -s "$IP" shell getprop ro.product.model | tr -d '\r') · Android $("$ADB" -s "$IP" shell getprop ro.build.version.release | tr -d '\r')"
 
 if [ "$BUILD" = 1 ]; then
@@ -66,7 +66,7 @@ if [ "$BUILD" = 1 ]; then
   ./gradlew :app:assembleDebug ${FLAVOR_ARGS[@]+"${FLAVOR_ARGS[@]}"} --console=plain
 fi
 APK="app/build/outputs/apk/debug/app-debug.apk"
-[ -f "$APK" ] || die "没找到 $APK，先编译"
+[ -f "$APK" ] || die "没找到 ${APK}，先编译"
 
 say "安装 ZYTV（$(du -h "$APK" | cut -f1)）"
 if ! "$ADB" -s "$IP" install -r "$APK"; then

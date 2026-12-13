@@ -62,7 +62,7 @@ if [ -z "$JAVA_HOME_FOUND" ]; then
 fi
 export JAVA_HOME="$JAVA_HOME_FOUND"
 export PATH="$JAVA_HOME/bin:$PATH"
-ok "JAVA_HOME=$JAVA_HOME（Java $(java_major "$JAVA_HOME")）"
+ok "JAVA_HOME=${JAVA_HOME}（Java $(java_major "$JAVA_HOME")）"
 
 # ---------------------------------------------------------------- 2. Android SDK
 say "2/5 检查 Android SDK"
@@ -138,7 +138,7 @@ beforeSettings { settings ->
 EOF
     ok "已写入 $INIT"
   else
-    ok "已有 $INIT，不覆盖"
+    ok "已有 ${INIT}，不覆盖"
   fi
 fi
 
@@ -149,7 +149,7 @@ if [ "$DO_BUILD" = 1 ]; then
   ./gradlew :app:assembleDebug --console=plain
   APK="app/build/outputs/apk/debug/app-debug.apk"
   if [ -f "$APK" ]; then
-    ok "编译成功：$ROOT/$APK（$(du -h "$APK" | cut -f1)）"
+    ok "编译成功：$ROOT/${APK}（$(du -h "$APK" | cut -f1)）"
   fi
 else
   say "5/5 已跳过试编译"
