@@ -411,7 +411,11 @@ class MainActivity : Activity() {
             setPadding(0, dp(6), 0, dp(10))
         }
 
-    private fun field(hint: String, value: String = "", password: Boolean = false): EditText =
+    /**
+     * @param autoIme 聚焦就弹输入法。搜索页传 false：电视输入法一弹就是全屏，
+     *                会把整页（包括手机扫码的二维码）盖住；改成按 OK 才弹。
+     */
+    private fun field(hint: String, value: String = "", password: Boolean = false, autoIme: Boolean = true): EditText =
         NoScrollEditText(this).apply {
             // 我们的焦点框会替换掉系统输入框背景，连带丢掉它自带的内边距 ——
             // 不显式给高度和内边距的话，输入框会塌成一条细线（真机已复现）
@@ -454,7 +458,7 @@ class MainActivity : Activity() {
                 focusScale = 1f,
                 radiusDp = Ui.R_CARD,
                 onFocusChanged = { hasFocus ->
-                    if (hasFocus) {
+                    if (hasFocus && autoIme) {
                         postDelayed({
                             (getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager)
                                 ?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
@@ -2945,7 +2949,7 @@ class MainActivity : Activity() {
         header.addView(chip(if (enabledSources == 0) "片源未配置" else "片源 $enabledSources 个") { showSources() })
         col.addView(header)
 
-        val keywordField = field("输入片名，或用手机扫右边的二维码输入", searchDraft)
+        val keywordField = field("按 OK 用遥控器输入，或用手机扫右边的二维码", searchDraft, autoIme = false)
         searchField = keywordField
         // 热门搜索是异步加载的，加载完可能重建这一页；草稿要留住
         keywordField.addTextChangedListener(object : android.text.TextWatcher {
@@ -2955,7 +2959,10 @@ class MainActivity : Activity() {
             }
             override fun afterTextChanged(s: android.text.Editable?) = Unit
         })
-        keywordField.imeOptions = EditorInfo.IME_ACTION_SEARCH
+        // 不要全屏输入法：横屏下系统默认把输入法铺满整屏（extract 模式），二维码就看不见了。
+        // 关掉以后键盘只占下半屏，右上角的二维码始终露着
+        keywordField.imeOptions = EditorInfo.IME_ACTION_SEARCH or
+            EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
         keywordField.setOnEditorActionListener { _, actionId, _ ->
             if (actionId == EditorInfo.IME_ACTION_SEARCH) {
                 doSearch(keywordField.text.toString())
