@@ -4,7 +4,14 @@ import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** App 本地观看历史条目。完全本地，不与网页版/其它设备同步。 */
+/**
+ * App 本地观看历史条目。完全本地，不与网页版/其它设备同步。
+ *
+ * ZYTV 起历史按「整部剧」记一条（seriesKey），而不是按单集地址：
+ * 「最近播放」里一部剧只出现一次，点开直接接着上次那一集、上次那个位置播，
+ * 并且带着整季的集数列表进播放器 —— 自动下一集、跳片头片尾都能继续生效。
+ * 老版本留下的记录没有 seriesKey，仍按单集地址播放。
+ */
 data class HistoryEntry(
     val title: String,
     val playUrl: String,
@@ -12,7 +19,58 @@ data class HistoryEntry(
     val durationMs: Long,
     val updatedAt: Long,
     val cover: String = "",
-)
+    /** 整部剧的标识（片名 + 来源），空 = 老数据 / 单个地址 */
+    val seriesKey: String = "",
+    val episodeIndex: Int = 0,
+    val episodeCount: Int = 1,
+    val sourceName: String = "",
+    val sourceUrl: String = "",
+    val vodId: String = "",
+) {
+    /** 去重用的身份：有剧集标识就按剧，没有就按地址 */
+    val identity: String get() = seriesKey.ifEmpty { playUrl }
+
+    /** 「第 3 集」这种副标题；单集影片返回空 */
+    val episodeLabel: String get() = if (episodeCount > 1) "第 ${episodeIndex + 1} 集" else ""
+
+    fun toJson(): JSONObject = JSONObject().put("title", title)
+        .put("playUrl", playUrl)
+        .put("positionMs", positionMs)
+        .put("durationMs", durationMs)
+        .put("updatedAt", updatedAt)
+        .put("cover", cover)
+        .put("seriesKey", seriesKey)
+        .put("episodeIndex", episodeIndex)
+        .put("episodeCount", episodeCount)
+        .put("sourceName", sourceName)
+        .put("sourceUrl", sourceUrl)
+        .put("vodId", vodId)
+
+    companion object {
+        fun fromJson(o: JSONObject): HistoryEntry? {
+            val url = o.optString("playUrl", "")
+            if (url.isEmpty()) return null
+            return HistoryEntry(
+                title = o.optString("title", ""),
+                playUrl = url,
+                positionMs = o.optLong("positionMs", 0),
+                durationMs = o.optLong("durationMs", 0),
+                updatedAt = o.optLong("updatedAt", 0),
+                cover = o.optString("cover", ""),
+                seriesKey = o.optString("seriesKey", ""),
+                episodeIndex = o.optInt("episodeIndex", 0),
+                episodeCount = o.optInt("episodeCount", 1),
+                sourceName = o.optString("sourceName", ""),
+                sourceUrl = o.optString("sourceUrl", ""),
+                vodId = o.optString("vodId", ""),
+            )
+        }
+
+        /** 剧集标识：同一部剧换一个来源就是另一份集数列表，所以来源也算进去 */
+        fun seriesKeyOf(title: String, sourceUrl: String): String =
+            if (title.isBlank()) "" else title.trim() + "@" + sourceUrl.trim()
+    }
+}
 
 /** 本地配置：服务器、会话 Cookie、片源列表。全部存在应用私有 SharedPreferences。 */
 class Prefs(ctx: Context) {
@@ -173,66 +231,138 @@ class Prefs(ctx: Context) {
         try {
             val arr = JSONArray(text)
             for (i in 0 until arr.length()) {
-                val o = arr.optJSONObject(i) ?: continue
-                val url = o.optString("playUrl", "")
-                if (url.isEmpty()) continue
-                out.add(
-                    HistoryEntry(
-                        title = o.optString("title", ""),
-                        playUrl = url,
-                        positionMs = o.optLong("positionMs", 0),
-                        durationMs = o.optLong("durationMs", 0),
-                        updatedAt = o.optLong("updatedAt", 0),
-                        cover = o.optString("cover", ""),
-                    ),
-                )
+                arr.optJSONObject(i)?.let { o -> HistoryEntry.fromJson(o)?.let { out.add(it) } }
             }
         } catch (_: Exception) {
         }
         return out
     }
 
-    /** 写入/更新一条历史（按播放地址去重，最近观看排最前，最多 40 条）。 */
-    fun upsertHistory(entry: HistoryEntry) {
-        // 从历史页进入播放时拿不到封面（传的是旧记录里的空值），
-        // 这里保留已有封面，避免"点一次历史，海报就没了"
-        val existing = history().firstOrNull { it.playUrl == entry.playUrl }
-        val merged = if (entry.cover.isEmpty() && existing != null) {
-            entry.copy(cover = existing.cover, title = entry.title.ifEmpty { existing.title })
-        } else {
-            entry
-        }
-        val list = history().filterNot { it.playUrl == merged.playUrl }.toMutableList()
-        list.add(0, merged)
-        while (list.size > 40) list.removeAt(list.size - 1)
+    private fun writeHistory(list: List<HistoryEntry>) {
         val arr = JSONArray()
-        list.forEach { e ->
-            arr.put(
-                JSONObject().put("title", e.title)
-                    .put("playUrl", e.playUrl)
-                    .put("positionMs", e.positionMs)
-                    .put("durationMs", e.durationMs)
-                    .put("updatedAt", e.updatedAt)
-                    .put("cover", e.cover),
-            )
-        }
+        list.forEach { arr.put(it.toJson()) }
         sp.edit().putString("history", arr.toString()).apply()
     }
 
-    fun removeHistory(playUrl: String) {
-        val arr = JSONArray()
-        history().filterNot { it.playUrl == playUrl }.forEach { e ->
-            arr.put(
-                JSONObject().put("title", e.title)
-                    .put("playUrl", e.playUrl)
-                    .put("positionMs", e.positionMs)
-                    .put("durationMs", e.durationMs)
-                    .put("updatedAt", e.updatedAt)
-                    .put("cover", e.cover),
+    /**
+     * 写入/更新一条历史：按剧去重（老数据按地址），最近观看排最前，最多 40 条。
+     * 这个方法播放中每 5 秒调一次，所以集数列表不放这里（见 saveSeriesEpisodes）。
+     */
+    fun upsertHistory(entry: HistoryEntry) {
+        val all = history()
+        // 从历史页进入播放时可能拿不到封面，保留已有封面，避免「点一次历史，海报就没了」
+        val existing = all.firstOrNull { it.identity == entry.identity || it.playUrl == entry.playUrl }
+        val merged = if (existing != null) {
+            entry.copy(
+                cover = entry.cover.ifEmpty { existing.cover },
+                title = entry.title.ifEmpty { existing.title },
+                sourceName = entry.sourceName.ifEmpty { existing.sourceName },
+                sourceUrl = entry.sourceUrl.ifEmpty { existing.sourceUrl },
+                vodId = entry.vodId.ifEmpty { existing.vodId },
             )
+        } else {
+            entry
         }
-        sp.edit().putString("history", arr.toString()).apply()
+        val list = all.filterNot { it.identity == merged.identity || it.playUrl == merged.playUrl }
+            .toMutableList()
+        list.add(0, merged)
+        while (list.size > 40) list.removeAt(list.size - 1)
+        writeHistory(list)
     }
+
+    fun removeHistory(playUrl: String) {
+        writeHistory(history().filterNot { it.playUrl == playUrl || it.identity == playUrl })
+    }
+
+    /* ------------------------------------------------------------- 整季集数 */
+
+    /** 一部剧的完整集数地址：播放器启动时写一次，「最近播放」续播时取出来带进播放器 */
+    fun seriesEpisodes(seriesKey: String): List<String> {
+        if (seriesKey.isEmpty()) return emptyList()
+        val text = sp.getString("eps:" + seriesKey.hashCode(), "") ?: ""
+        if (text.isEmpty()) return emptyList()
+        return try {
+            val arr = JSONArray(text)
+            (0 until arr.length()).map { arr.optString(it, "") }.filter { it.isNotEmpty() }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun saveSeriesEpisodes(seriesKey: String, urls: List<String>) {
+        if (seriesKey.isEmpty() || urls.isEmpty()) return
+        val arr = JSONArray()
+        urls.forEach { arr.put(it) }
+        sp.edit().putString("eps:" + seriesKey.hashCode(), arr.toString()).apply()
+    }
+
+    /* ------------------------------------------------------------- 已看完标记 */
+
+    /**
+     * 看完的集单独打标。原先「看过」靠 progress > 0 判断，可一集放完 progress 会被清零，
+     * 于是看完的集在选集里反而显示成没看过。
+     */
+    fun markWatched(playUrl: String) {
+        if (playUrl.isEmpty()) return
+        sp.edit().putBoolean("done:" + playUrl.hashCode(), true)
+            .remove("pos:" + playUrl.hashCode()).apply()
+    }
+
+    fun isWatched(playUrl: String): Boolean = sp.getBoolean("done:" + playUrl.hashCode(), false)
+
+    /** 选集里「看过」的口径：看完了，或者看到一半 */
+    fun isStarted(playUrl: String): Boolean = isWatched(playUrl) || progressOf(playUrl) > 0
+
+    /* ------------------------------------------------------------- 跳过片头片尾 */
+
+    /** 总开关：关掉后任何剧都不跳 */
+    var skipIntroOutro: Boolean
+        get() = sp.getBoolean("skip_enabled", true)
+        set(v) = sp.edit().putBoolean("skip_enabled", v).apply()
+
+    /** 全局默认片头 / 片尾时长（秒），没有单独设置的剧用它；0 = 不跳 */
+    var defaultIntroSec: Int
+        get() = sp.getInt("skip_intro_default", 0)
+        set(v) = sp.edit().putInt("skip_intro_default", v).apply()
+
+    var defaultOutroSec: Int
+        get() = sp.getInt("skip_outro_default", 0)
+        set(v) = sp.edit().putInt("skip_outro_default", v).apply()
+
+    /**
+     * 某部剧的片头 / 片尾时长（毫秒）。同一部剧每集的片头片尾基本一样长，
+     * 所以按剧存（片名为键，不带来源：换个来源片头还是那么长）。
+     * 返回 null 表示这部剧没单独设置过，播放器退回全局默认值。
+     */
+    fun seriesSkip(title: String): Pair<Long, Long>? {
+        val v = sp.getString("skip:" + title.trim().hashCode(), null) ?: return null
+        val parts = v.split(',')
+        if (parts.size != 2) return null
+        return (parts[0].toLongOrNull() ?: 0L) to (parts[1].toLongOrNull() ?: 0L)
+    }
+
+    fun saveSeriesSkip(title: String, introMs: Long, outroMs: Long) {
+        sp.edit().putString("skip:" + title.trim().hashCode(), "${introMs.coerceAtLeast(0)},${outroMs.coerceAtLeast(0)}").apply()
+    }
+
+    fun clearSeriesSkip(title: String) {
+        sp.edit().remove("skip:" + title.trim().hashCode()).apply()
+    }
+
+    /* ------------------------------------------------------------- 手机遥控 */
+
+    /**
+     * 手机遥控页的访问口令：写进二维码地址里，局域网里别的设备猜不到就调不动电视。
+     * 只生成一次并保存，App 重启后手机上开着的页面还能继续用。
+     */
+    val remoteToken: String
+        get() {
+            val cur = sp.getString("remote_token", "") ?: ""
+            if (cur.isNotEmpty()) return cur
+            val fresh = java.util.UUID.randomUUID().toString().replace("-", "").take(10)
+            sp.edit().putString("remote_token", fresh).apply()
+            return fresh
+        }
 
     fun clearHistory() {
         sp.edit().remove("history").apply()
@@ -312,7 +442,7 @@ class Prefs(ctx: Context) {
 
     fun clearAllProgress() {
         val editor = sp.edit()
-        sp.all.keys.filter { it.startsWith("pos:") }.forEach { editor.remove(it) }
+        sp.all.keys.filter { it.startsWith("pos:") || it.startsWith("done:") }.forEach { editor.remove(it) }
         editor.apply()
     }
     /** 首页顶部按钮顺序（id 列表） */
@@ -363,18 +493,7 @@ class Prefs(ctx: Context) {
         val idx = list.indexOfFirst { it.playUrl == playUrl }
         if (idx < 0) return
         list[idx] = list[idx].copy(cover = cover)
-        val arr = JSONArray()
-        list.forEach { e ->
-            arr.put(
-                JSONObject().put("title", e.title)
-                    .put("playUrl", e.playUrl)
-                    .put("positionMs", e.positionMs)
-                    .put("durationMs", e.durationMs)
-                    .put("updatedAt", e.updatedAt)
-                    .put("cover", e.cover),
-            )
-        }
-        sp.edit().putString("history", arr.toString()).apply()
+        writeHistory(list)
     }
 }
 
@@ -405,7 +524,7 @@ object HomeBar {
         "show" -> "综艺"
         "search" -> "搜索"
         "live" -> "直播"
-        "history" -> "继续"
+        "history" -> "最近播放"
         "sources" -> "片源"
         "setup" -> "设置"
         else -> id

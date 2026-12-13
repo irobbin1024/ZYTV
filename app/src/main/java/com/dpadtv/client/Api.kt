@@ -365,7 +365,7 @@ class Api(baseUrl: String) {
             conn.readTimeout = timeoutMs
             conn.instanceFollowRedirects = true
             conn.setRequestProperty("Range", "bytes=0-2047")
-            conn.setRequestProperty("User-Agent", "DpadTV-Android")
+            conn.setRequestProperty("User-Agent", "ZYTV-Android")
             conn.responseCode in 200..399
         } catch (e: Exception) {
             false

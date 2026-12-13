@@ -17,7 +17,15 @@ import java.util.concurrent.Executors
  */
 class ImageLoader(private val api: Api) {
 
-    private val cache = LruCache<String, Bitmap>(160)
+    /**
+     * 按字节数限制的缓存：首页现在是多条横向片单，一屏同时挂着上百张海报，
+     * 按「张数」限制（原来 160 张）在 1 GB 内存的盒子上会直接 OOM。取可用堆的 1/6。
+     */
+    private val cache = object : LruCache<String, Bitmap>(
+        (Runtime.getRuntime().maxMemory() / 6).toInt().coerceAtLeast(8 * 1024 * 1024),
+    ) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+    }
     private val pool = Executors.newFixedThreadPool(3)
     private val main = Handler(Looper.getMainLooper())
 
@@ -47,7 +55,11 @@ class ImageLoader(private val api: Api) {
         while (bounds.outWidth / (sample * 2) >= reqWidth && bounds.outHeight / (sample * 2) >= reqHeight) {
             sample *= 2
         }
-        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        // 海报不需要透明通道：RGB_565 比 ARGB_8888 省一半内存，电视上看不出差别
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.RGB_565
+        }
         return try {
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
         } catch (e: OutOfMemoryError) {
@@ -56,10 +68,10 @@ class ImageLoader(private val api: Api) {
     }
     /** 清空内存中的海报缓存，返回清掉的张数 */
     fun clearCache(): Int {
-        val n = cache.size()
+        val n = cache.snapshot().size
         cache.evictAll()
         return n
     }
 
-    fun cacheSize(): Int = cache.size()
+    fun cacheSize(): Int = cache.snapshot().size
 }

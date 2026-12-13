@@ -161,9 +161,9 @@ class QrAddServer(
         respondHtml(
             out,
             "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>" +
-                "<body style='font:17px/1.7 system-ui;padding:28px;background:#0b101a;color:#e5e7eb'>" +
+                "<body style='font:17px/1.7 system-ui;padding:28px;background:#0a0a0d;color:#e5e7eb'>" +
                 "<h2 style='margin:0 0 12px'>$message</h2>" +
-                "<p><a style='color:#38bdf8;text-decoration:none' href='/'>← 返回再传一个</a></p></body>",
+                "<p><a style='color:#ff8a3d;text-decoration:none' href='/'>← 返回再传一个</a></p></body>",
         )
     }
 
@@ -178,15 +178,15 @@ class QrAddServer(
 
     private fun page(): String = """
 <!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>
-<title>DpadTV 添加片源</title>
-<body style="font:16px/1.6 system-ui;padding:20px;background:#0b101a;color:#e5e7eb;max-width:760px;margin:0 auto">
-<h2 style="margin:0 0 4px">DpadTV 添加片源</h2>
+<title>ZYTV 添加片源</title>
+<body style="font:16px/1.6 system-ui;padding:20px;background:#0a0a0d;color:#e5e7eb;max-width:760px;margin:0 auto">
+<h2 style="margin:0 0 4px">ZYTV 添加片源</h2>
 <p style="color:#94a3b8;margin:0 0 18px">
   两种方式：<b>选文件</b>（手机上直接挑 sources.json），或者 <b>粘贴文本</b>，然后提交。
 </p>
 
-<label style="display:block;padding:16px;border:1px dashed #38bdf8;border-radius:12px;
-  text-align:center;color:#38bdf8;cursor:pointer;margin-bottom:14px">
+<label style="display:block;padding:16px;border:1px dashed #ff8a3d;border-radius:12px;
+  text-align:center;color:#ff8a3d;cursor:pointer;margin-bottom:14px">
   📄 选择文件（.json / .txt / .m3u）
   <input type="file" id="file" accept=".json,.txt,.m3u,.m3u8,application/json,text/plain"
          style="display:none">
@@ -199,7 +199,7 @@ class QrAddServer(
     font:14px/1.5 ui-monospace,monospace"
     placeholder='{"name":"...","sources":[{"name":"...","url":"..."}]}'></textarea>
   <button type="submit" style="margin-top:14px;width:100%;padding:15px;border:0;border-radius:10px;
-    background:#38bdf8;color:#04121b;font-size:17px;font-weight:600">提交并导入</button>
+    background:#ff8a3d;color:#1c0d02;font-size:17px;font-weight:600">提交并导入</button>
 </form>
 
 <p style="color:#64748b;font-size:13px;margin-top:18px">

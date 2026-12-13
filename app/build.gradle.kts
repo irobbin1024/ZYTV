@@ -17,12 +17,13 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.dpadtv.client"
+        // ZYTV 是 DpadTV 的二次发行版：按上游要求换掉包名，和原版可以并存安装
+        applicationId = "com.zytv.client"
         // 23 = Android 6.0：Media3 的下限之上，老盒子都能装
         minSdk = 23
         targetSdk = 37
-        versionCode = 104
-        versionName = "1.3.1"
+        versionCode = 200
+        versionName = "2.0.0"
     }
 
     // release 签名从 local.properties 读（keystore 与密码都不入库）；

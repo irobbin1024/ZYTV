@@ -29,3 +29,6 @@ Thumbs.db
 
 # 编辑器 / 助手工作区（含本地工作记录，不入库）
 .workbuddy/
+
+# install-tv.sh 记住的电视 IP
+.tv-ip

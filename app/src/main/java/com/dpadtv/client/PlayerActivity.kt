@@ -66,6 +66,15 @@ class PlayerActivity : Activity() {
         /** 每一集 / 每个频道各自的标题，切台后片名跟着变 */
         const val EXTRA_ITEM_TITLES = "item_titles"
 
+        /** 整部剧的标识与来源：「最近播放」靠它们一部剧只记一条、点开能接着播、能回详情页 */
+        const val EXTRA_SERIES_KEY = "series_key"
+        const val EXTRA_SOURCE_NAME = "source_name"
+        const val EXTRA_SOURCE_URL = "source_url"
+        const val EXTRA_VOD_ID = "vod_id"
+
+        /** 片尾前多少毫秒开始显示「即将播放下一集」倒计时 */
+        private const val UP_NEXT_LEAD_MS = 10_000L
+
         private const val SAVE_INTERVAL_MS = 5_000L
         private const val HIDE_UI_DELAY_MS = 4_000L
         private const val HIDE_ACTIONS_DELAY_MS = 6_000L
@@ -110,6 +119,27 @@ class PlayerActivity : Activity() {
     private var seekStepMs = 15_000L
     private var pickerVisible = false
 
+    private var seriesKey = ""
+    private var sourceName = ""
+    private var sourceUrl = ""
+    private var vodId = ""
+
+    /* ---- 跳过片头片尾 ---- */
+    /** 当前生效的片头 / 片尾时长（毫秒），0 = 不跳 */
+    private var introMs = 0L
+    private var outroMs = 0L
+    /** 这两个值来自「本剧单独设置」还是「全局默认」，菜单标题里要说清楚 */
+    private var skipFromSeries = false
+    /** 每一集只自动跳一次：用户自己往回拖进片头，不该又被弹走 */
+    private var introHandledFor = -1
+    private var outroHandledFor = -1
+    /** 用户在倒计时里按了返回：这一集放完就停，不自动进下一集 */
+    private var upNextCancelledFor = -1
+    private lateinit var skipNotice: TextView
+    private lateinit var upNextBox: LinearLayout
+    private lateinit var upNextTitle: TextView
+    private lateinit var upNextCount: TextView
+
     private val handler = Handler(Looper.getMainLooper())
 
     /** 网速实测：统计真正走网络（缓存未命中）的读取吞吐，见 NetSpeed.kt */
@@ -139,6 +169,18 @@ class PlayerActivity : Activity() {
     }
 
     private val clearPendingSeek = Runnable { pendingSeek = -1L }
+
+    /** 片头片尾 / 下一集倒计时的巡检：和控制条刷新分开，控制条收起时也得一直跑 */
+    private val skipTick = object : Runnable {
+        override fun run() {
+            checkSkipAndUpNext()
+            handler.postDelayed(this, 400)
+        }
+    }
+
+    private val hideSkipNotice = Runnable {
+        if (::skipNotice.isInitialized) skipNotice.visibility = View.GONE
+    }
 
     /** 片名胶囊的「临时展示」计时：切集时闪 3 秒，之后跟着暂停/控制条状态走 */
     private var titleHold = 0L
@@ -185,8 +227,21 @@ class PlayerActivity : Activity() {
         isLive = intent.getBooleanExtra(EXTRA_IS_LIVE, false)
         cookieHeader = intent.getStringExtra(EXTRA_COOKIE).orEmpty()
         seekStepMs = prefs.seekStepSeconds.coerceIn(5, 120) * 1000L
+        sourceName = intent.getStringExtra(EXTRA_SOURCE_NAME).orEmpty()
+        sourceUrl = intent.getStringExtra(EXTRA_SOURCE_URL).orEmpty()
+        vodId = intent.getStringExtra(EXTRA_VOD_ID).orEmpty()
+        seriesKey = intent.getStringExtra(EXTRA_SERIES_KEY).orEmpty()
+        if (!isLive) {
+            // 没带剧集标识但确实是一整季（老入口）：用片名 + 首集地址兜一个，照样能按剧记历史
+            if (seriesKey.isEmpty() && urls.size > 1) {
+                seriesKey = HistoryEntry.seriesKeyOf(seriesTitle, urls.first().substringBefore('?'))
+            }
+            // 整季地址存一份：「最近播放」续播时要靠它把整季带回播放器
+            if (seriesKey.isNotEmpty()) prefs.saveSeriesEpisodes(seriesKey, urls)
+            loadSkipSettings()
+        }
         if (com.dpadtv.client.BuildConfig.DEBUG) {
-            android.util.Log.d("DpadTV", "onCreate urls=$urls live=$isLive cookie=${cookieHeader.isNotEmpty()}")
+            android.util.Log.d("ZYTV", "onCreate urls=$urls live=$isLive cookie=${cookieHeader.isNotEmpty()}")
         }
 
         val root = FrameLayout(this)
@@ -216,7 +271,7 @@ class PlayerActivity : Activity() {
         }
         val titleWrap = FrameLayout(this).apply {
             isFocusable = false
-            setPadding(dp(28), dp(24), dp(28), 0)
+            setPadding(dp(36), dp(28), dp(36), dp(28))
             addView(titleText, FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -255,8 +310,12 @@ class PlayerActivity : Activity() {
         progressRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(28), dp(10), dp(28), dp(10))
-            setBackgroundColor(0xB3000000.toInt())
+            setPadding(dp(36), dp(36), dp(36), dp(22))
+            // Infuse 式的底部渐隐，而不是一条生硬的黑条
+            background = android.graphics.drawable.GradientDrawable(
+                android.graphics.drawable.GradientDrawable.Orientation.BOTTOM_TOP,
+                intArrayOf(0xE6000000.toInt(), 0x99000000.toInt(), 0x00000000),
+            )
             visibility = View.GONE
         }
         playPauseIcon = ImageView(this).apply {
@@ -320,6 +379,7 @@ class PlayerActivity : Activity() {
                 })
                 actionBar.addView(actionButton("下集") {
                     if (player?.hasNextMediaItem() == true) {
+                        player?.let { pl -> urls.getOrNull(pl.currentMediaItemIndex)?.let { prefs.markWatched(it) } }
                         player?.seekToNextMediaItem()
                     } else {
                         toast("已是最后一集")
@@ -332,6 +392,9 @@ class PlayerActivity : Activity() {
         if (!isLive) {
             speedActionBtn = actionButton("倍速 X1.00") { showSpeedMenu() }
             actionBar.addView(speedActionBtn)
+        }
+        if (!isLive) {
+            actionBar.addView(actionButton("片头片尾") { showSkipMenu() })
         }
         decodeActionBtn = actionButton(decodeLabel()) { showDecodeMenu() }
         actionBar.addView(decodeActionBtn)
@@ -364,7 +427,7 @@ class PlayerActivity : Activity() {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM,
-            ).apply { bottomMargin = dp(56) },
+            ).apply { bottomMargin = dp(70) },
         )
 
         // 缓冲提示：转圈 + 文案 + 网速。原来只有一行字，看不出「是在转还是卡死了」
@@ -418,7 +481,7 @@ class PlayerActivity : Activity() {
             setTextSize(22f)
             setTextColor(Ui.BRIGHT)
             setPadding(dp(30), dp(16), dp(30), dp(16))
-            background = Ui.bg(this@PlayerActivity, 0xCC0B101A.toInt(), Ui.R_CARD)
+            background = Ui.bg(this@PlayerActivity, 0xCC0A0A0D.toInt(), Ui.R_CARD)
             visibility = View.GONE
         }
         root.addView(
@@ -430,6 +493,7 @@ class PlayerActivity : Activity() {
             ).apply { bottomMargin = dp(90) },   // 抬高一点，别和中央的「缓冲中」叠在一起
         )
 
+        buildSkipViews(root)
         buildPicker(root)
 
         setContentView(root)
@@ -455,7 +519,7 @@ class PlayerActivity : Activity() {
 
         // 分片级磁盘缓存：看过的片段落盘，回拖/重看不再重复下载
         val httpFactory = androidx.media3.datasource.DefaultHttpDataSource.Factory()
-            .setUserAgent("DpadTV-Android")
+            .setUserAgent("ZYTV-Android")
             .setConnectTimeoutMs(if (isLive) 20_000 else 15_000)
             .setReadTimeoutMs(if (isLive) 30_000 else 15_000)
             // 直播地址大量存在 http→https 的 302 跳转，Media3 默认禁止跨协议重定向，
@@ -506,6 +570,14 @@ class PlayerActivity : Activity() {
 
                 exo.addListener(object : Player.Listener {
                     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                        val previous = currentIndex
+                        // 自然放完进到下一集：上一集算看完了（清进度、打「已看」标）
+                        if (!isLive && reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
+                            urls.getOrNull(previous)?.let { prefs.markWatched(it) }
+                        }
+                        // 倒计时里按过「取消」只管那一集；换集后恢复「放完自动下一集」
+                        if (!isLive) exo.pauseAtEndOfMediaItems = !prefs.autoNext
+                        hideUpNext()
                         currentIndex = exo.currentMediaItemIndex
                         hasError = false
                         baseText = labelFor(currentIndex)
@@ -517,8 +589,8 @@ class PlayerActivity : Activity() {
                         updateChrome()
                         // 切集时把片名闪一下：不然自动连播时用户不知道放到第几集了
                         flashTitle()
-                        if (urls.size > 1 && reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
-                            toast("自动播放：第 ${currentIndex + 1} 集")
+                        if (!isLive && urls.size > 1 && reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
+                            showSkipNotice("自动播放 · 第 ${currentIndex + 1} 集")
                         }
                     }
 
@@ -532,7 +604,8 @@ class PlayerActivity : Activity() {
                             handler.post(speedTick)
                         }
                         if (playbackState == Player.STATE_ENDED) {
-                            prefs.clearProgress(currentUrl())
+                            if (!isLive) prefs.markWatched(currentUrl()) else prefs.clearProgress(currentUrl())
+                            hideUpNext()
                             // 全部放完后把操作栏亮出来，直接就能选集/换片
                             showActions()
                         }
@@ -621,6 +694,7 @@ class PlayerActivity : Activity() {
             toast("当前倍速 ${speedLabel(prefs.playbackSpeed)}（在上键菜单里可改回 X1.00）")
         }
         handler.postDelayed(saveTick, SAVE_INTERVAL_MS)
+        if (!isLive) handler.postDelayed(skipTick, 400)
         updatePlayPauseIcon()
         updateChrome()
         flashTitle()
@@ -657,7 +731,7 @@ class PlayerActivity : Activity() {
             isFocusable = true
             isFocusableInTouchMode = true
             // 选中格：淡蓝填充 + 2dp 描边，和主界面列表同一套
-            setSelector(Ui.bg(this@PlayerActivity, 0x1A38BDF8, Ui.R_BTN, 0, 2, Ui.ACCENT))
+            setSelector(Ui.bg(this@PlayerActivity, Ui.ACCENT_SOFT, Ui.R_BTN, 0, 2, Ui.FOCUS))
             adapter = object : BaseAdapter() {
                 override fun getCount() = urls.size
                 override fun getItem(position: Int): Any = position
@@ -674,7 +748,11 @@ class PlayerActivity : Activity() {
                     tv.text = "${position + 1}"
                     // 正在播放的这一集常亮，方便一眼看到自己在哪
                     tv.setTextColor(
-                        if (position == currentIndex) Ui.ACCENT else Ui.TEXT_DIM,
+                        when {
+                            position == currentIndex -> Ui.ACCENT
+                            prefs.isWatched(urls[position]) -> Ui.TEXT_FAINT
+                            else -> Ui.TEXT_DIM
+                        },
                     )
                     return tv
                 }
@@ -914,14 +992,15 @@ class PlayerActivity : Activity() {
         setPadding(dp(20), dp(11), dp(20), dp(11))
         // 常态深色胶囊，聚焦 = 亮蓝填充 + 深色文字。
         // 视频画面上背景是黑的，反色比细描边更容易在 3 米外看清焦点。
-        val normal = Ui.bg(this@PlayerActivity, 0xFF26344A.toInt(), Ui.R_BTN)
-        val focused = Ui.bg(this@PlayerActivity, Ui.ACCENT, Ui.R_BTN, 0, 2, Ui.BRIGHT)
+        val normal = Ui.bg(this@PlayerActivity, 0x33FFFFFF, Ui.R_BTN)
+        val focused = Ui.bg(this@PlayerActivity, Ui.FOCUS, Ui.R_BTN)
         background = normal
         isFocusable = true
         isFocusableInTouchMode = true
         setOnFocusChangeListener { v, has ->
             v.background = if (has) focused else normal
-            (v as TextView).setTextColor(if (has) Ui.ON_ACCENT else Ui.TEXT)
+            (v as TextView).setTextColor(if (has) Ui.BG else Ui.TEXT)
+            v.animate().scaleX(if (has) 1.06f else 1f).scaleY(if (has) 1.06f else 1f).setDuration(120).start()
         }
         setOnClickListener { onClick() }
         val lp = LinearLayout.LayoutParams(
@@ -1110,20 +1189,260 @@ class PlayerActivity : Activity() {
         if (p.isPlaying || p.playbackState == Player.STATE_READY) {
             val url = currentUrl()
             if (url.isEmpty()) return
+            // 已经进入片尾区（或已标记看完）就不再写进度：否则下次「继续播放」会停在片尾字幕上
+            val dur = p.duration
+            val inOutro = outroMs > 0 && dur > 0 && p.currentPosition >= dur - outroMs
+            if (inOutro || prefs.isWatched(url) && p.currentPosition < 5_000L) return
             prefs.saveProgress(url, p.currentPosition)
             if (p.currentPosition > 5_000L) {
                 prefs.upsertHistory(
                     HistoryEntry(
-                        title = labelFor(currentIndex),
+                        // 按剧记历史时标题就是剧名，第几集另存；老入口（单个地址）沿用带集数的标题
+                        title = if (seriesKey.isNotEmpty()) seriesTitle.ifEmpty { labelFor(currentIndex) } else labelFor(currentIndex),
                         playUrl = url,
                         positionMs = p.currentPosition,
-                        durationMs = p.duration.coerceAtLeast(0L),
+                        durationMs = dur.coerceAtLeast(0L),
                         updatedAt = System.currentTimeMillis(),
                         cover = coverUrl,
+                        seriesKey = seriesKey,
+                        episodeIndex = currentIndex,
+                        episodeCount = urls.size,
+                        sourceName = sourceName,
+                        sourceUrl = sourceUrl,
+                        vodId = vodId,
                     ),
                 )
             }
         }
+    }
+
+    /* ------------------------------------------------------------ 跳过片头片尾 */
+
+    /** 本剧单独设置优先，没有就用全局默认；总开关关掉时两者都是 0 */
+    private fun loadSkipSettings() {
+        if (!prefs.skipIntroOutro) {
+            introMs = 0L
+            outroMs = 0L
+            skipFromSeries = false
+            return
+        }
+        val own = prefs.seriesSkip(seriesTitle)
+        skipFromSeries = own != null
+        introMs = own?.first ?: prefs.defaultIntroSec * 1000L
+        outroMs = own?.second ?: prefs.defaultOutroSec * 1000L
+    }
+
+    private fun buildSkipViews(root: FrameLayout) {
+        // 右下角的小提示：「已跳过片头 1:30」。Infuse / 各家视频 App 都放在这个位置
+        skipNotice = TextView(this).apply {
+            setTextColor(Ui.TEXT)
+            setTextSize(15f)
+            setPadding(dp(18), dp(10), dp(18), dp(10))
+            background = Ui.bg(this@PlayerActivity, 0xCC000000.toInt(), Ui.R_BTN, 0, 1, 0x40FFFFFF)
+            visibility = View.GONE
+        }
+        root.addView(
+            skipNotice,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.END,
+            ).apply {
+                rightMargin = dp(36)
+                bottomMargin = dp(96)
+            },
+        )
+
+        // 「即将播放」卡片：片尾前 10 秒出现，倒计时结束自动进下一集
+        upNextBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(22), dp(16), dp(22), dp(16))
+            background = Ui.bg(this@PlayerActivity, 0xE6141418.toInt(), Ui.R_CARD, 0, 1, 0x33FFFFFF)
+            visibility = View.GONE
+        }
+        upNextBox.addView(TextView(this).apply {
+            text = "即将播放"
+            setTextColor(Ui.TEXT_DIM)
+            setTextSize(13f)
+        })
+        upNextTitle = TextView(this).apply {
+            setTextColor(Ui.TEXT)
+            setTextSize(20f)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(0, dp(4), 0, dp(6))
+        }
+        upNextBox.addView(upNextTitle)
+        upNextCount = TextView(this).apply {
+            setTextColor(Ui.ACCENT)
+            setTextSize(14f)
+        }
+        upNextBox.addView(upNextCount)
+        root.addView(
+            upNextBox,
+            FrameLayout.LayoutParams(
+                dp(300),
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.END,
+            ).apply {
+                rightMargin = dp(36)
+                bottomMargin = dp(96)
+            },
+        )
+    }
+
+    private fun showSkipNotice(text: String) {
+        if (!::skipNotice.isInitialized) return
+        if (isUpNextVisible()) return
+        skipNotice.text = text
+        skipNotice.visibility = View.VISIBLE
+        handler.removeCallbacks(hideSkipNotice)
+        handler.postDelayed(hideSkipNotice, 2_500L)
+    }
+
+    private fun isUpNextVisible(): Boolean = ::upNextBox.isInitialized && upNextBox.visibility == View.VISIBLE
+
+    private fun hideUpNext() {
+        if (::upNextBox.isInitialized) upNextBox.visibility = View.GONE
+    }
+
+    /** 下一集从哪开始：看过一半的接着看，否则从头（片头交给巡检去跳） */
+    private fun startPositionOf(index: Int): Long {
+        val url = urls.getOrNull(index) ?: return 0L
+        if (!prefs.resumeEnabled || prefs.isWatched(url)) return 0L
+        val pos = prefs.progressOf(url)
+        return if (pos > prefs.resumeThresholdSeconds * 1000L) pos else 0L
+    }
+
+    /** 立刻进下一集（倒计时里按 OK、或者跳片尾时调用） */
+    private fun playNextNow(note: String) {
+        val p = player ?: return
+        val idx = p.currentMediaItemIndex
+        if (!p.hasNextMediaItem()) return
+        urls.getOrNull(idx)?.let { prefs.markWatched(it) }
+        hideUpNext()
+        p.seekTo(idx + 1, startPositionOf(idx + 1))
+        p.playWhenReady = true
+        showSkipNotice(note)
+    }
+
+    /**
+     * 每 400ms 巡检一次：
+     *  ① 每集开头（且还在片头范围内）→ 跳到片头结束
+     *  ② 到了片尾开始的位置 → 有下一集就直接进下一集，没有就停下、亮出操作栏
+     *  ③ 离切集还有 10 秒 → 亮出「即将播放」倒计时
+     */
+    private fun checkSkipAndUpNext() {
+        val p = player ?: return
+        if (isLive || hasError || p.playbackState != Player.STATE_READY) return
+        val idx = p.currentMediaItemIndex
+        val pos = p.currentPosition
+        val dur = p.duration
+
+        // ① 片头：只在这一集第一次就绪时判断。续播到片头之后的位置也算「处理过了」
+        if (introHandledFor != idx) {
+            introHandledFor = idx
+            val sane = dur <= 0 || introMs < dur / 2
+            if (introMs > 0 && sane && pos < introMs - 1_500L) {
+                p.seekTo(introMs)
+                showSkipNotice("已跳过片头 " + formatTime(introMs))
+                return
+            }
+        }
+        if (dur <= 0) return
+
+        // ② 片尾
+        val outroAt = if (outroMs > 0 && outroMs < dur / 2) dur - outroMs else -1L
+        if (outroAt > 0 && outroHandledFor != idx && pos >= outroAt) {
+            outroHandledFor = idx
+            prefs.markWatched(currentUrl())
+            if (p.hasNextMediaItem() && prefs.autoNext && upNextCancelledFor != idx) {
+                playNextNow("已跳过片尾 · 第 ${idx + 2} 集")
+            } else {
+                hideUpNext()
+                p.pause()
+                showSkipNotice(if (p.hasNextMediaItem()) "本集已看完" else "已看完 · 全剧终")
+                showActions()
+            }
+            return
+        }
+
+        // ③ 下一集倒计时：切集点 = 片尾开始处（没设片尾就是本集结尾）
+        val switchAt = if (outroAt > 0) outroAt else dur
+        val remain = switchAt - pos
+        val wantUpNext = p.hasNextMediaItem() && prefs.autoNext && upNextCancelledFor != idx &&
+            remain in 0..UP_NEXT_LEAD_MS && !pickerVisible
+        if (wantUpNext) {
+            if (!isUpNextVisible()) {
+                skipNotice.visibility = View.GONE
+                upNextTitle.text = labelFor(idx + 1).let { if (itemTitles.isEmpty()) "第 ${idx + 2} 集" else it }
+                upNextBox.visibility = View.VISIBLE
+            }
+            upNextCount.text = "${(remain + 999) / 1000} 秒后自动播放 · OK 立即播放 · 返回 取消"
+        } else if (isUpNextVisible()) {
+            hideUpNext()
+        }
+    }
+
+    /** 取消本集的自动下一集：放完就停在这一集 */
+    private fun cancelUpNext() {
+        val p = player ?: return
+        upNextCancelledFor = p.currentMediaItemIndex
+        p.pauseAtEndOfMediaItems = true
+        hideUpNext()
+        showSkipNotice("已取消自动播放下一集")
+    }
+
+    /** 操作栏「片头片尾」：用当前播放位置一键标记，比手输秒数直观得多 */
+    private fun showSkipMenu() {
+        val p = player ?: return
+        val pos = p.currentPosition.coerceAtLeast(0L)
+        val dur = p.duration
+        val remain = if (dur > 0) (dur - pos).coerceAtLeast(0L) else 0L
+        val scope = if (skipFromSeries) "本剧设置" else "全局默认"
+        val title = "片头 " + (if (introMs > 0) formatTime(introMs) else "不跳") +
+            " · 片尾 " + (if (outroMs > 0) formatTime(outroMs) else "不跳") + "（$scope）"
+        val items = mutableListOf<Pair<String, () -> Unit>>()
+        items += ("自动跳过片头片尾：" + (if (prefs.skipIntroOutro) "开" else "关")) to {
+            prefs.skipIntroOutro = !prefs.skipIntroOutro
+            loadSkipSettings()
+            introHandledFor = p.currentMediaItemIndex
+            toast(if (prefs.skipIntroOutro) "已开启自动跳过" else "已关闭自动跳过")
+        }
+        items += "把当前位置 ${formatTime(pos)} 设为片头结束" to {
+            val outro = prefs.seriesSkip(seriesTitle)?.second ?: outroMs
+            prefs.saveSeriesSkip(seriesTitle, pos, outro)
+            if (!prefs.skipIntroOutro) prefs.skipIntroOutro = true
+            loadSkipSettings()
+            introHandledFor = p.currentMediaItemIndex
+            toast("本剧每集将自动跳过前 ${formatTime(pos)}")
+        }
+        if (dur > 0) {
+            items += "把当前位置设为片尾开始（剩 ${formatTime(remain)}）" to {
+                val intro = prefs.seriesSkip(seriesTitle)?.first ?: introMs
+                prefs.saveSeriesSkip(seriesTitle, intro, remain)
+                if (!prefs.skipIntroOutro) prefs.skipIntroOutro = true
+                loadSkipSettings()
+                // 刚标完就在片尾点上：别立刻被弹到下一集，从下一集开始生效
+                outroHandledFor = p.currentMediaItemIndex
+                toast("本剧每集将跳过最后 ${formatTime(remain)}")
+            }
+        }
+        if (skipFromSeries) {
+            items += "清除本剧设置（改用全局默认）" to {
+                prefs.clearSeriesSkip(seriesTitle)
+                loadSkipSettings()
+                toast("已清除，本剧改用全局默认")
+            }
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle(title)
+            .setItems(items.map { it.first }.toTypedArray()) { d, which ->
+                items[which].second.invoke()
+                d.dismiss()
+                showProgress()
+            }
+            .setNegativeButton("关闭", null)
+            .show()
     }
 
     /** 超过一小时要显示 1:23:20，否则「83:20」这种分钟数会让人读不出来 */
@@ -1165,6 +1484,20 @@ class PlayerActivity : Activity() {
         }
 
         val p = player ?: return super.onKeyDown(keyCode, event)
+
+        // 「即将播放」倒计时出现时：OK = 立刻下一集，返回 = 这集放完就停
+        if (isUpNextVisible() && !isActionBarVisible()) {
+            when (keyCode) {
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                    playNextNow("第 ${p.currentMediaItemIndex + 2} 集")
+                    return true
+                }
+                KeyEvent.KEYCODE_BACK -> {
+                    cancelUpNext()
+                    return true
+                }
+            }
+        }
 
         // 操作栏打开时：按键全部交给菜单（按钮可聚焦、可点击）
         if (isActionBarVisible()) {
@@ -1235,6 +1568,7 @@ class PlayerActivity : Activity() {
             }
             KeyEvent.KEYCODE_MEDIA_NEXT -> {
                 if (p.hasNextMediaItem()) {
+                    urls.getOrNull(p.currentMediaItemIndex)?.let { prefs.markWatched(it) }
                     p.seekToNextMediaItem()
                     showProgress()
                 }
@@ -1266,6 +1600,8 @@ class PlayerActivity : Activity() {
         handler.removeCallbacks(clearPendingSeek)
         handler.removeCallbacks(hideSeekHint)
         handler.removeCallbacks(hideTitle)
+        handler.removeCallbacks(skipTick)
+        handler.removeCallbacks(hideSkipNotice)
         player?.release()
         player = null
         super.onDestroy()

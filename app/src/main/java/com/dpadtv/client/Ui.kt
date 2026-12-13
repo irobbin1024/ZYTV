@@ -16,23 +16,34 @@ import android.graphics.drawable.InsetDrawable
  */
 object Ui {
 
+    /*
+     * ZYTV 视觉：参考 Apple TV 上的 Infuse —— 近黑底、海报为主角、
+     * 焦点 = 白色描边 + 放大浮起，强调色只用在「主操作」和品牌上（琥珀橙）。
+     */
+
     /* 背景分三层：页面底 / 卡片 / 浮起的控件 */
-    val BG = 0xFF0B101A.toInt()
-    val SURFACE = 0xFF141C2A.toInt()
-    val SURFACE_HI = 0xFF1E293B.toInt()
-    val STROKE = 0xFF2A3A52.toInt()
+    val BG = 0xFF0A0A0D.toInt()
+    val SURFACE = 0xFF17171C.toInt()
+    val SURFACE_HI = 0xFF24242B.toInt()
+    val STROKE = 0xFF2E2E37.toInt()
 
     /* 文字按重要程度分三级（再加一级极弱用于页脚） */
-    val TEXT = 0xFFF1F5F9.toInt()
-    val TEXT_DIM = 0xFF94A3B8.toInt()
-    val TEXT_FAINT = 0xFF64748B.toInt()
+    val TEXT = 0xFFF5F5F7.toInt()
+    val TEXT_DIM = 0xFFA1A1AA.toInt()
+    val TEXT_FAINT = 0xFF6E6E78.toInt()
 
     /* 强调色与语义色 */
-    val ACCENT = 0xFF38BDF8.toInt()
-    val ON_ACCENT = 0xFF04121B.toInt()
-    val BRIGHT = 0xFFE0F2FE.toInt()
-    val DANGER = 0xFFF87171.toInt()
+    val ACCENT = 0xFFFF8A3D.toInt()
+    val ACCENT_2 = 0xFFEF3F6E.toInt()
+    val ON_ACCENT = 0xFF1C0D02.toInt()
+    /** 焦点环：Infuse 式的纯白描边，在任何海报上都看得见 */
+    val BRIGHT = 0xFFFFFFFF.toInt()
+    val FOCUS = 0xFFFFFFFF.toInt()
+    /** 淡强调色填充（选中行底色） */
+    val ACCENT_SOFT = 0x26FF8A3D
+    val DANGER = 0xFFFF5A5F.toInt()
     val OK = 0xFF4ADE80.toInt()
+    val STAR = 0xFFFBBF24.toInt()
 
     /* 间距（dp） */
     const val PAD_H = 40
@@ -41,8 +52,14 @@ object Ui {
     const val GAP_M = 16
 
     /* 圆角（dp） */
-    const val R_CARD = 12
+    const val R_CARD = 14
     const val R_BTN = 10
+
+    /** 品牌渐变（图标、进度条、主按钮聚焦态共用） */
+    fun accentGradient(ctx: Context, radiusDp: Int = R_BTN): GradientDrawable =
+        GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, intArrayOf(ACCENT, ACCENT_2)).apply {
+            cornerRadius = dp(ctx, radiusDp).toFloat()
+        }
 
     fun dp(ctx: Context, v: Int): Int = (v * ctx.resources.displayMetrics.density).toInt()
 
