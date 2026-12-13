@@ -32,3 +32,6 @@ Thumbs.db
 
 # install-tv.sh 记住的电视 IP
 .tv-ip
+
+# 助手发送文件时生成的副本
+Claude outputs/
