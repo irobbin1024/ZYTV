@@ -360,7 +360,7 @@ class MainActivity : Activity() {
     /* ------------------------------------------------------------ 品牌标识 */
 
     /**
-     * ZYTV 字标：渐变圆角方块（图标前景同款的「Z▶」矢量）+ 「ZY」白字「TV」品牌渐变。
+     * ZYTV 字标：渐变圆角方块 + 图标同款的拟真小电视+ 「ZY」白字「TV」品牌渐变。
      * 用矢量和文字拼，不引位图：任意分辨率都清晰。
      */
     private fun brandRow(showTagline: Boolean = true): LinearLayout {
@@ -371,7 +371,7 @@ class MainActivity : Activity() {
         }
         row.addView(
             ImageView(this).apply {
-                setImageResource(R.drawable.ic_launcher_foreground)
+                setImageResource(R.mipmap.ic_launcher_foreground)
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 background = GradientDrawable(
                     GradientDrawable.Orientation.TL_BR,
