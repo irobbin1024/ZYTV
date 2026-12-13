@@ -96,7 +96,21 @@ data class Channel(val name: String, val url: String, val group: String, val log
 
 class HttpError(val status: Int, val body: String) : Exception("HTTP $status")
 
+/** 采集站（苹果 CMS）的一个分类 */
+data class CmsClass(val id: String, val name: String)
+
+/** 浏览片源的一页结果 */
+data class CmsPage(val items: List<SearchItem>, val page: Int, val pageCount: Int)
+
 class Api(baseUrl: String) {
+
+    private companion object {
+        val ADULT_WORDS = listOf(
+            "伦理", "倫理", "福利", "写真", "情色", "色情", "三级", "成人", "里番",
+            "无码", "有码", "激情", "制服", "丝袜", "偷拍", "自拍", "女优", "AV",
+        )
+    }
+
 
     val baseUrl: String = baseUrl.trimEnd('/')
     private var cookie: String? = null
@@ -280,6 +294,71 @@ class Api(baseUrl: String) {
     }
 
     /** 图片走站点代理：豆瓣封面有防盗链，直连 403；顺带复用会话 Cookie。 */
+    /* ------------------------------------------------------------ 浏览片源 */
+
+    /**
+     * 直接按苹果 CMS 接口浏览一个采集站：ac=list 取分类，ac=videolist 取带封面的片单。
+     * 先由电视直连采集站（不受服务端防 SSRF 限制、也不占服务器带宽）；
+     * 直连失败（个别站点屏蔽了某些网络）再走服务端 /api/proxy 兜底。
+     */
+    private fun cmsGet(url: String): String = try {
+        fetchText(url)
+    } catch (e: Exception) {
+        readBody(open("/api/proxy?url=" + enc(url)))
+    }
+
+    private fun cmsUrl(source: SourceConfig, query: String): String {
+        val base = source.url.trim().trimEnd('/')
+        return base + (if (base.contains('?')) "&" else "?") + query
+    }
+
+    fun cmsClasses(source: SourceConfig): List<CmsClass> {
+        val root = JSONObject(cmsGet(cmsUrl(source, "ac=list")))
+        val arr = root.optJSONArray("class") ?: JSONArray()
+        return (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            val id = o.optString("type_id", "")
+            val name = o.optString("type_name", "").trim()
+            if (id.isEmpty() || name.isEmpty() || isAdultName(name)) null else CmsClass(id, name)
+        }
+    }
+
+    fun cmsPage(source: SourceConfig, typeId: String, page: Int): CmsPage {
+        val q = "ac=videolist" + (if (typeId.isNotEmpty()) "&t=" + enc(typeId) else "") + "&pg=" + page
+        var root = JSONObject(cmsGet(cmsUrl(source, q)))
+        // 少数站点不认 videolist，换成 detail（返回字段一样）
+        if ((root.optJSONArray("list")?.length() ?: 0) == 0) {
+            runCatching {
+                root = JSONObject(cmsGet(cmsUrl(source, q.replace("ac=videolist", "ac=detail"))))
+            }
+        }
+        val arr = root.optJSONArray("list") ?: JSONArray()
+        val items = (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            val type = o.optString("type_name", "")
+            if (isAdultName(type)) return@mapNotNull null
+            SearchItem(
+                sourceName = source.name,
+                vodId = o.optString("vod_id", ""),
+                name = o.optString("vod_name", "").trim(),
+                pic = o.optString("vod_pic", ""),
+                typeName = type,
+                year = o.optString("vod_year", ""),
+                remarks = o.optString("vod_remarks", ""),
+                sourceUrl = source.url,
+            )
+        }.filter { it.vodId.isNotEmpty() && it.name.isNotEmpty() }
+        return CmsPage(
+            items = items,
+            page = root.optInt("page", page),
+            pageCount = root.optInt("pagecount", if (items.isEmpty()) page else page + 1),
+        )
+    }
+
+    /** 和网页版的「黄色内容过滤」同一思路：分类名命中这些词的不展示 */
+    private fun isAdultName(name: String): Boolean =
+        ADULT_WORDS.any { name.contains(it, ignoreCase = true) }
+
     fun imageUrl(picUrl: String): String = baseUrl + "/api/proxy?url=" + enc(picUrl)
 
     fun imageBytes(picUrl: String): ByteArray? {

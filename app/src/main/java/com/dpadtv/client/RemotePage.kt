@@ -17,6 +17,10 @@ object RemotePage {
 <title>ZYTV 遥控</title>
 <style>
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+/* 禁止双击放大 / 双指缩放：遥控器要能连点，页面尺寸固定 */
+html,body{touch-action:manipulation;-webkit-text-size-adjust:100%;text-size-adjust:100%;overscroll-behavior:none}
+button,.chip,.card,.ep,.row,.pad,.keys,.tabs{touch-action:manipulation;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+.pad,.keys{touch-action:none}
 html,body{margin:0;background:#0a0a0d;color:#f5f5f7;font:16px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Helvetica Neue",system-ui,sans-serif}
 body{padding-bottom:calc(76px + env(safe-area-inset-bottom))}
 .top{position:sticky;top:0;z-index:5;background:rgba(10,10,13,.86);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);padding:calc(10px + env(safe-area-inset-top)) 16px 12px}
@@ -67,7 +71,9 @@ h3{font-size:13px;font-weight:600;color:#6e6e78;margin:18px 0 8px;letter-spacing
 .list .row .go{margin-left:auto;color:#ff8a3d;font-size:14px;white-space:nowrap}
 .pad{position:relative;width:min(78vw,300px);aspect-ratio:1;margin:28px auto 8px;border-radius:50%;background:radial-gradient(circle at 50% 40%,#24242b,#17171c);border:1px solid #2e2e37}
 .pad button{position:absolute;border:0;background:transparent;color:#d4d4d8;font-size:26px;width:33%;height:33%}
-.pad button:active{color:#ff8a3d}
+.pad button:active,.pad button.down{color:#ff8a3d}
+.pad .ok.down{background:#3a3a44}
+.keys button.down{background:#2c2c34}
 .pad .u{top:0;left:33.5%}.pad .d{bottom:0;left:33.5%}.pad .l{left:0;top:33.5%}.pad .r{right:0;top:33.5%}
 .pad .ok{left:28%;top:28%;width:44%;height:44%;border-radius:50%;background:#2c2c34;color:#fff;font-size:18px;font-weight:700;box-shadow:0 6px 20px rgba(0,0,0,.4)}
 .keys{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;width:min(86vw,340px);margin:18px auto}
@@ -267,11 +273,19 @@ el('kw').addEventListener('input', function(){
   var v = el('kw').value;
   draftTimer = setTimeout(function(){ api('/api/draft', {text: v}).catch(function(){}) }, 250);
 });
+// 遥控按键：在 touchstart 就发出去并阻止默认行为 —— 不等 click（没有 300ms 延迟），
+// 连点也不会被浏览器当成「双击放大」；鼠标点击走 click 兜底
+function sendKey(k){ if (navigator.vibrate) navigator.vibrate(12); api('/api/key', {k: k}).catch(function(){}) }
 Array.prototype.forEach.call(document.querySelectorAll('[data-k]'), function(b){
-  b.addEventListener('click', function(){
-    if (navigator.vibrate) navigator.vibrate(12);
-    api('/api/key', {k: b.getAttribute('data-k')}).catch(function(){});
-  });
+  var touched = 0;
+  b.addEventListener('touchstart', function(e){ e.preventDefault(); touched = Date.now(); b.classList.add('down'); sendKey(b.getAttribute('data-k')) }, {passive: false});
+  b.addEventListener('touchend', function(e){ e.preventDefault(); b.classList.remove('down') }, {passive: false});
+  b.addEventListener('touchcancel', function(){ b.classList.remove('down') });
+  b.addEventListener('click', function(){ if (Date.now() - touched > 600) sendKey(b.getAttribute('data-k')) });
+});
+// iOS Safari 无视 user-scalable=no：手势缩放和双击放大在这里统一拦掉
+['gesturestart', 'gesturechange', 'gestureend'].forEach(function(t){
+  document.addEventListener(t, function(e){ e.preventDefault() }, {passive: false});
 });
 // 电视换页（比如进了服务器设置）时，手机这边跟着出现对应的表单
 setInterval(function(){ if (!document.hidden && curTab == 'search' && !inDetail) refreshState().catch(function(){}) }, 4000);

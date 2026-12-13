@@ -33,7 +33,7 @@ import androidx.media3.ui.PlayerView
  *
  * 按键逻辑（电视遥控器）：
  *   · OK           暂停 / 播放
- *   · 上           打开倍速菜单
+ *   · 上           快捷菜单：设为片头 / 设为片尾（按剧记住、每集自动跳过）/ 自动跳过开关 / 倍速
  *   · 下 / 菜单键   呼出底部操作栏（选集/上下集/倍速/解码/画幅/重播/刷新）
  *   · 左右         按设置里的步长快退 / 快进，按住连发
  *   · 返回         退出播放
@@ -1035,7 +1035,8 @@ class PlayerActivity : Activity() {
         else -> "适应"
     }
 
-    private fun showSpeedMenu() {
+    /** @param resumeAfter 从快捷菜单进来时播放器是暂停的，关掉倍速菜单要恢复播放 */
+    private fun showSpeedMenu(resumeAfter: Boolean = false) {
         val speeds = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
         val labels = speeds.map { speedLabel(it) }
         val cur = speeds.indexOfFirst {
@@ -1048,9 +1049,12 @@ class PlayerActivity : Activity() {
                 prefs.playbackSpeed = speeds[which]
                 updateSpeedAction()
                 d.dismiss()
-                showProgress()
             }
             .setNegativeButton("取消", null)
+            .setOnDismissListener {
+                if (resumeAfter) player?.play()
+                showProgress()
+            }
             .show()
     }
 
@@ -1392,56 +1396,82 @@ class PlayerActivity : Activity() {
         showSkipNotice("已取消自动播放下一集")
     }
 
-    /** 操作栏「片头片尾」：用当前播放位置一键标记，比手输秒数直观得多 */
+    /**
+     * 播放快捷菜单（遥控器 ↑ 键，操作栏「片头片尾」也是它）：
+     * 用「当前播放位置」一键标记片头结束 / 片尾开始，按剧记住，这部剧以后每一集都自动跳过。
+     * 打开菜单时先暂停，标记的就是用户看到的那一帧，不会因为菜单开着又往后走了几秒。
+     */
     private fun showSkipMenu() {
         val p = player ?: return
+        val wasPlaying = p.isPlaying
+        p.pause()
         val pos = p.currentPosition.coerceAtLeast(0L)
         val dur = p.duration
         val remain = if (dur > 0) (dur - pos).coerceAtLeast(0L) else 0L
-        val scope = if (skipFromSeries) "本剧设置" else "全局默认"
-        val title = "片头 " + (if (introMs > 0) formatTime(introMs) else "不跳") +
+        val name = seriesTitle.trim()
+        val scope = if (skipFromSeries) "本剧" else "默认"
+        val title = (if (name.isNotEmpty()) "《$name》  " else "") +
+            "片头 " + (if (introMs > 0) formatTime(introMs) else "不跳") +
             " · 片尾 " + (if (outroMs > 0) formatTime(outroMs) else "不跳") + "（$scope）"
         val items = mutableListOf<Pair<String, () -> Unit>>()
+        if (name.isNotEmpty()) {
+            items += "⏮  设为片头：当前 ${formatTime(pos)} 之前都是片头" to {
+                if (dur > 0 && pos > dur / 2) {
+                    toast("当前位置已经过了一半，不像片头，没有保存")
+                } else {
+                    val outro = prefs.seriesSkip(name)?.second ?: outroMs
+                    prefs.saveSeriesSkip(name, pos, outro)
+                    if (!prefs.skipIntroOutro) prefs.skipIntroOutro = true
+                    loadSkipSettings()
+                    introHandledFor = p.currentMediaItemIndex
+                    toast("已保存：《$name》每集自动跳过前 ${formatTime(pos)}")
+                }
+            }
+            if (dur > 0) {
+                items += "⏭  设为片尾：当前之后都是片尾（剩 ${formatTime(remain)}）" to {
+                    if (remain > dur / 2) {
+                        toast("离结尾还有一大半，不像片尾，没有保存")
+                    } else {
+                        val intro = prefs.seriesSkip(name)?.first ?: introMs
+                        prefs.saveSeriesSkip(name, intro, remain)
+                        if (!prefs.skipIntroOutro) prefs.skipIntroOutro = true
+                        loadSkipSettings()
+                        // 刚标完就停在片尾点上：这一集不立刻弹走，从下一集开始生效
+                        outroHandledFor = p.currentMediaItemIndex
+                        toast("已保存：《$name》每集最后 ${formatTime(remain)} 自动跳过")
+                    }
+                }
+            }
+            if (skipFromSeries) {
+                items += "↺  清除本剧的片头片尾" to {
+                    prefs.clearSeriesSkip(name)
+                    loadSkipSettings()
+                    toast("已清除《$name》的片头片尾设置")
+                }
+            }
+        }
         items += ("自动跳过片头片尾：" + (if (prefs.skipIntroOutro) "开" else "关")) to {
             prefs.skipIntroOutro = !prefs.skipIntroOutro
             loadSkipSettings()
             introHandledFor = p.currentMediaItemIndex
             toast(if (prefs.skipIntroOutro) "已开启自动跳过" else "已关闭自动跳过")
         }
-        items += "把当前位置 ${formatTime(pos)} 设为片头结束" to {
-            val outro = prefs.seriesSkip(seriesTitle)?.second ?: outroMs
-            prefs.saveSeriesSkip(seriesTitle, pos, outro)
-            if (!prefs.skipIntroOutro) prefs.skipIntroOutro = true
-            loadSkipSettings()
-            introHandledFor = p.currentMediaItemIndex
-            toast("本剧每集将自动跳过前 ${formatTime(pos)}")
-        }
-        if (dur > 0) {
-            items += "把当前位置设为片尾开始（剩 ${formatTime(remain)}）" to {
-                val intro = prefs.seriesSkip(seriesTitle)?.first ?: introMs
-                prefs.saveSeriesSkip(seriesTitle, intro, remain)
-                if (!prefs.skipIntroOutro) prefs.skipIntroOutro = true
-                loadSkipSettings()
-                // 刚标完就在片尾点上：别立刻被弹到下一集，从下一集开始生效
-                outroHandledFor = p.currentMediaItemIndex
-                toast("本剧每集将跳过最后 ${formatTime(remain)}")
-            }
-        }
-        if (skipFromSeries) {
-            items += "清除本剧设置（改用全局默认）" to {
-                prefs.clearSeriesSkip(seriesTitle)
-                loadSkipSettings()
-                toast("已清除，本剧改用全局默认")
-            }
-        }
+        items += ("倍速：" + speedLabel(p.playbackParameters.speed)) to { showSpeedMenu(resumeAfter = wasPlaying) }
+
+        var reopened = false
         android.app.AlertDialog.Builder(this)
             .setTitle(title)
             .setItems(items.map { it.first }.toTypedArray()) { d, which ->
+                reopened = items[which].first.startsWith("倍速")
                 items[which].second.invoke()
                 d.dismiss()
-                showProgress()
             }
             .setNegativeButton("关闭", null)
+            .setOnDismissListener {
+                // 进倍速子菜单时别急着恢复播放，交给倍速菜单收尾
+                if (!reopened && wasPlaying) player?.play()
+                showProgress()
+            }
             .show()
     }
 
@@ -1531,13 +1561,9 @@ class PlayerActivity : Activity() {
                 true
             }
             KeyEvent.KEYCODE_DPAD_UP -> {
-                // 直播没有倍速：上键和一众「呼出操作栏」的键一样用
-                if (isLive) {
-                    showActions()
-                    toast("直播不支持倍速")
-                } else {
-                    showSpeedMenu()
-                }
+                // 点播：↑ 打开快捷菜单（设片头 / 设片尾 / 自动跳过 / 倍速）；
+                // 直播没有片头片尾和倍速，和「呼出操作栏」一样用
+                if (isLive) showActions() else showSkipMenu()
                 true
             }
             KeyEvent.KEYCODE_DPAD_DOWN -> {

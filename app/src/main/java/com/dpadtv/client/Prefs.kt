@@ -498,7 +498,7 @@ class Prefs(ctx: Context) {
 }
 
 object HomeBar {
-    val DEFAULT = listOf("movie", "tv", "anime", "show", "search", "live", "history", "sources", "setup")
+    val DEFAULT = listOf("movie", "tv", "anime", "show", "search", "browse", "live", "history", "sources", "setup")
 
     /**
      * 把存下来的顺序和默认顺序合并。
@@ -523,9 +523,10 @@ object HomeBar {
         "anime" -> "动漫"
         "show" -> "综艺"
         "search" -> "搜索"
+        "browse" -> "片源"
         "live" -> "直播"
         "history" -> "最近播放"
-        "sources" -> "片源"
+        "sources" -> "片源管理"
         "setup" -> "设置"
         else -> id
     }

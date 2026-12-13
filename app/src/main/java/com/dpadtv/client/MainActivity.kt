@@ -311,6 +311,7 @@ class MainActivity : Activity() {
             "results" -> backFromResults()
             "serversettings" -> if (prefs.serverUrl.isEmpty()) super.onBackPressed() else showSetup()
             "detail" -> backFromDetail()
+            "browse" -> showRecommend()
             "live", "setup", "history" -> showRecommend()
             "sources" -> if (sourcesOrigin == "setup") showSetup() else showRecommend()
             "home" -> showRecommend()
@@ -3178,6 +3179,266 @@ class MainActivity : Activity() {
         })
     }
 
+    /* --------------------------------------------------------------- 浏览片源 */
+
+    /** 当前浏览的采集站 / 分类 / 已加载的片单（返回详情后原样恢复） */
+    private var browseSource: SourceConfig? = null
+    private var browseClasses: List<CmsClass> = emptyList()
+    private var browseClassesFor = ""
+    private var browseType = ""
+    private val browseItems = ArrayList<SearchItem>()
+    private var browsePage = 0
+    private var browsePageCount = 1
+    private var browseLoading = false
+    private var browseError = ""
+    private var browseSelection = 0
+    private var browseJob: Job? = null
+    /** 每次发起加载 +1：被取消的旧请求收尾时不能把新请求的「加载中」状态清掉 */
+    private var browseToken = 0
+    private var browseGrid: GridView? = null
+    private var browseStatus: TextView? = null
+    private var browseChips: LinearLayout? = null
+
+    private fun browseSources(): List<SourceConfig> = prefs.sources().filter { it.enabled && !it.isAdult }
+
+    /**
+     * 浏览片源：左边是启用的采集站（比如「红牛资源」），右边上方是该站的分类，
+     * 下面是海报网格，滚到底自动加载下一页。点海报进详情，返回时回到原来的位置。
+     */
+    private fun showBrowse() {
+        currentScreen = "browse"
+        val sources = browseSources()
+        val rowRoot = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(40), dp(22), dp(40), dp(16))
+            setBackgroundColor(Ui.BG)
+        }
+
+        /* ---- 左栏：采集站列表 ---- */
+        val left = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        left.addView(button("返回") { showRecommend() }, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)))
+        left.addView(TextView(this).apply {
+            text = "片源"
+            setTextSize(24f)
+            setTextColor(TEXT_COLOR)
+            setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
+            setPadding(dp(4), dp(14), 0, dp(8))
+        })
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        if (browseSource == null || sources.none { it.url == browseSource?.url }) {
+            browseSource = sources.firstOrNull()
+            browseItems.clear()
+        }
+        var activeRow: View? = null
+        sources.forEach { src ->
+            val active = src.url == browseSource?.url
+            val tv = TextView(this).apply {
+                text = src.name.ifEmpty { src.url.substringAfter("//").substringBefore('/') }
+                setTextSize(16f)
+                isSingleLine = true
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                setPadding(dp(16), 0, dp(12), 0)
+                gravity = Gravity.CENTER_VERTICAL
+                isFocusable = true
+                isFocusableInTouchMode = true
+                setTextColor(if (active) TEXT_COLOR else Ui.TEXT_DIM)
+                if (active) setTypeface(typeface, Typeface.BOLD)
+                setOnClickListener { selectBrowseSource(src) }
+            }
+            applyFocusStyle(
+                tv,
+                if (active) Ui.SURFACE_HI else Color.TRANSPARENT,
+                tv,
+                if (active) TEXT_COLOR else Ui.TEXT_DIM,
+                Ui.FOCUS,
+                focusScale = 1.03f,
+                inset = 2,
+                focusedText = Ui.BG,
+            )
+            list.addView(tv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46)))
+            if (active) activeRow = tv
+        }
+        if (sources.isEmpty()) {
+            list.addView(hintText("还没有启用的片源"))
+        }
+        list.addView(button("管理片源") { showSources() }, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)).apply { topMargin = dp(12) })
+        left.addView(ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            addView(list)
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        rowRoot.addView(left, LinearLayout.LayoutParams(dp(210), ViewGroup.LayoutParams.MATCH_PARENT))
+
+        /* ---- 右栏：分类 + 海报网格 ---- */
+        val right = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(28), 0, 0, 0)
+        }
+        val chips = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(4), 0, dp(4))
+        }
+        browseChips = chips
+        right.addView(hScroll(chips))
+        val status = TextView(this).apply {
+            setTextSize(13f)
+            setTextColor(Ui.TEXT_FAINT)
+            setPadding(dp(4), dp(6), 0, dp(4))
+        }
+        browseStatus = status
+        right.addView(status)
+        val grid = posterGrid(5).apply { setPadding(0, dp(6), 0, dp(24)) }
+        grid.adapter = object : BaseAdapter() {
+            override fun getCount() = browseItems.size
+            override fun getItem(position: Int): Any = browseItems[position]
+            override fun getItemId(position: Int) = position.toLong()
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val holder = (convertView?.tag as? PosterHolder) ?: buildPoster()
+                val item = browseItems[position]
+                bindPoster(holder, item.pic, item.name,
+                    meta = listOf(item.year, item.remarks).filter { v -> v.isNotBlank() }.joinToString(" · "))
+                return holder.cell
+            }
+        }
+        grid.setOnItemClickListener { _, _, pos, _ ->
+            browseItems.getOrNull(pos)?.let {
+                browseSelection = pos
+                openDetail(it, from = "browse")
+            }
+        }
+        grid.setOnScrollListener(object : android.widget.AbsListView.OnScrollListener {
+            override fun onScrollStateChanged(view: android.widget.AbsListView, state: Int) = Unit
+            override fun onScroll(view: android.widget.AbsListView, first: Int, visible: Int, total: Int) {
+                if (total > 0 && first + visible >= total - 6) loadBrowse(more = true)
+            }
+        })
+        grid.setOnItemSelectedListener(object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(p: android.widget.AdapterView<*>?, v: View?, pos: Int, id: Long) {
+                browseSelection = pos
+                if (pos >= browseItems.size - 10) loadBrowse(more = true)
+            }
+            override fun onNothingSelected(p: android.widget.AdapterView<*>?) = Unit
+        })
+        browseGrid = grid
+        right.addView(grid, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        rowRoot.addView(right, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+
+        setScreen(rowRoot, focusFirst = false)
+        renderBrowseChips()
+        updateBrowseStatus()
+        val src = browseSource
+        when {
+            src == null -> activeRow?.requestFocus() ?: firstFocusable(left)?.requestFocus()
+            browseClassesFor != src.url -> {
+                loadBrowseClasses(src)
+                loadBrowse(more = false)
+                (activeRow ?: firstFocusable(left))?.requestFocus()
+            }
+            browseItems.isEmpty() -> {
+                loadBrowse(more = false)
+                (activeRow ?: firstFocusable(left))?.requestFocus()
+            }
+            else -> grid.post {
+                // 从详情页返回：焦点回到刚才那张海报
+                grid.setSelection(browseSelection.coerceIn(0, browseItems.lastIndex))
+                grid.requestFocus()
+            }
+        }
+    }
+
+    private fun selectBrowseSource(src: SourceConfig) {
+        if (src.url == browseSource?.url && browseItems.isNotEmpty()) {
+            browseGrid?.requestFocus()
+            return
+        }
+        browseSource = src
+        browseType = ""
+        browseItems.clear()
+        browseClasses = emptyList()
+        browseClassesFor = ""
+        browseSelection = 0
+        showBrowse()
+    }
+
+    private fun renderBrowseChips() {
+        val chips = browseChips ?: return
+        chips.removeAllViews()
+        val all = listOf(CmsClass("", "全部")) + browseClasses
+        all.forEach { c ->
+            chips.addView(chip(c.name, active = c.id == browseType) {
+                if (c.id != browseType) {
+                    browseType = c.id
+                    browseItems.clear()
+                    browseSelection = 0
+                    renderBrowseChips()
+                    (browseGrid?.adapter as? BaseAdapter)?.notifyDataSetChanged()
+                    loadBrowse(more = false)
+                }
+            })
+        }
+    }
+
+    private fun updateBrowseStatus() {
+        val st = browseStatus ?: return
+        val src = browseSource
+        st.text = when {
+            src == null -> "没有可浏览的片源：先去「管理片源」添加或启用"
+            browseError.isNotEmpty() && browseItems.isEmpty() -> "加载失败：$browseError（换个分类或片源试试）"
+            browseLoading && browseItems.isEmpty() -> "正在加载 ${src.name} …"
+            browseItems.isEmpty() -> "这个分类下没有内容"
+            else -> "${src.name}  ·  已加载 ${browseItems.size} 部  ·  第 $browsePage / $browsePageCount 页" +
+                if (browseLoading) "  ·  加载中…" else ""
+        }
+        st.setTextColor(if (browseError.isNotEmpty() && browseItems.isEmpty()) Ui.DANGER else Ui.TEXT_FAINT)
+    }
+
+    private fun loadBrowseClasses(src: SourceConfig) {
+        scope.launch {
+            val classes = withContext(Dispatchers.IO) { runCatching { api.cmsClasses(src) }.getOrDefault(emptyList()) }
+            if (browseSource?.url != src.url) return@launch
+            browseClasses = classes
+            browseClassesFor = src.url
+            if (currentScreen == "browse") renderBrowseChips()
+        }
+    }
+
+    private fun loadBrowse(more: Boolean) {
+        val src = browseSource ?: return
+        if (more && (browseLoading || browsePage >= browsePageCount || browseItems.isEmpty())) return
+        if (!more) {
+            browseJob?.cancel()
+            browsePage = 0
+            browsePageCount = 1
+        }
+        val page = browsePage + 1
+        val type = browseType
+        val token = ++browseToken
+        browseLoading = true
+        browseError = ""
+        updateBrowseStatus()
+        browseJob = scope.launch {
+            try {
+                val res = withContext(Dispatchers.IO) { api.cmsPage(src, type, page) }
+                if (browseSource?.url != src.url || browseType != type) return@launch
+                val known = browseItems.map { it.vodId }.toHashSet()
+                browseItems.addAll(res.items.filter { known.add(it.vodId) })
+                browsePage = page
+                browsePageCount = maxOf(res.pageCount, page)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                browseError = describe(e)
+            } finally {
+                if (token == browseToken) browseLoading = false
+            }
+            if (currentScreen == "browse") {
+                (browseGrid?.adapter as? BaseAdapter)?.notifyDataSetChanged()
+                updateBrowseStatus()
+            }
+        }
+    }
+
     /* --------------------------------------------------------------- 手机遥控 */
 
     /** MainActivity 是否在前台（播放器盖在上面时为 false） */
@@ -3769,7 +4030,10 @@ class MainActivity : Activity() {
                 guardRowEdges(tile, s)
                 s.addView(tile)
             }
-            val sc = hScroll(s).apply { clipChildren = false }
+            val sc = SmoothHScroll(this).apply {
+                clipChildren = false
+                addView(s)
+            }
             col.addView(sc)
             strip = s
             stripScroll = sc
@@ -3830,6 +4094,7 @@ class MainActivity : Activity() {
             inset = 0,
             radiusDp = Ui.R_BTN,
             focusedText = Ui.BG,
+            onFocusChanged = { has -> if (has) revealInRow(tile) },
         )
         return tile
     }
@@ -3857,6 +4122,7 @@ class MainActivity : Activity() {
         when (detailFrom) {
             "history" -> showHistoryCards()
             "recommend" -> showRecommend()
+            "browse" -> showBrowse()
             else -> if (lastResults.isNotEmpty()) showResults() else showRecommend()
         }
     }
@@ -4513,6 +4779,12 @@ class MainActivity : Activity() {
     private fun focusRing(radiusDp: Int = Ui.R_CARD): android.graphics.drawable.Drawable =
         Ui.bg(this, Color.TRANSPARENT, radiusDp, 0, 3, Ui.FOCUS)
 
+    /** 卡片聚焦时让所在的横向行平滑滚到能看见它（后面再露出半张卡） */
+    private fun revealInRow(v: View) {
+        val row = v.parent?.parent as? SmoothHScroll ?: return
+        row.reveal(v, (v.width * 0.55f).toInt() + dp(22))
+    }
+
     /** 横向片单里左右到头就停住：否则焦点会斜着跳进上一行 / 下一行的某张卡 */
     private fun guardRowEdges(card: View, strip: LinearLayout, extra: ((Int) -> Boolean)? = null) {
         card.setOnKeyListener { v, code, ev ->
@@ -4606,9 +4878,13 @@ class MainActivity : Activity() {
         cell.setOnFocusChangeListener { _, has ->
             frame.foreground = if (has) ring else null
             frame.animate().scaleX(if (has) 1.1f else 1f).scaleY(if (has) 1.1f else 1f)
-                .translationZ(if (has) dp(14).toFloat() else 0f).setDuration(150).start()
+                .translationZ(if (has) dp(14).toFloat() else 0f).setDuration(200)
+                .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
             t.setTextColor(if (has) TEXT_COLOR else Ui.TEXT_DIM)
-            if (has) onFocus()
+            if (has) {
+                revealInRow(cell)
+                onFocus()
+            }
         }
         cell.setOnClickListener { onClick() }
         img.tag = cover
@@ -4681,8 +4957,12 @@ class MainActivity : Activity() {
         card.setOnFocusChangeListener { _, has ->
             card.foreground = if (has) ring else null
             card.animate().scaleX(if (has) 1.08f else 1f).scaleY(if (has) 1.08f else 1f)
-                .translationZ(if (has) dp(14).toFloat() else 0f).setDuration(150).start()
-            if (has) onFocus()
+                .translationZ(if (has) dp(14).toFloat() else 0f).setDuration(200)
+                .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+            if (has) {
+                revealInRow(card)
+                onFocus()
+            }
         }
         card.setOnClickListener { resumeHistory(h) }
         card.setOnLongClickListener {
@@ -4717,9 +4997,10 @@ class MainActivity : Activity() {
             // 上下左右留出放大 1.1 倍和阴影的空间，否则焦点卡会被滚动容器裁掉
             setPadding(dp(12), dp(16), dp(48), dp(14))
         }
-        block.addView(hScroll(strip).apply {
+        block.addView(SmoothHScroll(this).apply {
             clipChildren = false
             clipToPadding = false
+            addView(strip)
         })
         return block to strip
     }
@@ -4742,7 +5023,7 @@ class MainActivity : Activity() {
     private val shelfStrips = mutableMapOf<String, LinearLayout>()
     private val shelfBlocks = mutableMapOf<String, View>()
     private var continueHost: LinearLayout? = null
-    private var homeScroll: ScrollView? = null
+    private var homeScroll: SmoothVScroll? = null
     private var homeBackdrop: ImageView? = null
     private var heroTitle: TextView? = null
     private var heroMeta: TextView? = null
@@ -4793,7 +5074,7 @@ class MainActivity : Activity() {
         val bar = homeBar
         val focused = currentFocus
         if (bar != null && (focused == null || !isInBar(focused, bar))) {
-            homeScroll?.smoothScrollTo(0, 0)
+            homeScroll?.animateTo(0)
             val target = bar.findViewWithTag<View>(TAG_ACTIVE_TAB) ?: firstFocusable(bar)
             if (target != null) {
                 target.requestFocus()
@@ -4850,7 +5131,7 @@ class MainActivity : Activity() {
                     break
                 }
             }
-            sv.smoothScrollTo(0, (top - dp(4)).coerceAtLeast(0))
+            sv.animateTo((top - dp(4)).coerceAtLeast(0))
         }
     }
 
@@ -4907,12 +5188,13 @@ class MainActivity : Activity() {
                 "anime" -> bar.addView(navTab("动漫", mediaType == "anime") { switchCategory("anime") })
                 "show" -> bar.addView(navTab("综艺", mediaType == "show") { switchCategory("show") })
                 "search" -> bar.addView(navTab("搜索", false) { showHome() })
+                "browse" -> bar.addView(navTab("片源", false) { showBrowse() })
                 "live" -> bar.addView(navTab("直播", false) {
                     liveChannels = emptyList()
                     showLive()
                 })
                 "history" -> bar.addView(navTab("最近播放", false) { showHistoryCards() })
-                "sources" -> bar.addView(navTab("片源", false) { showSources() })
+                "sources" -> bar.addView(navTab("片源管理", false) { showSources() })
                 "setup" -> bar.addView(navTab("设置", false) { showSetup() })
             }
         }
@@ -4967,10 +5249,7 @@ class MainActivity : Activity() {
             clipChildren = false
             clipToPadding = false
         }
-        val vs = ScrollView(this).apply {
-            isVerticalScrollBarEnabled = false
-            isFocusable = false
-            descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+        val vs = SmoothVScroll(this).apply {
             clipChildren = false
             clipToPadding = false
             // 底部留白：最后一行也能滚到片单区顶部
@@ -5038,7 +5317,7 @@ class MainActivity : Activity() {
                 .sortedBy { (it.value.parent as? ViewGroup)?.indexOfChild(it.value) ?: 0 }
                 .firstNotNullOfOrNull { shelfStrips[it.key]?.takeIf { s -> s.childCount > 0 } }
             ?: return false
-        homeScroll?.smoothScrollTo(0, 0)
+        homeScroll?.animateTo(0)
         return strip.getChildAt(0).requestFocus()
     }
 
