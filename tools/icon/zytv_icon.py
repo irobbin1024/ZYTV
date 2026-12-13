@@ -20,15 +20,49 @@ def rr(ctx, x, y, w, h, r):
     ctx.close_path()
 
 BODY = (24, 37, 60, 42, 9)
-EAR_L = [(27, 47), (31, 22.5), (46, 38)]
-EAR_R = [(108 - x, y) for x, y in reversed(EAR_L)]
+# 耳朵：贝塞尔曲线画的圆润猫耳 —— 外侧微微鼓、耳尖是圆的、内侧弧线顺着机身顶边收进去，
+# 整只耳朵略向外倾，看起来是从机身两个上角「长」出来的，而不是插上去的两个三角形。
+# 每段是 (控制点1, 控制点2, 终点)；右耳由左耳镜像并反向绕行得到（和机身同向，重叠处不会被挖空）。
+EAR_START = (27.6, 47.0)
+EAR_SEGS = [
+    ((26.4, 39.5), (27.0, 31.0), (29.6, 26.6)),   # 外侧边，向上微鼓
+    ((30.6, 24.9), (32.6, 24.3), (34.2, 25.3)),   # 圆耳尖
+    ((38.8, 28.2), (43.2, 32.4), (47.6, 37.6)),   # 内侧边，顺势落到机身顶上
+    ((48.4, 38.6), (48.6, 41.0), (48.0, 44.0)),   # 埋进机身里收口
+]
+
+def ear_points(side, scale=1.0, center=None):
+    """返回 (起点, 段列表)。side=-1 左耳，1 右耳；scale/center 用来生成内耳。"""
+    start, segs = EAR_START, EAR_SEGS
+    if center is not None:
+        cx, cy = center
+        f = lambda p: ((p[0] - cx) * scale + cx, (p[1] - cy) * scale + cy)
+        start = f(start); segs = [tuple(f(p) for p in seg) for seg in segs]
+    if side > 0:
+        m = lambda p: (108 - p[0], p[1])
+        pts = [start] + [seg[2] for seg in segs]
+        rev = []
+        for i in range(len(segs) - 1, -1, -1):
+            c1, c2, _ = segs[i]
+            rev.append((m(c2), m(c1), m(pts[i])))
+        return m(pts[-1]), rev
+    return start, segs
+
+def ear_path(c, side, scale=1.0, center=None):
+    start, segs = ear_points(side, scale, center)
+    c.move_to(*start)
+    for c1, c2, p in segs:
+        c.curve_to(*c1, *c2, *p)
+    c.close_path()
+
+EAR_CENTER = (35.5, 34.5)
 SCREEN = (29.5, 42.5, 38, 31, 7)
 PANEL_X = 71
 
 def silhouette(ctx):
     rr(ctx, *BODY)
-    for ear in (EAR_L, EAR_R):
-        ctx.move_to(*ear[0]); [ctx.line_to(*p) for p in ear[1:]]; ctx.close_path()
+    for side in (-1, 1):
+        ear_path(ctx, side)
 
 def surface():
     s = cairo.ImageSurface(cairo.FORMAT_ARGB32, M, M); c = cairo.Context(s); c.scale(U, U)
@@ -88,29 +122,49 @@ def master():
     b[..., :3] = (b[..., :3] + n[..., None] * 0.35).clip(0, 255)
     img.alpha_composite(Image.fromarray(b.astype(np.uint8), 'RGBA'))
 
-    # 4) 机身边缘：底部暗边、顶部高光线
-    def rim(c):
-        rr(c, *BODY); c.set_line_width(0.7)
-        g = cairo.LinearGradient(0, 37, 0, 79)
-        g.add_color_stop_rgba(0, 1, 1, 1, 0.9); g.add_color_stop_rgba(0.35, 1, 1, 1, 0.0)
-        g.add_color_stop_rgba(0.7, 0.45, 0.33, 0.22, 0.0); g.add_color_stop_rgba(1, 0.45, 0.33, 0.22, 0.55)
-        c.set_source(g); c.stroke()
-    img.alpha_composite(layer(rim))
+    # 4) 机身边缘：沿整个外轮廓（含耳朵）取边 —— 顶部一圈亮边、底部一圈暗边，耳朵和机身之间没有接缝
+    sil = np.array(layer(lambda c: (silhouette(c), c.set_source_rgb(1, 1, 1), c.set_line_width(2.4),
+                                    c.fill_preserve(), c.stroke())))[..., 3].astype(np.float32) / 255
+    sh = int(0.55 * U)
+    below = np.zeros_like(sil); below[sh:] = sil[:-sh]        # 轮廓整体下移一点
+    above = np.zeros_like(sil); above[:-sh] = sil[sh:]        # 轮廓整体上移一点
+    top_edge = (sil * (1 - below)).clip(0, 1)
+    bot_edge = (sil * (1 - above)).clip(0, 1)
+    edge = np.zeros((M, M, 4), np.float32)
+    hi = np.array(Image.fromarray((top_edge * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(0.25 * U))).astype(np.float32) / 255
+    lo = np.array(Image.fromarray((bot_edge * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(0.3 * U))).astype(np.float32) / 255
+    edge[..., :3] = 255; edge[..., 3] = hi * 200 * sil
+    img.alpha_composite(Image.fromarray(edge.astype(np.uint8), 'RGBA'))
+    edge2 = np.zeros((M, M, 4), np.float32); edge2[..., 0] = 115; edge2[..., 1] = 84; edge2[..., 2] = 56
+    edge2[..., 3] = lo * 130 * sil
+    img.alpha_composite(Image.fromarray(edge2.astype(np.uint8), 'RGBA'))
 
-    # 5) 耳朵内侧：浅粉的凹面，靠耳尖一侧更暗（受光从左上来）
+    # 5) 耳朵的体积：耳朵外缘往后转的弧面稍暗，越往耳根越淡，到机身处完全消失
+    def ear_shade(c):
+        for side in (-1, 1):
+            cx = EAR_CENTER[0] if side < 0 else 108 - EAR_CENTER[0]
+            c.save(); ear_path(c, side); c.clip()
+            c.push_group()
+            g = cairo.RadialGradient(cx, EAR_CENTER[1] + 2, 4, cx, EAR_CENTER[1] + 2, 12)
+            g.add_color_stop_rgba(0, 0, 0, 0, 0); g.add_color_stop_rgba(0.75, 0.45, 0.32, 0.22, 0.0); g.add_color_stop_rgba(1, 0.45, 0.32, 0.22, 0.16)
+            c.set_source(g); c.paint()
+            c.pop_group_to_source()
+            fade = cairo.LinearGradient(0, 30, 0, 38)
+            fade.add_color_stop_rgba(0, 0, 0, 0, 1); fade.add_color_stop_rgba(1, 0, 0, 0, 0)
+            c.mask(fade); c.restore()
+    img.alpha_composite(layer(ear_shade).filter(ImageFilter.GaussianBlur(0.3 * U)))
+
+    # 6) 耳朵内侧：浅粉的凹面，耳尖处最深，往下渐渐融进米白机身（不画硬边）
     def inner_ears(c):
-        for ear in (EAR_L, EAR_R):
-            cx = sum(p[0] for p in ear) / 3; cy = sum(p[1] for p in ear) / 3 + 1.5
-            pts = [((x - cx) * 0.5 + cx, (y - cy) * 0.5 + cy) for x, y in ear]
-            c.move_to(*pts[0]); [c.line_to(*p) for p in pts[1:]]; c.close_path()
-            tip = min(pts, key=lambda p: p[1])
-            g = cairo.LinearGradient(tip[0], tip[1], cx, cy + 5)
-            g.add_color_stop_rgb(0, 0.80, 0.50, 0.46); g.add_color_stop_rgb(0.6, 0.95, 0.70, 0.63); g.add_color_stop_rgb(1, 0.99, 0.86, 0.79)
-            c.set_source(g); c.fill_preserve()
-            c.set_line_width(0.5); c.set_source_rgba(0.55, 0.32, 0.28, 0.35); c.stroke()
-    img.alpha_composite(layer(inner_ears).filter(ImageFilter.GaussianBlur(0.12 * U)))
+        for side in (-1, 1):
+            cx = EAR_CENTER[0] if side < 0 else 108 - EAR_CENTER[0]
+            c.save(); ear_path(c, side, 0.56, (EAR_CENTER[0], EAR_CENTER[1] + 1.2)) if side < 0 else ear_path(c, side, 0.56, (EAR_CENTER[0], EAR_CENTER[1] + 1.2))
+            g = cairo.LinearGradient(cx, EAR_CENTER[1] - 8, cx, EAR_CENTER[1] + 7)
+            g.add_color_stop_rgba(0, 0.86, 0.52, 0.48, 1); g.add_color_stop_rgba(0.55, 0.96, 0.72, 0.65, 0.95); g.add_color_stop_rgba(1, 0.99, 0.88, 0.80, 0.0)
+            c.set_source(g); c.fill(); c.restore()
+    img.alpha_composite(layer(inner_ears).filter(ImageFilter.GaussianBlur(0.2 * U)))
 
-    # 6) 屏幕凹槽：深色边框 + 内阴影
+    # 7) 屏幕凹槽：深色边框 + 内阴影
     x, y, w, h, r = SCREEN
     def bezel(c):
         rr(c, x - 2.2, y - 2.2, w + 4.4, h + 4.4, r + 2)
