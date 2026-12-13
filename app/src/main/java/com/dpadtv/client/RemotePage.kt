@@ -79,6 +79,13 @@ h3{font-size:13px;font-weight:600;color:#6e6e78;margin:18px 0 8px;letter-spacing
 .tabs button.on{color:#ff8a3d}
 .toast{position:fixed;left:50%;bottom:calc(92px + env(safe-area-inset-bottom));transform:translateX(-50%);background:rgba(36,36,43,.96);color:#f5f5f7;padding:10px 18px;border-radius:999px;font-size:14px;opacity:0;transition:opacity .2s;pointer-events:none;z-index:9;max-width:86vw;text-align:center}
 .toast.on{opacity:1}
+.srv{background:#17171c;border:1px solid #2e2e37;border-radius:16px;padding:16px;margin:8px 0 6px}
+.srv h4{margin:0 0 4px;font-size:17px}
+.srv p{margin:0 0 12px;color:#a1a1aa;font-size:13px}
+.srv label{display:block;font-size:12px;color:#6e6e78;margin:10px 0 4px}
+.srv input{width:100%;height:46px;border-radius:12px;border:1px solid #2e2e37;background:#0f0f13;color:#f5f5f7;padding:0 14px;font-size:16px;outline:none}
+.srv input:focus{border-color:#ff8a3d}
+.srv .btn{width:100%;margin-top:14px}
 </style>
 </head>
 <body>
@@ -91,6 +98,7 @@ h3{font-size:13px;font-weight:600;color:#6e6e78;margin:18px 0 8px;letter-spacing
 </div>
 
 <div id="v-search" class="view on">
+  <div id="srv"></div>
   <div id="quick"></div>
   <div id="res"></div>
 </div>
@@ -109,6 +117,7 @@ h3{font-size:13px;font-weight:600;color:#6e6e78;margin:18px 0 8px;letter-spacing
     <button data-k="playpause">播放 / 暂停</button>
     <button data-k="menu">菜单</button>
   </div>
+  <div class="keys" style="grid-template-columns:1fr"><button onclick="showServer(true)">填写服务器地址</button></div>
   <div class="hint">方向键和 OK 会直接作用在电视当前的界面上</div>
 </div>
 
@@ -148,6 +157,34 @@ function chips(title, arr, cls){
   if (!arr || !arr.length) return '';
   return '<h3>' + esc(title) + '</h3><div class="chips">' + arr.map(function(w){
     return '<span class="chip ' + (cls||'') + '" data-w="' + esc(w) + '">' + esc(w) + '</span>'}).join('') + '</div>';
+}
+var srvForced = false, srvUrl = '';
+function showServer(force){
+  srvForced = !!force; tab('search');
+  renderServer({needed: true, url: srvUrl});
+  setTimeout(function(){ var i = el('su'); if (i && !i.value) i.focus() }, 50);
+}
+function renderServer(sv){
+  var box = el('srv');
+  if (!sv || !(sv.needed || srvForced)) { box.innerHTML = ''; return }
+  if (box.innerHTML && document.activeElement && box.contains(document.activeElement)) return;
+  srvUrl = sv.url || srvUrl;
+  box.innerHTML = '<div class="srv"><h4>连接 LibreTV 服务器</h4><p>在这里填好，电视会自动填入并连接</p>' +
+    '<form id="sform"><label>服务器地址</label><input id="su" type="url" inputmode="url" autocapitalize="off" autocorrect="off" placeholder="http://192.168.1.10:8899" value="' + esc(sv.url || '') + '">' +
+    '<label>访问密码</label><input id="sp" type="password" placeholder="没设密码可留空">' +
+    '<button class="btn" type="submit">连接</button></form></div>';
+  el('sform').addEventListener('submit', function(e){
+    e.preventDefault();
+    var u = el('su').value.trim(); if (!u) { el('su').focus(); return }
+    var b = box.querySelector('.btn'); b.textContent = '连接中…'; b.disabled = true;
+    api('/api/server', {url: u, pwd: el('sp').value}).then(function(j){
+      b.disabled = false; b.textContent = '连接';
+      if (j.ok) { toast(j.message || '已连接'); srvForced = false; srvUrl = u; box.innerHTML = ''; refreshState() }
+    }).catch(function(){ b.disabled = false; b.textContent = '连接' });
+  });
+}
+function refreshState(){
+  return api('/api/state').then(function(st){ renderServer(st.server); renderQuick(st); return st });
 }
 function renderQuick(st){
   el('quick').innerHTML = chips('最近搜索', st.recent) + chips('热门', st.hot);
@@ -236,7 +273,10 @@ Array.prototype.forEach.call(document.querySelectorAll('[data-k]'), function(b){
     api('/api/key', {k: b.getAttribute('data-k')}).catch(function(){});
   });
 });
+// 电视换页（比如进了服务器设置）时，手机这边跟着出现对应的表单
+setInterval(function(){ if (!document.hidden && curTab == 'search' && !inDetail) refreshState().catch(function(){}) }, 4000);
 api('/api/state').then(function(st){
+  renderServer(st.server);
   renderQuick(st);
   if (st.query) { el('kw').value = st.query; lastQuery = st.query }
   if (st.results && st.results.length) renderResults(st.results, st.query || '');

@@ -1822,18 +1822,47 @@ class MainActivity : Activity() {
     }
 
     /** 服务器设置：只负责地址与密码，其他入口都在设置摘要页 */
+    /** 服务器设置页的两个输入框：手机遥控填表时要把内容同步写进来 */
+    private var serverUrlField: EditText? = null
+    private var serverPwdField: EditText? = null
+
+    /**
+     * 连接服务器（阻塞，在后台线程调）：查状态 → 需要密码就登录。
+     * 返回 (状态, 新的 Api)；密码不对抛异常。电视上按按钮、手机遥控提交都走这里。
+     */
+    private fun connectBlocking(url: String, pwd: String): Pair<AppStatus, Api> {
+        val a = Api(url)
+        val st = a.status()
+        val verified = if (st.passwordRequired && !st.verified) a.login(pwd).verified else st.verified
+        if (st.passwordRequired && !verified) throw IllegalStateException("密码不对")
+        return st to a
+    }
+
+    /** 连接成功后落盘并刷新界面（主线程） */
+    private fun applyConnected(url: String, pwd: String, st: AppStatus, a: Api) {
+        api = a
+        imageLoader = ImageLoader(a)
+        prefs.serverUrl = url
+        prefs.password = pwd
+        a.currentCookie()?.let { prefs.cookie = it }
+        toast("已连接 v${st.version}")
+        seedFromServer(st)
+        showSetup()
+    }
+
     private fun showServerSettings() {
         currentScreen = "serversettings"
-        val col = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+        val rowRoot = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
             setPadding(dp(48), dp(22), dp(48), dp(22))
         }
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         // 首次启动时没有「上一页」可回：直接退出应用，而不是原地重绘同一个页面
         val backFromServer: () -> Unit = {
             if (prefs.serverUrl.isEmpty()) finish() else showSetup()
         }
         col.addView(topBar("服务器设置", back = backFromServer))
-        col.addView(hintText("填写 LibreTV 服务端的地址与访问密码"))
+        col.addView(hintText("填写 LibreTV 服务端的地址与访问密码（按 OK 用遥控器输入，或用手机扫右边的二维码）"))
 
         // 输入框的 hint 依赖 BuildConfig.DEFAULT_URL，开源版里它是空的 ——
         // 所以字段名必须显式写在框上方，不能指望占位文字。
@@ -1841,11 +1870,14 @@ class MainActivity : Activity() {
         val urlField = field(
             "http://192.168.1.10:8899",
             prefs.serverUrl.ifEmpty { BuildConfig.DEFAULT_URL },
+            autoIme = false,
         )
         col.addView(urlField)
         col.addView(sectionLabel("访问密码"))
-        val pwdField = field("服务端设置的访问密码", prefs.password, password = true)
+        val pwdField = field("服务端设置的访问密码", prefs.password, password = true, autoIme = false)
         col.addView(pwdField)
+        serverUrlField = urlField
+        serverPwdField = pwdField
 
         val statusLine = TextView(this).apply {
             setText(if (prefs.serverUrl.isEmpty()) "未连接" else "上次连接：" + prefs.serverUrl)
@@ -1857,31 +1889,13 @@ class MainActivity : Activity() {
 
         val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         bar.addView(button("连接并登录", primary = true) {
-            val url = urlField.text.toString().trim()
+            val url = urlField.text.toString().trim().trimEnd('/')
             val pwd = pwdField.text.toString()
             if (url.isEmpty()) {
                 toast("请填服务器地址")
                 return@button
             }
-            api = Api(url)
-            api.restoreCookie(prefs.cookie)
-            imageLoader = ImageLoader(api)
-            runApi("正在连接…", {
-                val st = api.status()
-                val verified = if (st.passwordRequired && !st.verified) {
-                    api.login(pwd).verified
-                } else {
-                    st.verified
-                }
-                Triple(st, verified, pwd)
-            }, { (st, verified, pw) ->
-                prefs.serverUrl = url
-                prefs.password = pw
-                api.currentCookie()?.let { prefs.cookie = it }
-                toast(if (verified) "已连接 v${st.version}" else "已连接，但登录未生效")
-                seedFromServer(st)
-                showSetup()
-            })
+            runApi("正在连接…", { connectBlocking(url, pwd) }, { (st, a) -> applyConnected(url, pwd, st, a) })
         })
         bar.addView(button("返回") {
             // 改了没提交也要存下来，避免白填
@@ -1895,7 +1909,16 @@ class MainActivity : Activity() {
         })
         col.addView(hScroll(bar))
 
-        setScreen(ScrollView(this).apply { addView(col) })
+        rowRoot.addView(
+            ScrollView(this).apply { addView(col) },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f),
+        )
+        rowRoot.addView(
+            phoneQrCard("用手机填写", "扫码后在手机上填服务器地址和密码，\n电视自动填入并连接"),
+            LinearLayout.LayoutParams(dp(280), ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(36) },
+        )
+        setScreen(rowRoot, focusFirst = false)
+        // 焦点落在地址框但不弹输入法（电视输入法会盖住半个屏幕）：按 OK 才开始打字
         urlField.requestFocus()
     }
 
@@ -3016,6 +3039,22 @@ class MainActivity : Activity() {
         rowRoot.addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
 
         /* ---- 右栏：手机扫码 ---- */
+        val qrCard = phoneQrCard("用手机搜", "扫码后手机打字、点选结果和集数，\n电视同步显示并直接开播")
+        rowRoot.addView(qrCard, LinearLayout.LayoutParams(dp(280), ViewGroup.LayoutParams.WRAP_CONTENT)
+            .apply { leftMargin = dp(36) })
+
+        setScreen(frame, focusFirst = false)
+        // 不默认聚焦输入框：一聚焦电视输入法就弹出来，把右边的二维码整个盖住。
+        // 有草稿（手机刚输入过）→ 焦点给「搜索」；否则给第一个可点的词；按 ↑ 才进输入框打字
+        val initial = if (searchDraft.isNotBlank()) searchBtn else (firstChip ?: searchBtn)
+        frame.post { initial.requestFocus() }
+    }
+
+    /**
+     * 「手机扫码」卡片：搜索页和服务器设置页共用。扫的是同一个遥控网页，
+     * 网页会根据电视当前在哪一页，显示搜索或「填写服务器」表单。
+     */
+    private fun phoneQrCard(title: String, desc: String): LinearLayout {
         val qrCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
@@ -3023,13 +3062,13 @@ class MainActivity : Activity() {
             background = Ui.bg(this@MainActivity, Ui.SURFACE, 20, 0, 1, Ui.STROKE)
         }
         qrCard.addView(TextView(this).apply {
-            text = "用手机搜"
+            text = title
             setTextSize(19f)
             setTextColor(TEXT_COLOR)
             setTypeface(typeface, Typeface.BOLD)
         })
         qrCard.addView(TextView(this).apply {
-            text = "扫码后手机打字、点选结果和集数，\n电视同步显示并直接开播"
+            text = desc
             setTextSize(13f)
             setTextColor(Ui.TEXT_DIM)
             gravity = Gravity.CENTER
@@ -3039,12 +3078,11 @@ class MainActivity : Activity() {
         val running = ensureRemoteServer()
         val url = remoteUrl()
         val qrSize = dp(196)
-        val qr = ImageView(this).apply {
+        qrCard.addView(ImageView(this).apply {
             background = Ui.bg(this@MainActivity, 0xFFFFFFFF.toInt(), 12)
             setPadding(dp(8), dp(8), dp(8), dp(8))
             qrBitmap(url, qrSize)?.let { setImageBitmap(it) }
-        }
-        qrCard.addView(qr, LinearLayout.LayoutParams(qrSize + dp(16), qrSize + dp(16)))
+        }, LinearLayout.LayoutParams(qrSize + dp(16), qrSize + dp(16)))
         qrCard.addView(TextView(this).apply {
             text = if (running) url.substringBefore("/?") else "遥控服务没启动（端口被占用），重开 App 试试"
             setTextSize(12f)
@@ -3059,14 +3097,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
             setPadding(0, dp(4), 0, 0)
         })
-        rowRoot.addView(qrCard, LinearLayout.LayoutParams(dp(280), ViewGroup.LayoutParams.WRAP_CONTENT)
-            .apply { leftMargin = dp(36) })
-
-        setScreen(frame, focusFirst = false)
-        // 不默认聚焦输入框：一聚焦电视输入法就弹出来，把右边的二维码整个盖住。
-        // 有草稿（手机刚输入过）→ 焦点给「搜索」；否则给第一个可点的词；按 ↑ 才进输入框打字
-        val initial = if (searchDraft.isNotBlank()) searchBtn else (firstChip ?: searchBtn)
-        frame.post { initial.requestFocus() }
+        return qrCard
     }
 
     /** 清空搜索记录：误按一下就要重新攒，先问一句 */
@@ -3276,6 +3307,9 @@ class MainActivity : Activity() {
         override fun state(): org.json.JSONObject = onMain {
             val o = org.json.JSONObject().put("ok", true).put("screen", currentScreen)
             o.put("query", lastQuery)
+            o.put("server", org.json.JSONObject()
+                .put("url", prefs.serverUrl)
+                .put("needed", prefs.serverUrl.isEmpty() || currentScreen == "serversettings"))
             o.put("recent", org.json.JSONArray(prefs.searchHistory().take(8)))
             o.put("hot", org.json.JSONArray(hotWords()))
             o.put("results", resultsJson())
@@ -3364,6 +3398,27 @@ class MainActivity : Activity() {
             resumeHistory(h)
             org.json.JSONObject().put("ok", true).put("message", "电视开始续播：" + h.title)
         } ?: fail("电视没有响应")
+
+        override fun server(url: String, password: String): org.json.JSONObject {
+            val u = url.trim().trimEnd('/').let { if (it.isNotEmpty() && !it.contains("://")) "http://$it" else it }
+            if (u.isEmpty()) return fail("请填服务器地址")
+            onMain {
+                bringToFront()
+                if (currentScreen != "serversettings") showServerSettings()
+                serverUrlField?.setText(u)
+                serverPwdField?.setText(password)
+                toast("手机正在连接 $u …")
+            }
+            return try {
+                val (st, a) = connectBlocking(u, password)
+                onMain { applyConnected(u, password, st, a) }
+                org.json.JSONObject().put("ok", true).put("message", "电视已连上服务器 v${st.version}")
+            } catch (e: Exception) {
+                val msg = onMain { describe(e) } ?: (e.message ?: "连接失败")
+                onMain { toast("连接失败：$msg") }
+                fail("连接失败：$msg")
+            }
+        }
 
         override fun draft(text: String) {
             onMain(1_000L) {

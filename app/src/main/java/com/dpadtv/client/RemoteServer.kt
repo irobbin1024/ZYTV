@@ -39,6 +39,8 @@ class RemoteServer(
         fun play(episode: Int): JSONObject
         fun history(): JSONArray
         fun resume(index: Int): JSONObject
+        /** 手机上填好的服务器地址和密码：电视填入并连接，返回成功或失败原因 */
+        fun server(url: String, password: String): JSONObject
         fun draft(text: String)
         fun key(code: String)
         fun image(url: String): ByteArray?
@@ -156,6 +158,7 @@ class RemoteServer(
                     "/api/play" -> sendJson(out, handler.play(req.params["ep"]?.toIntOrNull() ?: -1))
                     "/api/history" -> sendJson(out, JSONObject().put("ok", true).put("items", handler.history()))
                     "/api/resume" -> sendJson(out, handler.resume(req.params["i"]?.toIntOrNull() ?: 0))
+                    "/api/server" -> sendJson(out, handler.server(req.params["url"].orEmpty(), req.params["pwd"].orEmpty()))
                     "/api/draft" -> {
                         handler.draft(req.params["text"].orEmpty())
                         sendJson(out, JSONObject().put("ok", true))
