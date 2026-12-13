@@ -13,6 +13,7 @@ dist/
 
 # 本机调试用的截图（真机/模拟器现场图）
 docs/adb-*.png
+docs/adb-*.txt
 
 # 本机一次性的小工具（截图打码、捐赠码裁切），别人用不上
 tools/imgtool.py
