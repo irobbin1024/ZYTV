@@ -15,3 +15,23 @@ Apache License 2.0 全文：https://www.apache.org/licenses/LICENSE-2.0
 本项目自身代码以 [GPL-3.0](LICENSE) 授权。
 
 Apache-2.0 与 GPL-3.0 兼容（Apache-2.0 的专利条款可作为额外许可附加），因此依赖组合在许可上没有冲突。
+## 红果短剧（hg_d 分支）
+
+以下代码原样引入自 [OOIUa/hongguo-android](https://github.com/OOIUa/hongguo-android)
+（commit `7b2d4547a788e5f9a9481da38fbdc5f0adbfd075`，GPL-3.0-only），保留原作者版权与 SPDX 声明：
+
+| 路径 | 说明 |
+|---|---|
+| `app/src/main/java/com/hongguo/api/**` | 协议、签名、片源解析与媒体核心，未改动 |
+| `app/src/main/java/com/hongguo/android/danmaku/*` | 弹幕拉取与绘制（不含上游的 Compose 外壳 DanmakuOverlay），未改动 |
+| `app/src/main/java/com/hongguo/android/ProgressiveVideoDataSource.kt` | 只保留同名类，类体未改 |
+| `app/src/main/assets/upstream.json` | 上游接口配置，未改动 |
+
+上游自身的来源说明（hongguo-web MIT、jackotom/hongguo-drama GPL-3.0、hongguoTV GPL-3.0 等）
+见上游 THIRD_PARTY_NOTICES.md；随附的许可文本放在 `docs/licenses/`。
+
+ZYTV 侧的接入代码（`Hongguo.kt`、`DanmakuLayer.kt`、`com/hongguo/android/BuildConfig.kt` 兼容垫片）
+以 GPL-3.0 授权。
+
+新增运行时依赖：OkHttp 4.12.0（Apache-2.0）、AndroidX Core 1.13.1（Apache-2.0）、
+desugar_jdk_libs 2.1.5（GPL-2.0 with Classpath Exception）。

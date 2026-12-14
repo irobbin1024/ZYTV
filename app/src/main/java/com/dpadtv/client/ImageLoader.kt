@@ -47,10 +47,16 @@ class ImageLoader(private val api: Api) {
     }
 
     private fun download(url: String, reqWidth: Int, reqHeight: Int): Bitmap? {
-        val bytes = api.imageBytes(url) ?: return null
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var bytes = api.imageBytes(url)
+        if (bytes != null) BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        // 代理拿不到或解不出来（红果封面走的是字节的图床，不需要也不一定适合走代理）：直连再试一次
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+            bytes = directBytes(url) ?: return null
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        }
+        val data = bytes ?: return null
         var sample = 1
         while (bounds.outWidth / (sample * 2) >= reqWidth && bounds.outHeight / (sample * 2) >= reqHeight) {
             sample *= 2
@@ -61,9 +67,25 @@ class ImageLoader(private val api: Api) {
             inPreferredConfig = Bitmap.Config.RGB_565
         }
         return try {
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+            BitmapFactory.decodeByteArray(data, 0, data.size, opts)
         } catch (e: OutOfMemoryError) {
             null
+        }
+    }
+
+    private fun directBytes(url: String): ByteArray? {
+        if (!url.startsWith("http://") && !url.startsWith("https://")) return null
+        val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+        return try {
+            conn.connectTimeout = 8000
+            conn.readTimeout = 15000
+            conn.instanceFollowRedirects = true
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) ZYTV")
+            if (conn.responseCode !in 200..299) null else conn.inputStream.use { it.readBytes() }
+        } catch (e: Exception) {
+            null
+        } finally {
+            conn.disconnect()
         }
     }
     /** 清空内存中的海报缓存，返回清掉的张数 */

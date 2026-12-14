@@ -120,6 +120,10 @@ class PlayerActivity : Activity() {
     private var pickerVisible = false
 
     private var seriesKey = ""
+    /** 播放列表里有红果短剧的分集（伪地址 hongguo://…）：要挂弹幕层、退出时释放片源会话 */
+    private var hasHongguo = false
+    private var danmaku: DanmakuLayer? = null
+    private var danmakuActionBtn: TextView? = null
     private var sourceName = ""
     private var sourceUrl = ""
     private var vodId = ""
@@ -231,6 +235,11 @@ class PlayerActivity : Activity() {
         sourceUrl = intent.getStringExtra(EXTRA_SOURCE_URL).orEmpty()
         vodId = intent.getStringExtra(EXTRA_VOD_ID).orEmpty()
         seriesKey = intent.getStringExtra(EXTRA_SERIES_KEY).orEmpty()
+        hasHongguo = !isLive && urls.any { Hongguo.isHongguo(it) }
+        if (hasHongguo) {
+            // 进程被回收后直接恢复到播放页时，首页那次初始化不存在，这里再做一次（幂等）
+            runCatching { Hongguo.init(this) }
+        }
         if (!isLive) {
             // 没带剧集标识但确实是一整季（老入口）：用片名 + 首集地址兜一个，照样能按剧记历史
             if (seriesKey.isEmpty() && urls.size > 1) {
@@ -257,6 +266,8 @@ class PlayerActivity : Activity() {
                 FrameLayout.LayoutParams.MATCH_PARENT,
             ),
         )
+        // 弹幕层：盖在画面上、压在控制条下面（后加的控件在上层）
+        if (hasHongguo) danmaku = DanmakuLayer(this, root, prefs)
 
         // 片名：默认隐藏，暂停 / 操作栏 / 出错时才显示。做成半透明胶囊，
         // 直接铺白字在亮画面上会看不清（原来的做法）。
@@ -396,6 +407,14 @@ class PlayerActivity : Activity() {
         if (!isLive) {
             actionBar.addView(actionButton("片头片尾") { showSkipMenu() })
         }
+        if (hasHongguo) {
+            danmakuActionBtn = actionButton(danmakuLabel()) {
+                toggleDanmaku()
+                showActions()
+            }
+            actionBar.addView(danmakuActionBtn)
+            actionBar.addView(actionButton("弹幕设置") { showDanmakuSettings() })
+        }
         decodeActionBtn = actionButton(decodeLabel()) { showDecodeMenu() }
         actionBar.addView(decodeActionBtn)
         aspectActionBtn = actionButton(aspectLabel()) { showAspectMenu() }
@@ -406,6 +425,8 @@ class PlayerActivity : Activity() {
             showActions()
         })
         actionBar.addView(actionButton("刷新") {
+            // 红果分集：丢掉这一集已解析的片源（签名地址可能过期），刷新时重新解析
+            Hongguo.parseEpisodeUrl(currentUrl())?.let { HongguoPlayback.evict(it.second) }
             player?.let {
                 it.seekTo(currentIndex, it.currentPosition)
                 it.prepare()
@@ -537,8 +558,12 @@ class PlayerActivity : Activity() {
             .setFlags(androidx.media3.datasource.cache.CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
         // 直播不挂磁盘缓存：直播分片写进缓存既没用，分片被回收/304 时还会抛 IO 错，
         // 表现出来就是正在看的时候突然 ERROR_CODE_IO_UNSPECIFIED
+        // 红果分集（hongguo://）走 HongguoDataSource：加载线程里解析片源、读解密后的 MP4；
+        // 其它地址原样交给 HTTP + 磁盘缓存
         val mediaSourceFactory = androidx.media3.exoplayer.source.DefaultMediaSourceFactory(
-            if (isLive) MeteredDataSource.Factory(httpFactory, netSpeedMeter) else cacheFactory,
+            HongguoDataSource.Factory(
+                if (isLive) MeteredDataSource.Factory(httpFactory, netSpeedMeter) else cacheFactory,
+            ),
         ).apply {
             if (isLive) {
                 // HlsMediaSource 默认把播放起点放在「窗口最老端 + 3×分片时长」，
@@ -592,10 +617,13 @@ class PlayerActivity : Activity() {
                         if (!isLive && urls.size > 1 && reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
                             showSkipNotice("自动播放 · 第 ${currentIndex + 1} 集")
                         }
+                        danmaku?.sync(exo, currentUrl())
                     }
 
                     override fun onPlaybackStateChanged(playbackState: Int) {
                         if (playbackState == Player.STATE_READY) liveRetry = 0
+                        // 时长要等首帧格式出来才知道，弹幕的分段加载依赖它
+                        if (playbackState == Player.STATE_READY) danmaku?.sync(exo, currentUrl())
                         val buffering = playbackState == Player.STATE_BUFFERING
                         bufferingBox.visibility = if (buffering) View.VISIBLE else View.GONE
                         speedText.visibility = if (buffering) View.VISIBLE else View.GONE
@@ -649,12 +677,17 @@ class PlayerActivity : Activity() {
                             }, delay)
                             return
                         }
+                        // 红果分集出错：丢掉这一集的片源缓存，用户按「刷新」或重进时重新解析
+                        Hongguo.parseEpisodeUrl(currentUrl())?.let { HongguoPlayback.evict(it.second) }
                         showPlaybackError(error)
                     }
 
                     /** 直播重连次数用尽（或点播出错）：把错误摆到画面上 */
                     private fun showPlaybackError(error: PlaybackException) {
+                        val hongguoMsg = generateSequence<Throwable>(error) { it.cause }.take(10)
+                            .firstNotNullOfOrNull { it as? HongguoPlayback.HongguoPlaybackException }?.message
                         val msg = when {
+                            hongguoMsg != null -> hongguoMsg
                             error.errorCodeName.contains("DECODER", true) ->
                                 "解码失败：这个片源可能是 H.265 / 不支持的编码"
                             // 直播重试 8 次都连不上，基本就是台挂了/被地区限制，别甩错误码给用户。
@@ -1143,6 +1176,8 @@ class PlayerActivity : Activity() {
     private fun liveItem(url: String): MediaItem {
         val builder = MediaItem.Builder().setUri(url)
         if (isLive) builder.setMimeType(androidx.media3.common.MimeTypes.APPLICATION_M3U8)
+        // 红果分集是（解密后的）MP4，伪地址没有扩展名，显式声明格式
+        if (Hongguo.isHongguo(url)) builder.setMimeType(androidx.media3.common.MimeTypes.VIDEO_MP4)
         return builder.build()
     }
 
@@ -1457,12 +1492,16 @@ class PlayerActivity : Activity() {
             toast(if (prefs.skipIntroOutro) "已开启自动跳过" else "已关闭自动跳过")
         }
         items += ("倍速：" + speedLabel(p.playbackParameters.speed)) to { showSpeedMenu(resumeAfter = wasPlaying) }
+        if (Hongguo.isHongguo(currentUrl())) {
+            items += danmakuLabel().replace("弹幕 ", "弹幕：") to { toggleDanmaku() }
+            items += "弹幕设置（占屏 / 字号 / 透明度 / 速度）" to { showDanmakuSettings(resumeAfter = wasPlaying) }
+        }
 
         var reopened = false
         android.app.AlertDialog.Builder(this)
             .setTitle(title)
             .setItems(items.map { it.first }.toTypedArray()) { d, which ->
-                reopened = items[which].first.startsWith("倍速")
+                reopened = items[which].first.startsWith("倍速") || items[which].first.startsWith("弹幕设置")
                 items[which].second.invoke()
                 d.dismiss()
             }
@@ -1470,6 +1509,80 @@ class PlayerActivity : Activity() {
             .setOnDismissListener {
                 // 进倍速子菜单时别急着恢复播放，交给倍速菜单收尾
                 if (!reopened && wasPlaying) player?.play()
+                showProgress()
+            }
+            .show()
+    }
+
+    /* ------------------------------------------------------------ 弹幕 */
+
+    private fun danmakuLabel(): String = "弹幕 " + if (prefs.danmakuEnabled) "开" else "关"
+
+    private fun toggleDanmaku() {
+        prefs.danmakuEnabled = !prefs.danmakuEnabled
+        danmakuActionBtn?.text = danmakuLabel()
+        danmaku?.applySettings(player, currentUrl())
+        toast(if (prefs.danmakuEnabled) "已开启弹幕" else "已关闭弹幕")
+    }
+
+    /** 弹幕设置：一级列出四项当前值，选中后进对应的单选 */
+    private fun showDanmakuSettings(resumeAfter: Boolean = false) {
+        val p = player
+        val wasPlaying = resumeAfter || p?.isPlaying == true
+        p?.pause()
+        val D = com.hongguo.android.danmaku.DanmakuPrefs
+        val rows = listOf(
+            "占屏：" + D.coverageLabel(prefs.danmakuCoverage),
+            "字号：" + D.fontLabel(prefs.danmakuFont),
+            "透明度：" + D.opacityLabel(prefs.danmakuOpacity),
+            "速度：" + D.speedLabel(prefs.danmakuSpeed),
+        )
+        var sub = false
+        android.app.AlertDialog.Builder(this)
+            .setTitle("弹幕设置" + if (prefs.danmakuEnabled) "" else "（弹幕当前关闭）")
+            .setItems(rows.toTypedArray()) { d, which ->
+                sub = true
+                d.dismiss()
+                when (which) {
+                    0 -> pickDanmakuOption("占屏", D.COVERAGE_LABELS, D.coverage(prefs.danmakuCoverage), wasPlaying) {
+                        prefs.danmakuCoverage = it
+                    }
+                    1 -> pickDanmakuOption("字号", D.FONT_LABELS, D.font(prefs.danmakuFont), wasPlaying) {
+                        prefs.danmakuFont = it
+                    }
+                    2 -> pickDanmakuOption("透明度", D.OPACITY_LABELS, D.opacityIndex(prefs.danmakuOpacity), wasPlaying) {
+                        prefs.danmakuOpacity = D.OPACITY_STEPS[it]
+                    }
+                    else -> pickDanmakuOption("速度", D.SPEED_LABELS, D.speed(prefs.danmakuSpeed), wasPlaying) {
+                        prefs.danmakuSpeed = it
+                    }
+                }
+            }
+            .setNegativeButton("关闭", null)
+            .setOnDismissListener {
+                if (!sub && wasPlaying) player?.play()
+                showProgress()
+            }
+            .show()
+    }
+
+    private fun pickDanmakuOption(
+        title: String,
+        labels: List<String>,
+        current: Int,
+        resumeAfter: Boolean,
+        onPick: (Int) -> Unit,
+    ) {
+        android.app.AlertDialog.Builder(this)
+            .setTitle("弹幕$title")
+            .setSingleChoiceItems(labels.toTypedArray(), current) { d, which ->
+                onPick(which)
+                danmaku?.applySettings(player, currentUrl())
+                d.dismiss()
+            }
+            .setNegativeButton("取消", null)
+            .setOnDismissListener {
+                if (resumeAfter) player?.play()
                 showProgress()
             }
             .show()
@@ -1628,8 +1741,12 @@ class PlayerActivity : Activity() {
         handler.removeCallbacks(hideTitle)
         handler.removeCallbacks(skipTick)
         handler.removeCallbacks(hideSkipNotice)
+        danmaku?.release()
+        danmaku = null
         player?.release()
         player = null
+        // 边下边读的会话占着网络和磁盘：离开播放器就关掉（已经下完的分集缓存保留）
+        if (hasHongguo) HongguoPlayback.releaseAll()
         super.onDestroy()
     }
 }

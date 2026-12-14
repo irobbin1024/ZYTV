@@ -19,8 +19,9 @@ android {
     defaultConfig {
         // ZYTV 是 DpadTV 的二次发行版：按上游要求换掉包名，和原版可以并存安装
         applicationId = "com.zytv.client"
-        // 23 = Android 6.0：Media3 的下限之上，老盒子都能装
-        minSdk = 23
+        // hg_d 分支：红果短剧的上游核心（com.hongguo.api）用到 java.nio.file 等 Android 8.0 才有的接口，
+        // 上游自己也是 minSdk 26。所以这个分支最低 Android 8.0（主线仍是 23 / Android 6.0）
+        minSdk = 26
         targetSdk = 37
         versionCode = 200
         versionName = "2.0.0"
@@ -57,8 +58,10 @@ android {
     }
 
     compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_11
-        targetCompatibility = JavaVersion.VERSION_11
+        // 上游 Java 源码按 17 写；desugaring 与上游一致（java.time 等在老系统上补齐）
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+        isCoreLibraryDesugaringEnabled = true
     }
 
     buildFeatures {
@@ -86,7 +89,13 @@ android {
 }
 
 dependencies {
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+    // 红果短剧上游核心的网络层与弹幕绘制（PathParser）所需
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("androidx.core:core:1.13.1")
+    // 上游 ProgressiveVideoDataSource 用 @androidx.annotation.OptIn 标注 Media3 的 UnstableApi
+    implementation("androidx.annotation:annotation-experimental:1.4.1")
     // 原生播放：ExoPlayer 对 HLS 的容错远好于 MediaPlayer，H.265 取决于 SoC 硬解
     implementation("androidx.media3:media3-exoplayer:1.9.4")
     implementation("androidx.media3:media3-exoplayer-hls:1.9.4")

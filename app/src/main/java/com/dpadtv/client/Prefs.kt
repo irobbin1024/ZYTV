@@ -487,6 +487,73 @@ class Prefs(ctx: Context) {
         sp.edit().putString("home_bar_hidden", ids.joinToString(",")).apply()
     }
 
+    /* ------------------------------------------------------------- 收藏的剧 */
+
+    /** 收藏的剧（任意来源，红果短剧也在这里）：最新收藏排最前 */
+    fun favShows(): MutableList<FavShow> {
+        val text = sp.getString("fav_shows", "") ?: ""
+        if (text.isBlank()) return ArrayList()
+        return try {
+            val arr = JSONArray(text)
+            (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i)?.let { FavShow.fromJson(it) } }
+                .toMutableList()
+        } catch (e: Exception) {
+            ArrayList()
+        }
+    }
+
+    private fun saveFavShows(list: List<FavShow>) {
+        val arr = JSONArray()
+        list.forEach { arr.put(it.toJson()) }
+        sp.edit().putString("fav_shows", arr.toString()).apply()
+    }
+
+    fun isFavShow(sourceUrl: String, vodId: String): Boolean =
+        favShows().any { it.sourceUrl == sourceUrl && it.vodId == vodId }
+
+    /** 收藏/取消收藏，返回操作后是否处于收藏状态 */
+    fun toggleFavShow(show: FavShow): Boolean {
+        val list = favShows()
+        val idx = list.indexOfFirst { it.identity == show.identity }
+        if (idx >= 0) {
+            list.removeAt(idx)
+            saveFavShows(list)
+            return false
+        }
+        list.add(0, show)
+        while (list.size > 200) list.removeAt(list.size - 1)
+        saveFavShows(list)
+        return true
+    }
+
+    fun removeFavShow(identity: String) {
+        saveFavShows(favShows().filterNot { it.identity == identity })
+    }
+
+    /* ------------------------------------------------------------- 弹幕（红果短剧） */
+
+    var danmakuEnabled: Boolean
+        get() = sp.getBoolean("danmaku_enabled", true)
+        set(v) = sp.edit().putBoolean("danmaku_enabled", v).apply()
+
+    /** 占屏档位，取值见 DanmakuPrefs.COVERAGE_LABELS */
+    var danmakuCoverage: Int
+        get() = sp.getInt("danmaku_coverage", com.hongguo.android.danmaku.DanmakuPrefs.COVERAGE_DEFAULT)
+        set(v) = sp.edit().putInt("danmaku_coverage", v).apply()
+
+    var danmakuFont: Int
+        get() = sp.getInt("danmaku_font", com.hongguo.android.danmaku.DanmakuPrefs.FONT_DEFAULT)
+        set(v) = sp.edit().putInt("danmaku_font", v).apply()
+
+    /** 透明度百分比：25 / 50 / 75 / 100 */
+    var danmakuOpacity: Int
+        get() = sp.getInt("danmaku_opacity", com.hongguo.android.danmaku.DanmakuPrefs.OPACITY_DEFAULT)
+        set(v) = sp.edit().putInt("danmaku_opacity", v).apply()
+
+    var danmakuSpeed: Int
+        get() = sp.getInt("danmaku_speed", com.hongguo.android.danmaku.DanmakuPrefs.SPEED_DEFAULT)
+        set(v) = sp.edit().putInt("danmaku_speed", v).apply()
+
     /** 给某条历史补封面（历史页自动补图用） */
     fun updateHistoryCover(playUrl: String, cover: String) {
         val list = history()
@@ -498,7 +565,7 @@ class Prefs(ctx: Context) {
 }
 
 object HomeBar {
-    val DEFAULT = listOf("movie", "tv", "anime", "show", "search", "browse", "live", "history", "sources", "setup")
+    val DEFAULT = listOf("movie", "tv", "anime", "show", "hongguo", "search", "browse", "live", "history", "sources", "setup")
 
     /**
      * 把存下来的顺序和默认顺序合并。
@@ -522,6 +589,7 @@ object HomeBar {
         "tv" -> "剧集"
         "anime" -> "动漫"
         "show" -> "综艺"
+        "hongguo" -> "红果短剧"
         "search" -> "搜索"
         "browse" -> "片源"
         "live" -> "直播"
@@ -529,6 +597,64 @@ object HomeBar {
         "sources" -> "片源管理"
         "setup" -> "设置"
         else -> id
+    }
+}
+
+/**
+ * 收藏的一部剧：只记打开详情页需要的东西（来源 + 片源里的 ID + 片名封面），
+ * 点开就是详情页，换来源/集数都在详情页里处理。
+ */
+data class FavShow(
+    val title: String,
+    val cover: String,
+    val vodId: String,
+    val sourceName: String,
+    val sourceUrl: String,
+    val addedAt: Long = System.currentTimeMillis(),
+) {
+    val identity: String get() = "$sourceUrl#$vodId"
+
+    fun toSearchItem(): SearchItem = SearchItem(
+        sourceName = sourceName,
+        vodId = vodId,
+        name = title,
+        pic = cover,
+        typeName = "",
+        year = "",
+        remarks = "",
+        sourceUrl = sourceUrl,
+    )
+
+    fun toJson(): JSONObject = JSONObject()
+        .put("title", title)
+        .put("cover", cover)
+        .put("vodId", vodId)
+        .put("sourceName", sourceName)
+        .put("sourceUrl", sourceUrl)
+        .put("addedAt", addedAt)
+
+    companion object {
+        fun fromJson(o: JSONObject): FavShow? {
+            val id = o.optString("vodId", "")
+            val src = o.optString("sourceUrl", "")
+            if (id.isEmpty() || src.isEmpty()) return null
+            return FavShow(
+                title = o.optString("title", ""),
+                cover = o.optString("cover", ""),
+                vodId = id,
+                sourceName = o.optString("sourceName", ""),
+                sourceUrl = src,
+                addedAt = o.optLong("addedAt", 0L),
+            )
+        }
+
+        fun of(item: SearchItem, title: String, cover: String) = FavShow(
+            title = title.ifEmpty { item.name },
+            cover = cover.ifEmpty { item.pic },
+            vodId = item.vodId,
+            sourceName = item.sourceName,
+            sourceUrl = item.sourceUrl,
+        )
     }
 }
 

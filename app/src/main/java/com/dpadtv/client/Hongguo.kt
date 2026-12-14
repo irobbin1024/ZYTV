@@ -1,0 +1,398 @@
+package com.dpadtv.client
+
+import android.content.Context
+import android.net.Uri
+import android.os.Build
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.FileDataSource
+import androidx.media3.datasource.TransferListener
+import com.hongguo.android.ProgressiveVideoDataSource
+import com.hongguo.api.playback.AndroidPlaybackProfile
+import com.hongguo.api.service.AppSource
+import com.hongguo.api.service.Client
+import com.hongguo.api.service.PlaybackDevice
+import com.hongguo.api.service.ProgressiveMedia
+import com.hongguo.api.service.PublicEpisodeSource
+import com.hongguo.api.service.Stream
+import com.hongguo.api.util.Config
+import com.hongguo.api.util.Json
+import java.io.File
+import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.security.SecureRandom
+import javax.net.ssl.SSLException
+
+/**
+ * 红果短剧作为 ZYTV 的一个「输入源」。
+ *
+ * 接口、签名、解密都在上游 com.hongguo.api（OOIUa/hongguo-android，原样引入），
+ * 这里只做三件事：
+ *   1. 把上游返回的数据映射成 ZYTV 已有的 SearchItem / Detail，详情页、选集、
+ *      「继续观看」、收藏全部复用 ZYTV 原来的那一套；
+ *   2. 每一集用一个伪地址 `hongguo://ep/<剧ID>/<分集vid>` 表示。ZYTV 的进度、看完标记、
+ *      历史都按地址记，所以伪地址天然就能续播；
+ *   3. 播放器读到这种地址时，由 [HongguoDataSource] 在加载线程里调用上游准备片源，
+ *      再把解密后的 MP4 交给 Media3。
+ */
+object Hongguo {
+    const val SOURCE_NAME = "红果短剧"
+    /** 写进 SearchItem.sourceUrl / HistoryEntry.sourceUrl 的标记值，用来认出红果条目 */
+    const val SOURCE_URL = "hongguo"
+    const val SCHEME = "hongguo"
+    private const val PAGE_SIZE = 18
+
+    @Volatile
+    private var initialized = false
+
+    /** 上游核心的一次性初始化（与上游 HongguoApplication.onCreate 相同的调用），可重复调用 */
+    fun init(context: Context) {
+        if (initialized) return
+        synchronized(this) {
+            if (initialized) return
+            val app = context.applicationContext
+            val sp = app.getSharedPreferences("hongguo_installation", Context.MODE_PRIVATE)
+            val deviceId = sp.getString("device_id", null) ?: run {
+                val random = SecureRandom()
+                val number = (random.nextLong().ushr(1) % 9_000_000_000_000_000L) + 1_000_000_000_000_000L
+                number.toString().also { sp.edit().putString("device_id", it).apply() }
+            }
+            val hardware = AndroidPlaybackProfile.Hardware(Build.MODEL, Build.BRAND, Build.MANUFACTURER)
+            AndroidPlaybackProfile.setCurrentHardware(hardware)
+            val config = app.assets.open("upstream.json").bufferedReader().use { it.readText() }
+            Config.initialize(config, File(app.cacheDir, "hongguo_media").absolutePath, deviceId, hardware)
+            AppSource.initializePlaybackIdentityStorage(app.noBackupFilesDir, hardware)
+            PlaybackDevice.initializeRecommendationIdentityStorage(app.noBackupFilesDir, hardware)
+            initialized = true
+        }
+    }
+
+    /* ------------------------------------------------------------ 地址约定 */
+
+    fun isHongguo(url: String): Boolean = url.startsWith("$SCHEME://")
+
+    fun isHongguoItem(item: SearchItem): Boolean = item.sourceUrl == SOURCE_URL
+
+    fun episodeUrl(seriesId: String, vid: String): String = "$SCHEME://ep/$seriesId/$vid"
+
+    /** 伪地址 → (剧ID, 分集vid)；不是红果地址返回 null */
+    fun parseEpisodeUrl(url: String): Pair<String, String>? {
+        if (!isHongguo(url)) return null
+        val parts = url.substringAfter("://").split('/')
+        if (parts.size < 3 || parts[0] != "ep") return null
+        val sid = parts[1]
+        val vid = parts[2].substringBefore('?')
+        if (!vid.matches(Regex("[0-9]{1,30}"))) return null
+        return sid to vid
+    }
+
+    fun seriesKey(seriesId: String): String = "hongguo:$seriesId"
+
+    /* ------------------------------------------------------------ 浏览与搜索 */
+
+    data class Card(
+        val id: String,
+        val title: String,
+        val cover: String,
+        val episodeCount: Int,
+        val summary: String,
+    )
+
+    data class Page(val items: List<Card>, val hasMore: Boolean, val next: Int)
+
+    /** 最热：按热度排序的短剧（上游首页「推荐」同一个接口） */
+    fun hot(offset: Int, seen: List<String>): Page {
+        val start = offset.coerceAtLeast(0)
+        val page = Client.browsePage(
+            "short_play",
+            mapOf("sort" to "hot_score", "limit" to PAGE_SIZE.toString()),
+            seenTail(seen),
+            start,
+        )
+        return page(page.items, page.hasMore, page.nextSkip, start, seen)
+    }
+
+    /** 最新：新上架短剧 */
+    fun latest(offset: Int, seen: List<String>): Page {
+        val start = offset.coerceAtLeast(0)
+        val page = Client.latestPage("short_play", false, PAGE_SIZE, start == 0, seenTail(seen), start)
+        return page(page.items, page.hasMore, page.nextSkip, start, seen)
+    }
+
+    fun search(query: String, offset: Int): Page {
+        val page = Client.searchPage(query, 20, offset.coerceAtLeast(0))
+        return Page(cards(page.items), page.hasMore, page.nextSkip)
+    }
+
+    /** 详情：转成 ZYTV 的 Detail，每一集都是一个伪地址 */
+    fun detail(item: SearchItem): Detail {
+        val sid = item.vodId
+        val result = Client.getEpisodes(sid)
+        val meta = Json.optObj(result["meta"]) ?: emptyMap<String, Any>()
+        val episodes = Json.optArr(result["episodes"]).mapNotNull { raw ->
+            val row = Json.optObj(raw) ?: return@mapNotNull null
+            val vid = Json.optStr(row["vid"], "")
+            if (vid.isBlank()) return@mapNotNull null
+            Json.optInt(row["index"], 0) to vid
+        }.sortedBy { it.first }.map { episodeUrl(sid, it.second) }
+        if (episodes.isEmpty()) throw IOException("EMPTY_EPISODES")
+        val cast = Json.optArr(meta["celebrities"]).mapNotNull { raw ->
+            val row = Json.optObj(raw) ?: return@mapNotNull null
+            Json.optStr(row["nickname"], "").ifBlank { Json.optStr(row["演员"], "") }.trim().takeIf { it.isNotEmpty() }
+        }.take(4).joinToString(" / ")
+        val status = Json.optStr(meta["status"], "")
+        val heat = Json.optStr(meta["heat_text"], "").trim()
+        return Detail(
+            episodes = episodes,
+            info = VideoInfo(
+                title = Json.optStr(meta["title"], item.name).ifBlank { item.name },
+                cover = cleanUrl(Json.optStr(meta["cover"], item.pic)).ifBlank { item.pic },
+                desc = Json.optStr(meta["abstract"], "").ifBlank { item.remarks },
+                remarks = listOf(status, heat).filter { it.isNotBlank() }.joinToString(" · "),
+                year = "",
+                area = "",
+                actor = cast,
+            ),
+        )
+    }
+
+    fun toSearchItem(card: Card): SearchItem = SearchItem(
+        sourceName = SOURCE_NAME,
+        vodId = card.id,
+        name = card.title,
+        pic = card.cover,
+        typeName = "短剧",
+        year = "",
+        remarks = if (card.episodeCount > 0) "全 ${card.episodeCount} 集" else "",
+        sourceUrl = SOURCE_URL,
+    )
+
+    private fun cards(rows: List<*>): List<Card> = rows.mapNotNull { raw ->
+        val row = Json.optObj(raw) ?: return@mapNotNull null
+        val id = Json.optStr(row["series_id"], "")
+        if (!id.matches(Regex("[0-9]{1,30}"))) return@mapNotNull null
+        Card(
+            id = id,
+            title = Json.optStr(row["title"], "").ifBlank { "未命名短剧" },
+            cover = cleanUrl(Json.optStr(row["cover"], "")),
+            episodeCount = Json.optInt(row["episode_cnt"], 0),
+            summary = Json.optStr(row["abstract"], ""),
+        )
+    }.distinctBy { it.id }
+
+    private fun page(rows: List<*>, hasMore: Boolean, next: Int, offset: Int, seen: List<String>): Page {
+        val seenSet = seenTail(seen).toHashSet()
+        val items = cards(rows).filterNot { it.id in seenSet }
+        val cursor = next.coerceAtLeast(offset)
+        // 空页或游标不动时不再翻页，避免滚到底无限请求
+        return Page(items, hasMore && items.isNotEmpty() && cursor > offset, cursor)
+    }
+
+    /** 已展示过的剧 ID（上游接口用它去重），只取最近 180 个 */
+    private fun seenTail(ids: List<String>): List<String> = ids.asReversed().asSequence()
+        .filter { it.matches(Regex("[0-9]{1,30}")) }.distinct().take(180).toList().asReversed()
+
+    private fun cleanUrl(value: String) =
+        value.replace("\\/", "/").replace("\\u002F", "/").replace("&amp;", "&")
+
+    /* ------------------------------------------------------------ 错误文案 */
+
+    /** 不把上游响应、签名地址、设备标识暴露给界面（文案取自上游 readableFailure） */
+    fun readableFailure(error: Throwable, action: String): String {
+        val chain = generateSequence(error) { it.cause }.take(8).toList()
+        val hint = chain.joinToString(" ") { it.message.orEmpty() }.lowercase()
+        if (chain.any { it is PublicEpisodeSource.GuestUnavailableException }) {
+            return "播放服务暂未返回本集片源，请稍后重试"
+        }
+        chain.filterIsInstance<PublicEpisodeSource.GuestPlaybackException>().firstOrNull()?.message?.let { return it }
+        chain.firstNotNullOfOrNull { it as? AppSource.PlaybackRejectedException }?.let {
+            return it.message ?: "播放服务拒绝请求，请稍后重试"
+        }
+        if (chain.any { it is AppSource.EmptyPlaybackResponseException }) {
+            return "播放服务连续返回空响应，请稍后重试或换一集"
+        }
+        val registration = chain.filterIsInstance<PlaybackDevice.RegistrationException>().firstOrNull()?.message
+        return when {
+            chain.any { it is UnknownHostException } -> "网络连接不可用"
+            chain.any { it is SocketTimeoutException } -> "连接超时，请稍后重试"
+            chain.any { it is SSLException } -> "安全连接失败，请检查网络和设备时间"
+            registration != null -> registration
+            hint.contains("no space") || hint.contains("enospc") -> "设备存储空间不足"
+            hint.contains("上游未返回数据") -> "内容服务暂未返回数据，请稍后重试"
+            hint.contains("empty_episodes") -> "暂时没有获取到可播放剧集"
+            hint.contains("风控") || hint.contains("risk") || hint.contains("429") -> "红果暂时限制访问，请稍后重试"
+            hint.contains("bytevc2") -> "这一集只有本机无法解码的 ByteVC2 片源，请换一集"
+            hint.contains("无直链") || hint.contains("video_model") || hint.contains("片源") -> "这一集片源暂时不可用，可重试或换一集"
+            hint.contains("解密") || hint.contains("cenc") || hint.contains("decrypt") ||
+                hint.contains("封装") || hint.contains("媒体") || hint.contains("密钥格式") -> "这一集媒体格式暂不支持，可重试或换一集"
+            else -> "${action}失败，请检查网络后重试"
+        }
+    }
+}
+
+/**
+ * 分集片源的准备与缓存（进程内）。
+ *
+ * 每一集第一次被播放器打开时，按上游 DramaRepository.prepare 的同一顺序调用上游：
+ * 本地已解密缓存 → AppSource.fetch 解析片源 → ProgressiveMedia 边下边读；
+ * 边下边读不支持的片源退回 Stream.prepare 整集下载。
+ * 结果按 vid 缓存：播放器 seek、重新打开同一集时直接复用，不会重复解析。
+ */
+object HongguoPlayback {
+    /** 一集准备好的结果：要么是本地文件，要么是边下边读的会话 */
+    class Prepared(val path: String?, val session: ProgressiveMedia.Session?)
+
+    /** 解析失败时抛这个，PlayerActivity 用它拿到给人看的文案 */
+    class HongguoPlaybackException(message: String, cause: Throwable) : IOException(message, cause)
+
+    private const val MAX_SESSIONS = 3
+    /** 解析失败后这段时间内直接复用失败结果：Media3 会自动重试加载，别连着去敲红果的接口触发风控 */
+    private const val FAILURE_HOLD_MS = 15_000L
+    private val cache = LinkedHashMap<String, Prepared>(8, 0.75f, true)
+    private val failures = HashMap<String, Pair<Long, HongguoPlaybackException>>()
+    private val locks = HashMap<String, Any>()
+
+    fun prepare(seriesId: String, vid: String): Prepared {
+        synchronized(cache) {
+            cache[vid]?.let { return it }
+            failures[vid]?.let { (at, error) ->
+                if (System.currentTimeMillis() - at < FAILURE_HOLD_MS) throw error
+                failures.remove(vid)
+            }
+        }
+        // 同一集并发打开（播放器预加载 + 正式加载）只解析一次
+        val lock = synchronized(locks) { locks.getOrPut(vid) { Any() } }
+        synchronized(lock) {
+            synchronized(cache) { cache[vid]?.let { return it } }
+            val prepared = try {
+                resolve(seriesId, vid)
+            } catch (e: InterruptedIOException) {
+                throw e
+            } catch (e: InterruptedException) {
+                throw InterruptedIOException("cancelled")
+            } catch (e: Exception) {
+                val failure = HongguoPlaybackException(Hongguo.readableFailure(e, "获取片源"), e)
+                synchronized(cache) { failures[vid] = System.currentTimeMillis() to failure }
+                throw failure
+            }
+            synchronized(cache) {
+                cache[vid] = prepared
+                trim()
+            }
+            return prepared
+        }
+    }
+
+    private fun resolve(seriesId: String, vid: String): Prepared {
+        val quality = ""
+        Stream.cachedPath(vid, quality)?.let { return Prepared(it, null) }
+        val listener = object : Stream.Progress {
+            override fun update(stage: String, done: Long, total: Long) = Unit
+            override fun isCancelled(): Boolean = Thread.currentThread().isInterrupted
+        }
+        val track = try {
+            AppSource.fetch(vid, quality, seriesId)
+        } catch (failure: Exception) {
+            Stream.cachedLegacyAutomaticPath(vid)?.let { return Prepared(it, null) }
+            throw failure
+        }
+        track.publicDurationSeconds?.let { duration ->
+            Stream.cachedPath(vid, quality, duration)?.let { return Prepared(it, null) }
+        }
+        return try {
+            Prepared(null, ProgressiveMedia.open(track, listener))
+        } catch (unsupported: ProgressiveMedia.UnsupportedException) {
+            Prepared(Stream.prepare(vid, quality, track, listener), null)
+        }
+    }
+
+    /** 播放出错时丢掉这一集的缓存结果，「刷新」就会重新解析（签名地址可能过期了） */
+    fun evict(vid: String) {
+        val removed = synchronized(cache) {
+            failures.remove(vid)
+            cache.remove(vid)
+        }
+        removed?.session?.let { runCatching { it.close() } }
+    }
+
+    /** 播放器退出：关掉所有边下边读的会话 */
+    fun releaseAll() {
+        val all = synchronized(cache) {
+            failures.clear()
+            cache.values.toList().also { cache.clear() }
+        }
+        all.forEach { p -> p.session?.let { runCatching { it.close() } } }
+    }
+
+    private fun trim() {
+        // 只限制「会话」的数量（会话占着网络和磁盘），本地文件条目很轻
+        while (cache.values.count { it.session != null } > MAX_SESSIONS) {
+            val eldest = cache.entries.firstOrNull { it.value.session != null } ?: break
+            cache.remove(eldest.key)
+            runCatching { eldest.value.session?.close() }
+        }
+    }
+}
+
+/**
+ * 播放器的数据源路由：`hongguo://` 地址交给红果片源，其余地址照旧走 [fallback]
+ * （HTTP + 磁盘缓存那一套）。在 Media3 的加载线程里打开，阻塞解析不会卡界面。
+ */
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+class HongguoDataSource(private val fallback: DataSource.Factory) : DataSource {
+
+    class Factory(private val fallback: DataSource.Factory) : DataSource.Factory {
+        override fun createDataSource(): DataSource = HongguoDataSource(fallback)
+    }
+
+    private val listeners = ArrayList<TransferListener>()
+    private var delegate: DataSource? = null
+    private var openedUri: Uri? = null
+
+    override fun addTransferListener(transferListener: TransferListener) {
+        listeners.add(transferListener)
+    }
+
+    override fun open(dataSpec: DataSpec): Long {
+        val uri = dataSpec.uri
+        val source: DataSource
+        var spec = dataSpec
+        if (uri.scheme == Hongguo.SCHEME) {
+            val (sid, vid) = Hongguo.parseEpisodeUrl(uri.toString())
+                ?: throw IOException("红果分集地址无效")
+            val prepared = HongguoPlayback.prepare(sid, vid)
+            val session = prepared.session
+            if (session != null) {
+                source = ProgressiveVideoDataSource(session)
+            } else {
+                source = FileDataSource()
+                spec = dataSpec.buildUpon().setUri(Uri.fromFile(File(prepared.path ?: throw IOException("片源为空")))).build()
+            }
+        } else {
+            source = fallback.createDataSource()
+        }
+        listeners.forEach { source.addTransferListener(it) }
+        delegate = source
+        openedUri = uri
+        return source.open(spec)
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        val d = delegate ?: throw IOException("数据源未打开")
+        return d.read(buffer, offset, length)
+    }
+
+    override fun getUri(): Uri? = if (delegate != null) openedUri else null
+
+    override fun getResponseHeaders(): Map<String, List<String>> =
+        delegate?.responseHeaders ?: emptyMap()
+
+    override fun close() {
+        val d = delegate
+        delegate = null
+        openedUri = null
+        d?.close()
+    }
+}
