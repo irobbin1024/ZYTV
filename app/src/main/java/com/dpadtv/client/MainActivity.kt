@@ -4257,6 +4257,22 @@ class MainActivity : Activity() {
             col.addView(hScroll(sourceRow))
         }
 
+        /* ---- 选季（红果短剧：每一季是一部独立的剧，这里把同名的各季串起来） ---- */
+        if (Hongguo.isHongguoItem(item)) {
+            val host = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(if (compact) 8 else 14), 0, 0)
+                visibility = View.GONE
+            }
+            col.addView(host)
+            seasonHost = host
+            val cached = hgSeasons[item.vodId]
+            if (cached != null) fillSeasonRow(host, item, cached) else loadSeasons(item, title)
+        } else {
+            seasonHost = null
+        }
+
         if (episodes.isEmpty()) {
             col.addView(TextView(this).apply {
                 text = when (detailState) {
@@ -4279,9 +4295,9 @@ class MainActivity : Activity() {
             return
         }
 
-        /* ---- 选集条（单集电影不需要） ---- */
-        var strip: LinearLayout? = null
-        var stripScroll: HorizontalScrollView? = null
+        /* ---- 选集：多行网格（单集电影不需要） ---- */
+        val tiles = ArrayList<View>()
+        var gridScroll: ScrollView? = null
         if (episodes.size > 1 && detail != null) {
             val labelRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -4298,34 +4314,52 @@ class MainActivity : Activity() {
                 setTypeface(typeface, Typeface.BOLD)
                 setPadding(0, 0, dp(16), 0)
             })
-            val s = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                clipChildren = false
-                clipToPadding = false
-                setPadding(dp(4), dp(10), dp(48), dp(10))
-            }
-            // 集数多时给区段跳转：「1-50」「51-100」…… 遥控器不用一格一格按过去
+            // 集数多时给区段跳转：「1-50」「51-100」…… 遥控器不用一行一行按下去
             if (episodes.size > 50) {
                 val chips = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
                 for (start in episodes.indices step 50) {
                     val end = minOf(start + 50, episodes.size)
-                    chips.addView(chip("${start + 1}-$end") { s.getChildAt(start)?.requestFocus() })
+                    chips.addView(chip("${start + 1}-$end") { tiles.getOrNull(start)?.requestFocus() })
                 }
                 labelRow.addView(hScroll(chips), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             }
             col.addView(labelRow)
-            episodes.forEachIndexed { i, url ->
-                val tile = episodeTile(i, url, i == resumeIndex) { playEpisode(item, detail, i) }
-                guardRowEdges(tile, s)
-                s.addView(tile)
-            }
-            val sc = SmoothHScroll(this).apply {
+
+            // 每行放几集：按屏宽算（格子 108dp + 间距 10dp，左右各留 56dp 页边距）
+            val widthDp = resources.displayMetrics.widthPixels / resources.displayMetrics.density
+            val columns = ((widthDp - 112f + 10f) / 118f).toInt().coerceIn(4, 14)
+            val rowsBox = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
                 clipChildren = false
-                addView(s)
+                clipToPadding = false
+                setPadding(dp(4), dp(8), dp(4), dp(24))
             }
-            col.addView(sc)
-            strip = s
-            stripScroll = sc
+            var row: LinearLayout? = null
+            episodes.forEachIndexed { i, url ->
+                if (i % columns == 0) {
+                    val r = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        clipChildren = false
+                        clipToPadding = false
+                        setPadding(0, dp(5), 0, dp(5))
+                    }
+                    rowsBox.addView(r)
+                    row = r
+                }
+                val tile = episodeTile(i, url, i == resumeIndex) { playEpisode(item, detail, i) }
+                row?.addView(tile)
+                tiles.add(tile)
+            }
+            val sc = ScrollView(this).apply {
+                isVerticalScrollBarEnabled = false
+                isFocusable = false
+                descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+                clipChildren = false
+                clipToPadding = false
+                addView(rowsBox)
+            }
+            col.addView(sc, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+            gridScroll = sc
         }
 
         setScreen(frame, focusFirst = false)
@@ -4333,9 +4367,63 @@ class MainActivity : Activity() {
         col.post {
             // 默认焦点落在「继续观看」上：一进详情页按 OK 就接着看
             target?.requestFocus()
-            val resumeTile = if (resumeIndex > 0) strip?.getChildAt(resumeIndex) else null
-            if (resumeTile != null) stripScroll?.scrollTo((resumeTile.left - dp(120)).coerceAtLeast(0), 0)
+            // 接着看的那一集不在第一屏：把它所在的那一行滚上来
+            val resumeTile = if (resumeIndex > 0) tiles.getOrNull(resumeIndex) else null
+            val resumeRow = resumeTile?.parent as? View
+            if (resumeRow != null) gridScroll?.scrollTo(0, (resumeRow.top - dp(8)).coerceAtLeast(0))
         }
+    }
+
+    /* ---- 红果分季 ---- */
+
+    /** 当前详情页上「选季」那一行的容器；季列表异步回来时就地填进去，不重建整页（不抢焦点） */
+    private var seasonHost: LinearLayout? = null
+    /** 剧 ID → 它所在那部剧的全部季。同一部剧的每一季都指向同一个列表 */
+    private val hgSeasons = HashMap<String, List<Hongguo.Season>>()
+    private val hgSeasonsLoading = HashSet<String>()
+
+    private fun loadSeasons(item: SearchItem, title: String) {
+        if (!hgSeasonsLoading.add(item.vodId)) return
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { Hongguo.seasons(item.vodId, title) }.getOrNull()
+            }
+            hgSeasonsLoading.remove(item.vodId)
+            // 请求失败不缓存：下次进详情页再试
+            val list = result ?: emptyList()
+            if (result != null) {
+                list.forEach { hgSeasons[it.id] = list }
+                if (list.isEmpty()) hgSeasons[item.vodId] = emptyList()
+            }
+            val host = seasonHost ?: return@launch
+            if (currentScreen != "detail" || openItem?.vodId != item.vodId) return@launch
+            fillSeasonRow(host, item, list)
+        }
+    }
+
+    private fun fillSeasonRow(host: LinearLayout, item: SearchItem, seasons: List<Hongguo.Season>) {
+        host.removeAllViews()
+        if (seasons.size < 2) {
+            host.visibility = View.GONE
+            return
+        }
+        host.addView(TextView(this).apply {
+            text = "选季"
+            setTextSize(14f)
+            setTextColor(TEXT_COLOR)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, 0, dp(16), 0)
+        })
+        val chips = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        seasons.forEach { season ->
+            val current = season.id == item.vodId
+            val label = season.label + if (season.episodeCount > 0) " · ${season.episodeCount} 集" else ""
+            chips.addView(chip((if (current) "● " else "") + label, active = current) {
+                if (!current) openDetail(season.toSearchItem())
+            })
+        }
+        host.addView(hScroll(chips), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        host.visibility = View.VISIBLE
     }
 
     /** 选集格：「第 N 集」+ 状态（看完 / 看到几分几秒 / 上次看到这），聚焦反白 */

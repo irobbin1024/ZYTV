@@ -124,6 +124,15 @@ class PlayerActivity : Activity() {
     private var hasHongguo = false
     private var danmaku: DanmakuLayer? = null
     private var danmakuActionBtn: TextView? = null
+
+    /** 红果下一季：播到本季最后一集时在后台查好（片名、封面、分集地址），放完直接进 */
+    private class NextSeason(val id: String, val title: String, val cover: String, val urls: List<String>)
+    private var nextSeason: NextSeason? = null
+    private var nextSeasonLoading = false
+    private var nextSeasonChecked = false
+    /** 本季已经放完、下一季还在查：查到就立刻进 */
+    private var pendingSeasonJump = false
+    private val seasonExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
     private var sourceName = ""
     private var sourceUrl = ""
     private var vodId = ""
@@ -634,6 +643,18 @@ class PlayerActivity : Activity() {
                         if (playbackState == Player.STATE_ENDED) {
                             if (!isLive) prefs.markWatched(currentUrl()) else prefs.clearProgress(currentUrl())
                             hideUpNext()
+                            // 红果：本季最后一集放完，自动进下一季
+                            if (wantsSeasonJump(exo.currentMediaItemIndex)) {
+                                if (nextSeason != null) {
+                                    startNextSeason("本季已看完 · 进入下一季")
+                                    return
+                                }
+                                if (nextSeasonLoading || !nextSeasonChecked) {
+                                    pendingSeasonJump = true
+                                    prefetchNextSeason()
+                                    showSkipNotice("本季已看完 · 正在找下一季…")
+                                }
+                            }
                             // 全部放完后把操作栏亮出来，直接就能选集/换片
                             showActions()
                         }
@@ -1356,7 +1377,11 @@ class PlayerActivity : Activity() {
     private fun playNextNow(note: String) {
         val p = player ?: return
         val idx = p.currentMediaItemIndex
-        if (!p.hasNextMediaItem()) return
+        if (!p.hasNextMediaItem()) {
+            // 本季最后一集：「立即播放」就是进下一季
+            if (nextSeason != null) startNextSeason("进入下一季")
+            return
+        }
         urls.getOrNull(idx)?.let { prefs.markWatched(it) }
         hideUpNext()
         p.seekTo(idx + 1, startPositionOf(idx + 1))
@@ -1376,6 +1401,8 @@ class PlayerActivity : Activity() {
         val idx = p.currentMediaItemIndex
         val pos = p.currentPosition
         val dur = p.duration
+        // 红果：播到本季最后一集就开始在后台找下一季，放完时不用干等
+        if (hasHongguo && !p.hasNextMediaItem()) prefetchNextSeason()
 
         // ① 片头：只在这一集第一次就绪时判断。续播到片头之后的位置也算「处理过了」
         if (introHandledFor != idx) {
@@ -1396,6 +1423,14 @@ class PlayerActivity : Activity() {
             prefs.markWatched(currentUrl())
             if (p.hasNextMediaItem() && prefs.autoNext && upNextCancelledFor != idx) {
                 playNextNow("已跳过片尾 · 第 ${idx + 2} 集")
+            } else if (wantsSeasonJump(idx) && nextSeason != null) {
+                startNextSeason("已跳过片尾 · 进入下一季")
+            } else if (wantsSeasonJump(idx) && (nextSeasonLoading || !nextSeasonChecked)) {
+                hideUpNext()
+                p.pause()
+                pendingSeasonJump = true
+                prefetchNextSeason()
+                showSkipNotice("本季已看完 · 正在找下一季…")
             } else {
                 hideUpNext()
                 p.pause()
@@ -1408,12 +1443,17 @@ class PlayerActivity : Activity() {
         // ③ 下一集倒计时：切集点 = 片尾开始处（没设片尾就是本集结尾）
         val switchAt = if (outroAt > 0) outroAt else dur
         val remain = switchAt - pos
-        val wantUpNext = p.hasNextMediaItem() && prefs.autoNext && upNextCancelledFor != idx &&
+        val seasonNext = if (!p.hasNextMediaItem() && wantsSeasonJump(idx)) nextSeason else null
+        val wantUpNext = (p.hasNextMediaItem() || seasonNext != null) && prefs.autoNext && upNextCancelledFor != idx &&
             remain in 0..UP_NEXT_LEAD_MS && !pickerVisible
         if (wantUpNext) {
             if (!isUpNextVisible()) {
                 skipNotice.visibility = View.GONE
-                upNextTitle.text = labelFor(idx + 1).let { if (itemTitles.isEmpty()) "第 ${idx + 2} 集" else it }
+                upNextTitle.text = if (seasonNext != null) {
+                    "下一季：${seasonNext.title}"
+                } else {
+                    labelFor(idx + 1).let { if (itemTitles.isEmpty()) "第 ${idx + 2} 集" else it }
+                }
                 upNextBox.visibility = View.VISIBLE
             }
             upNextCount.text = "${(remain + 999) / 1000} 秒后自动播放 · OK 立即播放 · 返回 取消"
@@ -1512,6 +1552,65 @@ class PlayerActivity : Activity() {
                 showProgress()
             }
             .show()
+    }
+
+    /* ------------------------------------------------------------ 红果：自动进下一季 */
+
+    /** 这一集放完要不要接着进下一季：红果、开着自动连播、倒计时里没按过取消、确实是本季最后一集 */
+    private fun wantsSeasonJump(idx: Int): Boolean =
+        hasHongguo && vodId.isNotEmpty() && prefs.autoNext && upNextCancelledFor != idx && idx >= urls.lastIndex
+
+    private fun prefetchNextSeason() {
+        if (!hasHongguo || vodId.isEmpty() || nextSeasonLoading || nextSeasonChecked) return
+        nextSeasonLoading = true
+        val sid = vodId
+        val title = seriesTitle
+        seasonExecutor.execute {
+            val found = runCatching {
+                val season = Hongguo.nextSeason(sid, title) ?: return@runCatching null
+                val detail = Hongguo.detail(season.toSearchItem())
+                NextSeason(
+                    season.id,
+                    detail.info.title.ifEmpty { season.title },
+                    detail.info.cover.ifEmpty { season.cover },
+                    detail.episodes,
+                )
+            }.getOrNull()
+            handler.post {
+                if (isFinishing || isDestroyed) return@post
+                nextSeasonLoading = false
+                nextSeasonChecked = true
+                nextSeason = found
+                if (pendingSeasonJump) {
+                    pendingSeasonJump = false
+                    if (found != null) startNextSeason("本季已看完 · 进入下一季") else showSkipNotice("已看完 · 全剧终")
+                }
+            }
+        }
+    }
+
+    /** 换成下一季的整季列表开一个新的播放页（选集、历史、片头片尾都按新的一季来），本页关掉 */
+    private fun startNextSeason(note: String) {
+        val next = nextSeason ?: return
+        if (isFinishing) return
+        persistProgress()
+        urls.getOrNull(currentIndex)?.let { prefs.markWatched(it) }
+        // 下一季之前看过几集：从第一集没看完的开始
+        val start = next.urls.indexOfFirst { !prefs.isWatched(it) }.coerceAtLeast(0)
+        // 「继续观看」里一部剧只留一条：看完的这一季让位给下一季
+        if (seriesKey.isNotEmpty()) prefs.removeHistory(seriesKey)
+        Toast.makeText(this, "$note：${next.title}", Toast.LENGTH_SHORT).show()
+        startActivity(android.content.Intent(this, PlayerActivity::class.java).apply {
+            putStringArrayListExtra(EXTRA_URLS, ArrayList(next.urls))
+            putExtra(EXTRA_INDEX, start)
+            putExtra(EXTRA_TITLE, next.title)
+            putExtra(EXTRA_COVER, next.cover)
+            putExtra(EXTRA_SERIES_KEY, Hongguo.seriesKey(next.id))
+            putExtra(EXTRA_SOURCE_NAME, Hongguo.SOURCE_NAME)
+            putExtra(EXTRA_SOURCE_URL, Hongguo.SOURCE_URL)
+            putExtra(EXTRA_VOD_ID, next.id)
+        })
+        finish()
     }
 
     /* ------------------------------------------------------------ 弹幕 */
@@ -1746,7 +1845,8 @@ class PlayerActivity : Activity() {
         player?.release()
         player = null
         // 边下边读的会话占着网络和磁盘：离开播放器就关掉（已经下完的分集缓存保留）
-        if (hasHongguo) HongguoPlayback.releaseAll()
+        if (hasHongguo) HongguoPlayback.release(urls.mapNotNull { Hongguo.parseEpisodeUrl(it)?.second })
+        seasonExecutor.shutdownNow()
         super.onDestroy()
     }
 }

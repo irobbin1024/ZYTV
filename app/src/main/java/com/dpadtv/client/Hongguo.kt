@@ -158,6 +158,121 @@ object Hongguo {
         )
     }
 
+    /* ------------------------------------------------------------ 分季 */
+
+    /** 同一部剧的一季。[number] 是第几季（片名里没写季数的当作第 1 季） */
+    data class Season(
+        val id: String,
+        val title: String,
+        val number: Int,
+        val cover: String,
+        val episodeCount: Int,
+    ) {
+        val label: String get() = "第${chineseNumber(number)}季"
+        fun toSearchItem(): SearchItem = toSearchItem(Card(id, title, cover, episodeCount, ""))
+    }
+
+    private val SEASON_DIGITS = Regex("第\\s*(\\d{1,3})\\s*[季部]")
+    private val SEASON_CHINESE = Regex("第\\s*([一二两三四五六七八九十]{1,4})\\s*[季部]")
+    private val SEASON_TAIL = Regex("[\\s（(【\\[]*第\\s*[0-9一二两三四五六七八九十]{1,4}\\s*[季部][\\s）)】\\]]*")
+    private val seasonCache = HashMap<String, Pair<Long, List<Season>>>()
+
+    /** 片名里的季数：「第二季」「第2季」「第十一部」；没有返回 0 */
+    fun seasonNumber(title: String): Int {
+        SEASON_DIGITS.find(title)?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it > 0 }?.let { return it }
+        val cn = SEASON_CHINESE.find(title)?.groupValues?.get(1) ?: return 0
+        return parseChineseNumber(cn)
+    }
+
+    /** 去掉「第X季」之后的剧名，同一部剧的各季拿它来对 */
+    fun baseTitle(title: String): String =
+        title.replace(SEASON_TAIL, "").trim().trimEnd('·', '-', '_', ':', '：', ' ')
+
+    /**
+     * 这部剧的所有季（含当前这一季），按季数排好；只有一季时返回空列表。
+     *
+     * 红果把每一季当成独立的剧（各自的剧 ID），没有现成的「季」字段可用，
+     * 这里用去掉季数后的剧名去搜，片名对得上的就是同一部剧的其它季。
+     * 结果缓存 10 分钟：进详情页、播放器判断下一季都会用到。
+     */
+    fun seasons(seriesId: String, title: String): List<Season> {
+        val base = baseTitle(title)
+        if (base.length < 2) return emptyList()
+        synchronized(seasonCache) {
+            seasonCache[base]?.let { (at, list) ->
+                if (System.currentTimeMillis() - at < 10 * 60_000L && (list.isEmpty() || list.any { it.id == seriesId })) return list
+            }
+        }
+        val found = LinkedHashMap<String, Card>()
+        var offset = 0
+        // 季多的剧（十几季）一页搜不全，最多翻 3 页
+        for (round in 0 until 3) {
+            val page = Client.searchPage(base, 40, offset)
+            cards(page.items).forEach { found.putIfAbsent(it.id, it) }
+            if (!page.hasMore || page.nextSkip <= offset) break
+            offset = page.nextSkip
+        }
+        val byNumber = LinkedHashMap<Int, Season>()
+        found.values
+            .filter { baseTitle(it.title) == base && (it.episodeCount > 0 || it.id == seriesId) }
+            .map { Season(it.id, it.title, seasonNumber(it.title).takeIf { n -> n > 0 } ?: 1, it.cover, it.episodeCount) }
+            .forEach { season ->
+                val existing = byNumber[season.number]
+                // 同一季号撞车（比如「XX」和「XX第一季」都在）：当前这部优先，其次集数多的
+                if (existing == null || season.id == seriesId ||
+                    (existing.id != seriesId && season.episodeCount > existing.episodeCount)
+                ) {
+                    byNumber[season.number] = season
+                }
+            }
+        if (byNumber.values.none { it.id == seriesId }) {
+            val n = seasonNumber(title).takeIf { it > 0 } ?: 1
+            if (byNumber[n] == null) byNumber[n] = Season(seriesId, title, n, "", 0)
+        }
+        val list = byNumber.values.sortedBy { it.number }.takeIf { it.size >= 2 }.orEmpty()
+        synchronized(seasonCache) { seasonCache[base] = System.currentTimeMillis() to list }
+        return list
+    }
+
+    /** 当前这一季之后的那一季；没有下一季返回 null */
+    fun nextSeason(seriesId: String, title: String): Season? {
+        val all = seasons(seriesId, title)
+        val idx = all.indexOfFirst { it.id == seriesId }
+        return if (idx >= 0) all.getOrNull(idx + 1) else null
+    }
+
+    private fun parseChineseNumber(text: String): Int {
+        fun digit(c: Char): Int = when (c) {
+            '一' -> 1; '二', '两' -> 2; '三' -> 3; '四' -> 4; '五' -> 5
+            '六' -> 6; '七' -> 7; '八' -> 8; '九' -> 9; else -> -1
+        }
+        val ten = text.indexOf('十')
+        if (ten < 0) return if (text.length == 1) digit(text[0]).coerceAtLeast(0) else 0
+        val tens = when (ten) {
+            0 -> 1
+            1 -> digit(text[0]).takeIf { it > 0 } ?: return 0
+            else -> return 0
+        }
+        val rest = text.substring(ten + 1)
+        val ones = when (rest.length) {
+            0 -> 0
+            1 -> digit(rest[0]).takeIf { it > 0 } ?: return 0
+            else -> return 0
+        }
+        return tens * 10 + ones
+    }
+
+    fun chineseNumber(n: Int): String {
+        val digits = "零一二三四五六七八九"
+        return when {
+            n <= 0 -> n.toString()
+            n < 10 -> digits[n].toString()
+            n < 20 -> "十" + (if (n % 10 == 0) "" else digits[n % 10].toString())
+            n < 100 -> digits[n / 10].toString() + "十" + (if (n % 10 == 0) "" else digits[n % 10].toString())
+            else -> n.toString()
+        }
+    }
+
     fun toSearchItem(card: Card): SearchItem = SearchItem(
         sourceName = SOURCE_NAME,
         vodId = card.id,
@@ -317,7 +432,19 @@ object HongguoPlayback {
         removed?.session?.let { runCatching { it.close() } }
     }
 
-    /** 播放器退出：关掉所有边下边读的会话 */
+    /**
+     * 播放器退出：只关掉这个播放器用到的那几集。自动进下一季时新播放器先起来、旧的后销毁，
+     * 全部关掉会把新播放器刚打开的会话也关了。
+     */
+    fun release(vids: Collection<String>) {
+        val removed = synchronized(cache) {
+            vids.forEach { failures.remove(it) }
+            vids.mapNotNull { cache.remove(it) }
+        }
+        removed.forEach { p -> p.session?.let { runCatching { it.close() } } }
+    }
+
+    /** 关掉所有边下边读的会话 */
     fun releaseAll() {
         val all = synchronized(cache) {
             failures.clear()
