@@ -36,3 +36,9 @@ ZYTV 侧的接入代码（`Hongguo.kt`、`DanmakuLayer.kt`、`com/hongguo/androi
 
 新增运行时依赖：OkHttp 4.12.0（Apache-2.0）、AndroidX Core 1.13.1（Apache-2.0）、
 desugar_jdk_libs 2.1.5（GPL-2.0 with Classpath Exception）。
+
+## 夸克网盘接入（QuarkApi / QuarkLibrary / QuarkShares）
+
+没有引入第三方代码。接口约定（drive-pc.quark.cn 的 /file/sort、/file/download、/share/sharepage/*、/task 等）
+参考了 OpenList 的夸克驱动和 quark-auto-save（均为 AGPL-3.0）的公开实现，ZYTV 里的代码是按这些约定重新写的。
+只访问当前登录账号自己的网盘，以及用户自己提供的分享链接；不对接任何第三方资源搜索站。
