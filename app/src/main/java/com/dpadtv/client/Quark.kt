@@ -97,17 +97,18 @@ object Quark {
      * 另一台设备同步过来的历史 / 收藏，本机媒体库里可能还没有这一条：按目录 fid 直接去网盘里列一次。
      */
     fun detail(ctx: Context, item: SearchItem): Detail {
-        val cached = QuarkLibrary.entry(ctx, item.vodId)
-        val e = if (cached == null || cached.series) {
-            QuarkLibrary.refreshEntry(ctx, api, item.vodId)
+        val cached: QuarkLibrary.Entry? = QuarkLibrary.entry(ctx, item.vodId)
+        var found: QuarkLibrary.Entry? = cached
+        if (cached == null || cached.series) {
+            found = QuarkLibrary.refreshEntry(ctx, api, item.vodId)
                 ?: runCatching {
                     QuarkLibrary.refreshDir(ctx, api, item.vodId, item.name, "/" + item.name, "")
                         .firstOrNull { it.id == item.vodId }
                 }.getOrNull()
                 ?: cached
-        } else {
-            cached
-        } ?: throw QuarkApi.QuarkException("网盘里找不到这部了（可能已删除或移动），到「夸克网盘」页重新扫描")
+        }
+        val e: QuarkLibrary.Entry = found
+            ?: throw QuarkApi.QuarkException("网盘里找不到这部了（可能已删除或移动），到「夸克网盘」页重新扫描")
         val eps = episodes(e)
         if (eps.isEmpty()) throw QuarkApi.QuarkException("这个目录里没有视频文件")
         return Detail(

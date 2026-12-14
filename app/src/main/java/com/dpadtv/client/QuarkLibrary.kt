@@ -265,7 +265,7 @@ object QuarkLibrary {
 
     fun cleanTitle(raw: String): String {
         var s = raw
-        s = s.replace(Regex("【[^】]*】|\\[[^\\]]*]"), " ")
+        s = s.replace(Regex("【[^】]*】|\\[[^\\]]*\\]"), " ")
         s = s.replace('.', ' ').replace('_', ' ')
         // 在年份 / S01E01 / 画质这些位置截断
         val cut = listOfNotNull(

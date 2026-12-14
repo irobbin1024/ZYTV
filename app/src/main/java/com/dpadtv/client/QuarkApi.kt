@@ -292,9 +292,11 @@ class QuarkApi(
         for (retry in 0 until 40) {
             val o = call("GET", q("/task", mapOf("task_id" to taskId, "retry_index" to retry.toString())))
             val data = o.optJSONObject("data")
-            when (data?.optInt("status", 0)) {
-                2 -> return
-                3 -> throw QuarkException(data.optString("message", "转存失败（网盘空间不足或文件被限制）"))
+            val status = data?.optInt("status", 0) ?: 0
+            if (status == 2) return
+            if (status == 3) {
+                val msg = data?.optString("message").orEmpty()
+                throw QuarkException(msg.ifEmpty { "转存失败（网盘空间不足或文件被限制）" })
             }
             Thread.sleep(500)
         }
