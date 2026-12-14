@@ -11,6 +11,8 @@
 #   bash tools/install-tv.sh                     # 之后不用再输
 #   bash tools/install-tv.sh 192.168.1.50 --release   # 装 release 包（页脚不带「测试版」）
 #   bash tools/install-tv.sh --no-build          # 不重新编译，直接装上次的包
+#   bash tools/install-tv.sh --build-only        # 只编译 APK，不连电视、不安装（可加 --release）
+#                                                #   产物复制到 dist/ZYTV-<版本号>-debug.apk，方便拷 U 盘或发给别人
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -21,26 +23,53 @@ die()  { printf "\n\033[31m✗ %s\033[0m\n" "$*"; exit 1; }
 
 IP=""
 BUILD=1
+BUILD_ONLY=0
+RELEASE=0
 FLAVOR_ARGS=()
 for a in "$@"; do
   case "$a" in
     --no-build) BUILD=0 ;;
-    --release) FLAVOR_ARGS=(-Pdpadtv.release=true) ;;
+    --build-only|-b) BUILD_ONLY=1 ;;
+    --release) RELEASE=1; FLAVOR_ARGS=(-Pdpadtv.release=true) ;;
     -*) die "未知参数：$a" ;;
     *) IP="$a" ;;
   esac
 done
+[ "$BUILD_ONLY" = 1 ] && [ "$BUILD" = 0 ] && die "--build-only 和 --no-build 不能一起用"
+
+# Java：优先 macOS 自带的 java_home，其次 setup-mac.sh 下载的 JDK
+if [ -z "${JAVA_HOME:-}" ]; then
+  if /usr/libexec/java_home -v 17+ >/dev/null 2>&1; then export JAVA_HOME="$(/usr/libexec/java_home -v 17+)";
+  elif [ -d "$HOME/.zytv/jdk/Contents/Home" ]; then export JAVA_HOME="$HOME/.zytv/jdk/Contents/Home"; fi
+fi
+APK="app/build/outputs/apk/debug/app-debug.apk"
+
+build_apk() {
+  if [ "$RELEASE" = 1 ]; then say "编译（release 标记）"; else say "编译"; fi
+  ./gradlew :app:assembleDebug ${FLAVOR_ARGS[@]+"${FLAVOR_ARGS[@]}"} --console=plain
+  [ -f "$APK" ] || die "编译结束但没找到 ${APK}"
+}
+
+# ---------------------------------------------------------------- 只编译
+if [ "$BUILD_ONLY" = 1 ]; then
+  build_apk
+  VER="$(grep -m1 -E 'versionName *= *"' app/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')"
+  mkdir -p dist
+  OUT="dist/ZYTV-${VER:-dev}-debug.apk"
+  cp "$APK" "$OUT"
+  say "完成"
+  echo "    APK：$ROOT/${OUT}（$(du -h "$OUT" | cut -f1)）"
+  echo "    装到电视：bash tools/install-tv.sh --no-build    或拷到 U 盘在电视上安装"
+  exit 0
+fi
+
 LAST_IP_FILE="$ROOT/.tv-ip"
 [ -z "$IP" ] && [ -f "$LAST_IP_FILE" ] && IP="$(cat "$LAST_IP_FILE")"
 [ -z "$IP" ] && die "请带上电视的 IP，例如：bash tools/install-tv.sh 192.168.1.50（电视 设置 → 网络 里能看到）"
 [[ "$IP" == *:* ]] || IP="$IP:5555"
 echo "${IP%:5555}" > "$LAST_IP_FILE"
 
-# Java / adb：优先用 local.properties 里的 SDK，其次 PATH
-if [ -z "${JAVA_HOME:-}" ]; then
-  if /usr/libexec/java_home -v 17+ >/dev/null 2>&1; then export JAVA_HOME="$(/usr/libexec/java_home -v 17+)";
-  elif [ -d "$HOME/.zytv/jdk/Contents/Home" ]; then export JAVA_HOME="$HOME/.zytv/jdk/Contents/Home"; fi
-fi
+# adb：优先用 local.properties 里的 SDK，其次 PATH
 SDK="$(grep -E '^sdk.dir=' local.properties 2>/dev/null | cut -d= -f2- || true)"
 ADB="adb"
 [ -n "$SDK" ] && [ -x "$SDK/platform-tools/adb" ] && ADB="$SDK/platform-tools/adb"
@@ -61,11 +90,7 @@ done
 [ "$STATE" = "device" ] || die "连不上 ${IP}（状态：${STATE:-无}）。检查：电视和 Mac 同一网段、电视已开「网络调试」、IP 没写错"
 echo "    已连接：$("$ADB" -s "$IP" shell getprop ro.product.model | tr -d '\r') · Android $("$ADB" -s "$IP" shell getprop ro.build.version.release | tr -d '\r')"
 
-if [ "$BUILD" = 1 ]; then
-  say "编译"
-  ./gradlew :app:assembleDebug ${FLAVOR_ARGS[@]+"${FLAVOR_ARGS[@]}"} --console=plain
-fi
-APK="app/build/outputs/apk/debug/app-debug.apk"
+[ "$BUILD" = 1 ] && build_apk
 [ -f "$APK" ] || die "没找到 ${APK}，先编译"
 
 say "安装 ZYTV（$(du -h "$APK" | cut -f1)）"
