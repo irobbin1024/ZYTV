@@ -3461,7 +3461,11 @@ class MainActivity : Activity() {
     private var hgSelection = 0
     private var hgToken = 0
     private var hgJob: Job? = null
-    private var hgGrid: GridView? = null
+    /** 海报区：纵向滚动容器里一行一行放可聚焦的海报卡（不用 GridView：它的行高不齐时滚动会错位，鼠标滚轮也不稳） */
+    private var hgScroll: ScrollView? = null
+    private var hgRows: LinearLayout? = null
+    private var hgCards = ArrayList<View>()
+    private var hgColumns = 6
     private var hgStatus: TextView? = null
 
     /**
@@ -3561,50 +3565,44 @@ class MainActivity : Activity() {
         }
         hgStatus = status
         right.addView(status)
-        val grid = posterGrid(6).apply { setPadding(0, dp(6), 0, dp(24)) }
-        grid.adapter = object : BaseAdapter() {
-            override fun getCount() = hgItems.size
-            override fun getItem(position: Int): Any = hgItems[position]
-            override fun getItemId(position: Int) = position.toLong()
-            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-                val holder = (convertView?.tag as? PosterHolder) ?: buildPoster()
-                val c = hgItems[position]
-                bindPoster(holder, c.cover, c.title,
-                    meta = if (c.episodeCount > 0) "全 ${c.episodeCount} 集" else "")
-                return holder.cell
-            }
+        // 每行几张：右栏宽度 ÷（海报 132dp + 间距 22dp）
+        val dm = resources.displayMetrics
+        val rightDp = dm.widthPixels / dm.density - 80f - 190f - 28f
+        hgColumns = ((rightDp + 22f) / 154f).toInt().coerceIn(3, 12)
+        val rowsBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            clipChildren = false
+            clipToPadding = false
+            setPadding(dp(8), dp(8), dp(8), dp(40))
         }
-        grid.setOnItemClickListener { _, _, pos, _ ->
-            hgItems.getOrNull(pos)?.let {
-                hgSelection = pos
-                openDetail(Hongguo.toSearchItem(it), from = "hongguo")
-            }
+        val sc = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            isFocusable = false
+            descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+            addView(rowsBox)
         }
-        grid.setOnScrollListener(object : android.widget.AbsListView.OnScrollListener {
-            override fun onScrollStateChanged(view: android.widget.AbsListView, state: Int) = Unit
-            override fun onScroll(view: android.widget.AbsListView, first: Int, visible: Int, total: Int) {
-                if (total > 0 && first + visible >= total - 6) loadHongguo(more = true)
-            }
-        })
-        grid.setOnItemSelectedListener(object : android.widget.AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(p: android.widget.AdapterView<*>?, v: View?, pos: Int, id: Long) {
-                hgSelection = pos
-                if (pos >= hgItems.size - 12) loadHongguo(more = true)
-            }
-            override fun onNothingSelected(p: android.widget.AdapterView<*>?) = Unit
-        })
-        hgGrid = grid
-        right.addView(grid, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        // 滚到离底部不到两行时续页（鼠标滚轮、触屏拖动都走这里）
+        sc.setOnScrollChangeListener { _, _, scrollY, _, _ ->
+            if (currentScreen == "hongguo" && scrollY + sc.height >= rowsBox.height - dp(520)) loadHongguo(more = true)
+        }
+        hgScroll = sc
+        hgRows = rowsBox
+        hgCards = ArrayList()
+        right.addView(sc, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         rowRoot.addView(right, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
 
         setScreen(rowRoot, focusFirst = false)
         updateHongguoStatus()
         when {
             !hongguoReady -> activeRow?.requestFocus()
-            hgItems.isNotEmpty() -> grid.post {
-                // 从详情页返回：焦点回到刚才那张海报
-                grid.setSelection(hgSelection.coerceIn(0, hgItems.lastIndex))
-                grid.requestFocus()
+            hgItems.isNotEmpty() -> {
+                appendHongguoCards()
+                sc.post {
+                    // 从详情页返回：焦点回到刚才那张海报，并把它所在的行滚进来
+                    val card = hgCards.getOrNull(hgSelection.coerceIn(0, hgCards.lastIndex))
+                    card?.requestFocus()
+                    (card?.parent as? View)?.let { row -> sc.scrollTo(0, (row.top - dp(40)).coerceAtLeast(0)) }
+                }
             }
             hgTab == "search" -> {
                 if (hgQuery.isNotBlank() && !hgLoading) loadHongguo(more = false)
@@ -3620,7 +3618,7 @@ class MainActivity : Activity() {
 
     private fun selectHongguoTab(id: String) {
         if (id == hgTab) {
-            if (hgItems.isNotEmpty()) hgGrid?.requestFocus()
+            if (hgItems.isNotEmpty()) hgCards.getOrNull(0)?.requestFocus()
             return
         }
         hgJob?.cancel()
@@ -3645,7 +3643,7 @@ class MainActivity : Activity() {
         hgQuery = q
         hgItems.clear()
         hgSelection = 0
-        (hgGrid?.adapter as? BaseAdapter)?.notifyDataSetChanged()
+        resetHongguoCards()
         loadHongguo(more = false)
     }
 
@@ -3698,7 +3696,10 @@ class MainActivity : Activity() {
                     }
                 }
                 if (hgTab != tab || hgQuery != query) return@launch
-                if (!more) hgItems.clear()
+                if (!more) {
+                    hgItems.clear()
+                    resetHongguoCards()
+                }
                 val known = hgItems.map { it.id }.toHashSet()
                 hgItems.addAll(page.items.filter { known.add(it.id) })
                 hgNext = page.next
@@ -3711,9 +3712,53 @@ class MainActivity : Activity() {
                 if (token == hgToken) hgLoading = false
             }
             if (currentScreen == "hongguo") {
-                (hgGrid?.adapter as? BaseAdapter)?.notifyDataSetChanged()
+                val firstLoad = hgCards.isEmpty()
+                appendHongguoCards()
                 updateHongguoStatus()
+                // 第一页到了而焦点还停在左栏：不抢焦点，用户按右键就进海报区
+                if (firstLoad && root.findFocus() == null) hgCards.getOrNull(0)?.requestFocus()
             }
+        }
+    }
+
+    private fun resetHongguoCards() {
+        hgRows?.removeAllViews()
+        hgCards.clear()
+    }
+
+    /** 把还没画出来的海报补到网格末尾（续页时只追加，不重建，焦点和滚动位置都不动） */
+    private fun appendHongguoCards() {
+        val rows = hgRows ?: return
+        val cols = hgColumns
+        for (i in hgCards.size until hgItems.size) {
+            val c = hgItems[i]
+            var row = if (i % cols == 0) null else rows.getChildAt(rows.childCount - 1) as? LinearLayout
+            if (row == null) {
+                row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    clipChildren = false
+                    clipToPadding = false
+                    setPadding(0, dp(14), 0, dp(10))
+                }
+                rows.addView(row)
+            }
+            val index = i
+            val card = posterCard(
+                cover = c.cover,
+                title = c.title,
+                sub = if (c.episodeCount > 0) "全 ${c.episodeCount} 集" else "",
+                onFocus = {
+                    hgSelection = index
+                    // 焦点走到倒数两行：提前续页
+                    if (index >= hgItems.size - cols * 2) loadHongguo(more = true)
+                },
+                onClick = {
+                    hgSelection = index
+                    openDetail(Hongguo.toSearchItem(c), from = "hongguo")
+                },
+            )
+            row.addView(card)
+            hgCards.add(card)
         }
     }
 
