@@ -79,4 +79,17 @@ object Ui {
         }
         return if (insetDp > 0) InsetDrawable(shape, dp(ctx, insetDp)) else shape
     }
+
+    /**
+     * 手机上「点一下就生效」：控件设了 isFocusableInTouchMode 时，触屏第一下只拿焦点、第二下才算点击
+     * （电视遥控器需要这个属性，手机不需要）。在页面树每次布局后把它关掉，输入框除外。
+     */
+    fun clickOnFirstTap(root: android.view.ViewGroup) {
+        root.viewTreeObserver.addOnGlobalLayoutListener { stripTouchFocus(root) }
+    }
+
+    private fun stripTouchFocus(v: android.view.View) {
+        if (v !is android.widget.EditText && v.isFocusableInTouchMode) v.isFocusableInTouchMode = false
+        if (v is android.view.ViewGroup) for (i in 0 until v.childCount) stripTouchFocus(v.getChildAt(i))
+    }
 }

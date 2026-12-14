@@ -550,6 +550,8 @@ class PlayerActivity : Activity() {
         buildPicker(root)
 
         setContentView(root)
+        // 手机：按钮点一下就生效（不用先点一下拿焦点）
+        if (isPhone) Ui.clickOnFirstTap(root)
 
         if (urls.isEmpty()) {
             Toast.makeText(this, "没有播放地址", Toast.LENGTH_SHORT).show()

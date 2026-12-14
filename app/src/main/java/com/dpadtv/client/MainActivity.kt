@@ -251,6 +251,15 @@ class MainActivity : Activity() {
         root.setBackgroundColor(Ui.BG)
         setContentView(root)
         hideSystemUi()
+        if (isPhone) {
+            // 手机：点一下就生效；刘海 / 挖孔屏顶部让出安全区，顶栏不被摄像头挡住
+            Ui.clickOnFirstTap(root)
+            root.setOnApplyWindowInsetsListener { v, insets ->
+                val cut = if (android.os.Build.VERSION.SDK_INT >= 28) insets.displayCutout else null
+                v.setPadding(cut?.safeInsetLeft ?: 0, cut?.safeInsetTop ?: 0, cut?.safeInsetRight ?: 0, 0)
+                insets
+            }
+        }
 
         if (prefs.serverUrl.isEmpty()) showSetup() else showBoot()
         // 手机遥控服务常驻（不只在搜索页）：手机页开着时，在哪个界面都能遥控
@@ -391,9 +400,84 @@ class MainActivity : Activity() {
 
     private fun setScreen(view: View, focusFirst: Boolean = true) {
         root.removeAllViews()
-        root.addView(view, FrameLayout.LayoutParams(
+        // 手机：一级页面（首页 / 红果 / 夸克 / 搜索 / 设置）底部挂 Tab 栏
+        val content = if (isPhone && currentScreen in PHONE_TAB_SCREENS) {
+            LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(view, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+                addView(phoneTabBar(), LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            }
+        } else {
+            view
+        }
+        root.addView(content, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         if (focusFirst) focusFirstAvailable(view)
+    }
+
+    private val PHONE_TAB_SCREENS = setOf("recommend", "hongguo", "quark", "home", "results", "setup")
+
+    /** 手机底部 Tab：首页 · 红果 · 夸克 · 搜索 · 设置（红果 / 夸克在「首页顶栏」里隐藏了的话这里也不显示） */
+    private fun phoneTabBar(): View {
+        val hidden = prefs.homeBarHidden()
+        val tabs = listOf(
+            Triple("recommend", "首页", "⌂"),
+            Triple("hongguo", "红果", "▶"),
+            Triple("quark", "夸克", "☁"),
+            Triple("home", "搜索", "⌕"),
+            Triple("setup", "设置", "⚙"),
+        ).filter { (id, _, _) -> !((id == "hongguo" || id == "quark") && hidden.contains(id)) }
+        val wrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Ui.SURFACE)
+            elevation = dp(8).toFloat()
+        }
+        wrap.addView(View(this).apply { setBackgroundColor(Ui.STROKE) },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1))
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, dp(6))
+        }
+        tabs.forEach { (id, label, glyph) ->
+            val active = currentScreen == id || (id == "home" && currentScreen == "results")
+            val color = if (active) Ui.ACCENT else Ui.TEXT_DIM
+            val cell = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                isClickable = true
+                setOnClickListener { if (!active || id == "home") openPhoneTab(id) }
+            }
+            cell.addView(TextView(this).apply {
+                text = glyph
+                setTextSize(20f)
+                setTextColor(color)
+                gravity = Gravity.CENTER
+                includeFontPadding = false
+            })
+            cell.addView(TextView(this).apply {
+                text = label
+                setTextSize(11f)
+                setTextColor(color)
+                gravity = Gravity.CENTER
+                if (active) setTypeface(typeface, Typeface.BOLD)
+                setPadding(0, dp(2), 0, 0)
+            })
+            bar.addView(cell, LinearLayout.LayoutParams(0, dp(50), 1f))
+        }
+        wrap.addView(bar)
+        return wrap
+    }
+
+    private fun openPhoneTab(id: String) {
+        when (id) {
+            "recommend" -> showRecommend()
+            "hongguo" -> showHongguo()
+            "quark" -> showQuark()
+            "home" -> showHome()
+            "setup" -> showSetup()
+        }
     }
 
     /* ------------------------------------------------------------ 品牌标识 */
@@ -3026,7 +3110,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        header.addView(button("返回") { showRecommend() })
+        if (!isPhone) header.addView(button("返回") { showRecommend() })
         header.addView(TextView(this).apply {
             text = "搜索"
             setTextSize(26f)
@@ -3557,7 +3641,8 @@ class MainActivity : Activity() {
             orientation = if (phone) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
             gravity = if (phone) Gravity.CENTER_VERTICAL else Gravity.NO_GRAVITY
         }
-        left.addView(button("返回") { showRecommend() }, LinearLayout.LayoutParams(
+        // 手机上有底部 Tab，不需要返回按钮
+        if (!phone) left.addView(button("返回") { showRecommend() }, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)))
         if (!phone) left.addView(TextView(this).apply {
             text = "红果短剧"
@@ -3887,7 +3972,8 @@ class MainActivity : Activity() {
             orientation = if (phone) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
             gravity = if (phone) Gravity.CENTER_VERTICAL else Gravity.NO_GRAVITY
         }
-        left.addView(button("返回") { showRecommend() }, LinearLayout.LayoutParams(
+        // 手机上有底部 Tab，不需要返回按钮
+        if (!phone) left.addView(button("返回") { showRecommend() }, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)))
         if (!phone) left.addView(TextView(this).apply {
             text = "夸克网盘"
@@ -4200,9 +4286,10 @@ class MainActivity : Activity() {
         }
         val first: View
         if (!logged) {
-            note("用夸克网页版登录：会打开夸克网盘网页，页面上有官方的登录二维码，用手机夸克 App 扫一下即可（也可以在页面里改用手机号登录）。")
+            note(if (isPhone) "点下面的按钮，再点「打开夸克 App 授权」，在夸克 App 里确认登录后回到 ZYTV 即可。没装夸克 App 的话可以改用网页登录（手机号验证码）。"
+                else "会显示夸克官方的登录二维码，用手机夸克 App 扫一扫并确认即可；也可以改用网页登录。")
             note("手机和电视已经配对同步的话，在任意一端登录，另一端会自动同步登录态。")
-            first = btn("打开夸克登录页", primary = true) { openQuarkLogin() }
+            first = btn(if (isPhone) "用夸克 App 登录" else "扫码登录", primary = true) { openQuarkLogin() }
         } else {
             note("已登录：${prefs.quarkName.ifEmpty { "夸克用户" }}")
             val entries = QuarkLibrary.entries(this)
@@ -6618,7 +6705,8 @@ class MainActivity : Activity() {
             )
             elevation = dp(6).toFloat()
         }
-        top.addView(brandRow(false))
+        // 手机顶部空间不够：不放字标
+        if (!isPhone) top.addView(brandRow(false))
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -6629,6 +6717,8 @@ class MainActivity : Activity() {
         var toolsDividerAdded = false
         for (id in order) {
             if (hiddenIds.contains(id)) continue
+            // 手机：这几个在底部 Tab 栏里
+            if (isPhone && id in setOf("hongguo", "quark", "search", "setup")) continue
             val isCategory = id == "movie" || id == "tv" || id == "anime" || id == "show"
             if (!isCategory && !toolsDividerAdded && bar.childCount > 0) {
                 bar.addView(View(this).apply {
@@ -6661,7 +6751,7 @@ class MainActivity : Activity() {
         // 手机：配对过电视的话，顶栏多一个「遥控」
         if (isPhone && prefs.isPaired) bar.addView(navTab("遥控", false) { showRemote() })
         top.addView(hScroll(bar), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            .apply { leftMargin = dp(if (isPhone) 8 else 18) })
+            .apply { leftMargin = dp(if (isPhone) 0 else 18) })
         capsuleHost = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
