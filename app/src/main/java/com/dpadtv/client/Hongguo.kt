@@ -5,6 +5,8 @@ import android.net.Uri
 import android.os.Build
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.FileDataSource
 import androidx.media3.datasource.TransferListener
 import com.hongguo.android.ProgressiveVideoDataSource
@@ -596,6 +598,38 @@ class HongguoDataSource(private val fallback: DataSource.Factory) : DataSource {
                 source = FileDataSource()
                 spec = dataSpec.buildUpon().setUri(Uri.fromFile(File(prepared.path ?: throw IOException("片源为空")))).build()
             }
+        } else if (uri.scheme == Quark.SCHEME) {
+            // 夸克网盘：加载线程里换成原画直链；直链过期（403/410）时重新取一次
+            val fid = Quark.parseFid(uri.toString()) ?: throw IOException("夸克文件地址无效")
+            for (attempt in 0..1) {
+                val real = try {
+                    Quark.playUrl(fid)
+                } catch (e: IOException) {
+                    throw e
+                } catch (e: Exception) {
+                    throw IOException(Quark.readableFailure(e, "获取播放地址"), e)
+                }
+                val http = DefaultHttpDataSource.Factory()
+                    .setUserAgent(QuarkApi.UA)
+                    .setConnectTimeoutMs(15_000)
+                    .setReadTimeoutMs(30_000)
+                    .setAllowCrossProtocolRedirects(true)
+                    .setDefaultRequestProperties(Quark.headers())
+                    .createDataSource()
+                listeners.forEach { http.addTransferListener(it) }
+                val quarkSpec = dataSpec.buildUpon().setUri(Uri.parse(real)).build()
+                try {
+                    val len = http.open(quarkSpec)
+                    delegate = http
+                    openedUri = uri
+                    return len
+                } catch (e: HttpDataSource.InvalidResponseCodeException) {
+                    runCatching { http.close() }
+                    Quark.evict(fid)
+                    if (attempt == 1 || e.responseCode !in setOf(401, 403, 404, 410)) throw e
+                }
+            }
+            throw IOException("夸克播放地址失效")
         } else {
             source = fallback.createDataSource()
         }

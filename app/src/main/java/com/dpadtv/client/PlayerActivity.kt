@@ -260,6 +260,7 @@ class PlayerActivity : Activity() {
             // 进程被回收后直接恢复到播放页时，首页那次初始化不存在，这里再做一次（幂等）
             runCatching { Hongguo.init(this) }
         }
+        if (!isLive && urls.any { Quark.isQuark(it) }) Quark.init(this)
         if (!isLive) {
             // 没带剧集标识但确实是一整季（老入口）：用片名 + 首集地址兜一个，照样能按剧记历史
             if (seriesKey.isEmpty() && urls.size > 1) {
@@ -722,6 +723,7 @@ class PlayerActivity : Activity() {
                         }
                         // 红果分集出错：丢掉这一集的片源缓存，用户按「刷新」或重进时重新解析
                         Hongguo.parseEpisodeUrl(currentUrl())?.let { HongguoPlayback.evict(it.second) }
+                        Quark.parseFid(currentUrl())?.let { Quark.evict(it) }
                         showPlaybackError(error)
                     }
 
@@ -729,8 +731,15 @@ class PlayerActivity : Activity() {
                     private fun showPlaybackError(error: PlaybackException) {
                         val hongguoMsg = generateSequence<Throwable>(error) { it.cause }.take(10)
                             .firstNotNullOfOrNull { it as? HongguoPlayback.HongguoPlaybackException }?.message
+                        // 夸克：取直链失败（登录失效等）的原因直接显示
+                        val quarkMsg = if (Quark.isQuark(currentUrl())) {
+                            generateSequence<Throwable>(error) { it.cause }.take(10)
+                                .firstOrNull { it is QuarkApi.QuarkException || (it is java.io.IOException && it.message?.contains("夸克") == true) }
+                                ?.message
+                        } else null
                         val msg = when {
                             hongguoMsg != null -> hongguoMsg
+                            quarkMsg != null -> quarkMsg
                             error.errorCodeName.contains("DECODER", true) ->
                                 "解码失败：这个片源可能是 H.265 / 不支持的编码"
                             // 直播重试 8 次都连不上，基本就是台挂了/被地区限制，别甩错误码给用户。

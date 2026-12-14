@@ -52,6 +52,13 @@
             android:exported="false"
             android:screenOrientation="portrait"
             android:theme="@style/AppTheme" />
+
+        <!-- 夸克网盘登录（内嵌夸克网页版，扫官方二维码） -->
+        <activity
+            android:name=".QuarkLoginActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation"
+            android:theme="@style/AppTheme" />
     </application>
 
 </manifest>

@@ -572,5 +572,8 @@ class Api(baseUrl: String) {
      */
     fun proxyUrl(url: String): String = "$baseUrl/api/proxy?url=" + enc(url)
 
+    /** 经服务端 /api/proxy 取文本（带会话 Cookie）；用于豆瓣这类直连会被拦的接口 */
+    fun proxyGet(url: String): String = readBody(open("/api/proxy?url=" + enc(url)))
+
     private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
 }

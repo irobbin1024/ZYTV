@@ -91,6 +91,7 @@ class Prefs(ctx: Context) {
             "danmaku_enabled" to 'B', "danmaku_coverage" to 'I', "danmaku_font" to 'I',
             "danmaku_opacity" to 'I', "danmaku_speed" to 'I',
             "home_bar_order" to 'S', "home_bar_hidden" to 'S',
+            "quark_cookie" to 'S', "quark_name" to 'S', "quark_subs" to 'S',
         )
     }
 
@@ -107,6 +108,30 @@ class Prefs(ctx: Context) {
     var cookie: String
         get() = sp.getString("cookie", "") ?: ""
         set(v) = sp.edit().putString("cookie", v).apply()
+
+    /** 夸克网盘登录态（网页 Cookie）；手机 ⇄ 电视同步，一端扫码另一端也能用 */
+    var quarkCookie: String
+        get() = sp.getString("quark_cookie", "") ?: ""
+        set(v) = sp.edit().putString("quark_cookie", v).stamp("quark_cookie").apply()
+
+    /** 夸克接口续期时回写 Cookie：不打时间戳，避免每次续期都触发一轮同步覆盖另一端 */
+    fun renewQuarkCookie(v: String) {
+        if (v.isNotEmpty() && v != quarkCookie) sp.edit().putString("quark_cookie", v).apply()
+    }
+
+    var quarkName: String
+        get() = sp.getString("quark_name", "") ?: ""
+        set(v) = sp.edit().putString("quark_name", v).stamp("quark_name").apply()
+
+    /** 分享链接订阅（JSON 数组，见 QuarkShares） */
+    var quarkSubs: String
+        get() = sp.getString("quark_subs", "") ?: ""
+        set(v) = sp.edit().putString("quark_subs", v).stamp("quark_subs").apply()
+
+    /** 上次全盘扫描时间（本机） */
+    var quarkScanAt: Long
+        get() = sp.getLong("quark_scan_at", 0L)
+        set(v) = sp.edit().putLong("quark_scan_at", v).apply()
 
     fun sources(): MutableList<SourceConfig> {
         val text = sp.getString("sources", "[]") ?: "[]"
@@ -966,7 +991,7 @@ class Prefs(ctx: Context) {
 }
 
 object HomeBar {
-    val DEFAULT = listOf("movie", "tv", "anime", "show", "hongguo", "search", "browse", "live", "history", "sources", "setup")
+    val DEFAULT = listOf("movie", "tv", "anime", "show", "hongguo", "quark", "search", "browse", "live", "history", "sources", "setup")
 
     /**
      * 把存下来的顺序和默认顺序合并。
@@ -991,6 +1016,7 @@ object HomeBar {
         "anime" -> "动漫"
         "show" -> "综艺"
         "hongguo" -> "红果短剧"
+        "quark" -> "夸克网盘"
         "search" -> "搜索"
         "browse" -> "片源"
         "live" -> "直播"
