@@ -292,6 +292,25 @@ class MainActivity : Activity() {
         super.onPause()
     }
 
+    /**
+     * 窗口尺寸变了（平板 / 电脑上拖窗口、手机转屏）：清单里接管了配置变化、Activity 不重建，
+     * 每行几张海报 / 几集是建页面时按宽度算的，所以把当前页面按新尺寸重建一遍。
+     */
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (!::prefs.isInitialized) return
+        when (currentScreen) {
+            "recommend" -> showRecommend(autoFocus = false)
+            "hongguo" -> showHongguo()
+            "browse" -> showBrowse()
+            "history" -> showHistoryCards()
+            "detail" -> {
+                val item = openItem
+                if (item != null) showDetail(item, lastDetail)
+            }
+        }
+    }
+
     private fun hideSystemUi() {
         @Suppress("DEPRECATION")
         window.decorView.systemUiVisibility = (
@@ -3833,7 +3852,8 @@ class MainActivity : Activity() {
         val ui = (getSystemService(UI_MODE_SERVICE) as? android.app.UiModeManager)?.currentModeType
         val tv = ui == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION ||
             packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK)
-        !tv
+        // 平板和电脑上的大窗口（最短边 ≥ 600dp）用横屏的电视布局；只有手机用竖屏布局
+        !tv && resources.configuration.smallestScreenWidthDp < 600
     }
 
     /** 页面左右留白：电视按原值，手机统一收窄 */
@@ -4826,16 +4846,82 @@ class MainActivity : Activity() {
             setTypeface(typeface, Typeface.BOLD)
             setPadding(0, 0, dp(16), 0)
         })
-        val chips = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val cards = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            clipChildren = false
+            clipToPadding = false
+            setPadding(dp(4), dp(6), dp(24), dp(6))
+        }
+        // 当前这一季的封面：接口不会把自己列进「相关作品」，用详情页的封面
+        val ownCover = lastDetail?.info?.cover?.takeIf { it.isNotEmpty() } ?: item.pic
         seasons.forEach { season ->
             val current = season.id == item.vodId
-            val label = season.label + if (season.episodeCount > 0) " · ${season.episodeCount} 集" else ""
-            chips.addView(chip((if (current) "● " else "") + label, active = current) {
+            cards.addView(seasonCard(season, current, if (current) ownCover else season.cover) {
                 if (!current) openDetail(season.toSearchItem())
             })
         }
-        host.addView(hScroll(chips), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        host.addView(hScroll(cards).apply { clipChildren = false }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         host.visibility = View.VISIBLE
+    }
+
+    /** 选季卡片：小封面 + 「第二季」+ 集数；当前这一季底色偏暖、写「正在看」 */
+    private fun seasonCard(season: Hongguo.Season, current: Boolean, cover: String, onClick: () -> Unit): LinearLayout {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isFocusable = true
+            isFocusableInTouchMode = true
+            setPadding(dp(6), dp(6), dp(16), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(84),
+            ).apply { rightMargin = dp(10) }
+            setOnClickListener { onClick() }
+        }
+        val img = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            setBackgroundColor(Ui.SURFACE_HI)
+        }
+        roundClip(img, 8)
+        card.addView(img, LinearLayout.LayoutParams(dp(54), dp(72)))
+        val texts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), 0, 0, 0)
+        }
+        val label = TextView(this).apply {
+            text = season.label
+            setTextSize(15f)
+            setTypeface(typeface, Typeface.BOLD)
+            isSingleLine = true
+        }
+        texts.addView(label)
+        texts.addView(TextView(this).apply {
+            text = when {
+                current -> "正在看"
+                season.episodeCount > 0 -> "${season.episodeCount} 集"
+                else -> ""
+            }
+            setTextSize(12f)
+            setTextColor(if (current) ACCENT else Ui.TEXT_FAINT)
+            isSingleLine = true
+            setPadding(0, dp(3), 0, 0)
+        })
+        card.addView(texts)
+        applyFocusStyle(
+            card,
+            normalBg = if (current) 0xFF2A1E16.toInt() else Ui.SURFACE,
+            textView = label,
+            normalText = TEXT_COLOR,
+            focusedBg = Ui.FOCUS,
+            focusScale = 1.05f,
+            inset = 0,
+            radiusDp = Ui.R_BTN,
+            focusedText = Ui.BG,
+        )
+        img.tag = cover
+        imageLoader.load(cover, dp(108), dp(144)) { bmp ->
+            if (img.tag == cover && bmp != null) img.setImageBitmap(bmp)
+        }
+        return card
     }
 
     /** 选集格：「第 N 集」+ 状态（看完 / 看到几分几秒 / 上次看到这），聚焦反白 */
@@ -6069,8 +6155,12 @@ class MainActivity : Activity() {
         hero.addView(heroTitle)
         hero.addView(heroMeta)
         hero.addView(heroHint)
-        col.addView(hero, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(if (compact) 112 else 150)))
+        // 大标题区是给遥控器用的（焦点停在哪张卡就显示哪部的片名）；手机上是手指点，
+        // 这块固定不动、字又大，只会占掉半屏，所以手机上不显示
+        if (!isPhone) {
+            col.addView(hero, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(if (compact) 112 else 150)))
+        }
 
         /* ---- 片单区 ---- */
         val rows = LinearLayout(this).apply {
