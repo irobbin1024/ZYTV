@@ -264,7 +264,11 @@ class MainActivity : Activity() {
         // 从播放器回来：把「看到哪了」刷新到当前界面上
         if (::prefs.isInitialized) {
             when (currentScreen) {
-                "recommend" -> fillContinueRow()
+                "recommend" -> {
+                    fillContinueRow()
+                    // 电视常常一直停在首页：回到前台时也查一下追剧（15 分钟节流）
+                    refreshFollows()
+                }
                 "history" -> showHistoryCards()
                 "detail" -> {
                     val item = openItem
@@ -4219,6 +4223,29 @@ class MainActivity : Activity() {
             }
             actionRow.addView(favBtn)
         }
+        // 追剧：追了的剧出现在首页「追剧」行，有新集数时排最前、标「新 N 集」
+        if (item.vodId.isNotEmpty() && item.sourceUrl.isNotEmpty() && episodes.size > 1) {
+            fun followLabel() = if (prefs.followOf(item.sourceUrl, item.vodId) != null) "✓ 已追剧" else "＋ 追剧"
+            lateinit var followBtn: Button
+            followBtn = button(followLabel()) {
+                val on = prefs.toggleFollow(
+                    FollowShow(
+                        title = title,
+                        cover = coverUrl,
+                        vodId = item.vodId,
+                        sourceName = item.sourceName,
+                        sourceUrl = item.sourceUrl,
+                        episodeCount = episodes.size,
+                        seenCount = episodes.size,
+                    ),
+                )
+                followBtn.text = followLabel()
+                toast(if (on) "已追剧：有新集数时会出现在首页「追剧」最前面" else "已取消追剧")
+            }
+            actionRow.addView(followBtn)
+        }
+        // 打开了已追的剧的详情：看到了最新集数，「新 N 集」标记清掉
+        if (detail != null && episodes.isNotEmpty()) prefs.ackFollow(item.sourceUrl, item.vodId, episodes.size, coverUrl)
         if (actionRow.childCount > 0) info.addView(hScroll(actionRow).apply { clipChildren = false })
 
         header.addView(info, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -5183,6 +5210,8 @@ class MainActivity : Activity() {
         title: String,
         rating: String = "",
         sub: String = "",
+        /** 左上角的醒目角标（追剧的「新 3 集」），空 = 不显示 */
+        badge: String = "",
         onFocus: () -> Unit,
         onClick: () -> Unit,
     ): LinearLayout {
@@ -5227,6 +5256,23 @@ class MainActivity : Activity() {
             ).apply {
                 topMargin = dp(6)
                 rightMargin = dp(6)
+            })
+        }
+        if (badge.isNotEmpty()) {
+            frame.addView(TextView(this).apply {
+                text = badge
+                setTextSize(12f)
+                setTextColor(INK)
+                setTypeface(typeface, Typeface.BOLD)
+                setPadding(dp(8), dp(3), dp(8), dp(4))
+                background = Ui.bg(this@MainActivity, ACCENT, 6)
+            }, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.START,
+            ).apply {
+                topMargin = dp(6)
+                leftMargin = dp(6)
             })
         }
         cell.addView(frame, LinearLayout.LayoutParams(w, h))
@@ -5674,6 +5720,7 @@ class MainActivity : Activity() {
         setScreen(frame, focusFirst = false)
 
         fillContinueRow()
+        refreshFollows()
         for (shelf in shelves) {
             val st = shelfStates.getOrPut(shelf.key) { ShelfState() }
             if (st.items.isEmpty()) loadShelf(shelf) else appendShelfCards(shelf, 0)
@@ -5708,17 +5755,32 @@ class MainActivity : Activity() {
         return null
     }
 
-    /** 首页「继续观看」行：每次回到首页（包括从播放器回来）都按最新历史重建 */
+    /**
+     * 首页片单区最上面的几行：继续观看 → 追剧 → 我的收藏。
+     * 每次回到首页（包括从播放器回来、追剧刷新完）都按本地最新数据重建；焦点交给第一行。
+     */
     private fun fillContinueRow() {
         val host = continueHost ?: return
         if (currentScreen != "recommend") return
         val hadFocus = host.findFocus() != null
         host.removeAllViews()
-        val list = prefs.history().take(15)
-        if (list.isEmpty()) {
-            fillFavoriteRow(host, hadFocus, takeAutoFocus = true)
-            return
+        val strips = listOfNotNull(
+            fillHistoryRow(host),
+            fillFollowRow(host),
+            fillFavoriteRow(host),
+        )
+        val first = strips.firstOrNull() ?: return
+        if (hadFocus) first.getChildAt(0)?.requestFocus()
+        if (homeAutoFocusPending) {
+            homeAutoFocusPending = false
+            first.post { if (currentScreen == "recommend") first.getChildAt(0)?.requestFocus() }
         }
+    }
+
+    /** 「继续观看」行；没有历史返回 null */
+    private fun fillHistoryRow(host: LinearLayout): LinearLayout? {
+        val list = prefs.history().take(15)
+        if (list.isEmpty()) return null
         val (block, strip) = shelfRow("继续观看")
         list.forEach { h ->
             val card = continueCard(h) {
@@ -5742,11 +5804,118 @@ class MainActivity : Activity() {
             strip.addView(card)
         }
         host.addView(block)
-        fillFavoriteRow(host, false, takeAutoFocus = false)
-        if (hadFocus) strip.getChildAt(0)?.requestFocus()
-        if (homeAutoFocusPending) {
-            homeAutoFocusPending = false
-            strip.post { if (currentScreen == "recommend") strip.getChildAt(0)?.requestFocus() }
+        return strip
+    }
+
+    /**
+     * 首页「追剧」行：详情页点过「追剧」的剧。有更新的排最前面、封面左上角标「新 N 集」，
+     * 打开详情页就算看到了，标记清掉。菜单键 / 长按：取消追剧。
+     */
+    private fun fillFollowRow(host: LinearLayout): LinearLayout? {
+        val all = prefs.follows()
+        if (all.isEmpty()) return null
+        val list = all.sortedWith(
+            compareByDescending<FollowShow> { if (it.newCount > 0) it.updatedAt else 0L }
+                .thenByDescending { it.addedAt },
+        )
+        val updated = list.count { it.newCount > 0 }
+        val (block, strip) = shelfRow(if (updated > 0) "追剧  ·  $updated 部有更新" else "追剧")
+        list.forEach { f ->
+            val total = if (f.episodeCount > 0) "共 ${f.episodeCount} 集" else ""
+            val card = posterCard(
+                cover = f.cover,
+                title = f.title,
+                sub = listOf(if (f.newCount > 0) "更新至第 ${f.episodeCount} 集" else total, f.sourceName)
+                    .filter { it.isNotEmpty() }.joinToString(" · "),
+                badge = if (f.newCount > 0) "新 ${f.newCount} 集" else "",
+                onFocus = {
+                    showHero(
+                        f.title,
+                        listOf(
+                            if (f.newCount > 0) "更新了 ${f.newCount} 集，现在共 ${f.episodeCount} 集" else total,
+                            f.sourceName,
+                        ).filter { it.isNotEmpty() }.joinToString("  ·  "),
+                        "OK 打开详情  ·  菜单键 取消追剧",
+                        f.cover,
+                    )
+                    scrollShelfIntoView(block)
+                },
+                onClick = { openDetail(f.toSearchItem(), from = "recommend") },
+            )
+            card.setOnLongClickListener {
+                confirmUnfollow(f)
+                true
+            }
+            guardRowEdges(card, strip) { code ->
+                if (code == KeyEvent.KEYCODE_MENU) {
+                    confirmUnfollow(f)
+                    true
+                } else {
+                    false
+                }
+            }
+            strip.addView(card)
+        }
+        host.addView(block)
+        return strip
+    }
+
+    private fun confirmUnfollow(f: FollowShow) {
+        AlertDialog.Builder(this)
+            .setTitle(f.title)
+            .setItems(arrayOf("打开详情", "取消追剧")) { _, which ->
+                if (which == 0) {
+                    openDetail(f.toSearchItem(), from = currentScreen)
+                } else {
+                    prefs.removeFollow(f.identity)
+                    toast("已取消追剧")
+                    fillContinueRow()
+                }
+            }
+            .show()
+    }
+
+    /** 追剧后台刷新的进行中标记：一次只跑一轮 */
+    private var followsRefreshing = false
+
+    /**
+     * 后台刷新追的剧有没有更新：红果短剧走上游的批量接口（每 20 部一次请求），
+     * 采集站的剧集逐部拉详情数集数。回到首页时触发，15 分钟内最多一轮。
+     */
+    private fun refreshFollows(force: Boolean = false) {
+        if (followsRefreshing) return
+        val follows = prefs.follows()
+        if (follows.isEmpty()) return
+        if (!force && System.currentTimeMillis() - prefs.followsRefreshedAt < 15 * 60_000L) return
+        followsRefreshing = true
+        scope.launch {
+            val counts = withContext(Dispatchers.IO) {
+                val out = HashMap<String, Int>()
+                val hg = follows.filter { it.sourceUrl == Hongguo.SOURCE_URL }
+                if (hg.isNotEmpty() && hongguoReady) {
+                    runCatching { Hongguo.episodeCounts(hg.map { it.vodId }) }.getOrNull()
+                        ?.forEach { (id, n) -> out["${Hongguo.SOURCE_URL}#$id"] = n }
+                }
+                val sources = prefs.sources()
+                // 采集站：4 部一组并发，单部失败不影响别的
+                follows.filter { it.sourceUrl != Hongguo.SOURCE_URL }.chunked(4).forEach { group ->
+                    group.map { f ->
+                        async {
+                            val src = sources.firstOrNull { it.url == f.sourceUrl } ?: SourceConfig(f.sourceName, f.sourceUrl)
+                            runCatching { api.detail(f.vodId, src).episodes.size }.getOrNull()
+                                ?.takeIf { it > 0 }?.let { f.identity to it }
+                        }
+                    }.awaitAll().filterNotNull().forEach { (k, v) -> out[k] = v }
+                }
+                out
+            }
+            followsRefreshing = false
+            prefs.followsRefreshedAt = System.currentTimeMillis()
+            val fresh = prefs.applyFollowCounts(counts)
+            if (currentScreen == "recommend") {
+                fillContinueRow()
+                if (fresh > 0) toast("追剧：$fresh 部有更新")
+            }
         }
     }
 
@@ -5754,9 +5923,9 @@ class MainActivity : Activity() {
      * 首页「我的收藏」行：紧跟在「继续观看」后面。没看过、只收藏了的剧也能从首页一键进详情。
      * 菜单键 / 长按：取消收藏。
      */
-    private fun fillFavoriteRow(host: LinearLayout, focusFirst: Boolean, takeAutoFocus: Boolean) {
+    private fun fillFavoriteRow(host: LinearLayout): LinearLayout? {
         val favs = prefs.favShows().take(30)
-        if (favs.isEmpty()) return
+        if (favs.isEmpty()) return null
         val (block, strip) = shelfRow("我的收藏")
         favs.forEach { f ->
             val card = posterCard(
@@ -5784,11 +5953,7 @@ class MainActivity : Activity() {
             strip.addView(card)
         }
         host.addView(block)
-        if (focusFirst) strip.getChildAt(0)?.requestFocus()
-        if (takeAutoFocus && homeAutoFocusPending) {
-            homeAutoFocusPending = false
-            strip.post { if (currentScreen == "recommend") strip.getChildAt(0)?.requestFocus() }
-        }
+        return strip
     }
 
     private fun confirmRemoveFav(f: FavShow) {

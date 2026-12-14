@@ -530,6 +530,89 @@ class Prefs(ctx: Context) {
         saveFavShows(favShows().filterNot { it.identity == identity })
     }
 
+    /* ------------------------------------------------------------- 追剧 */
+
+    /** 追的剧：有更新的排前面（按发现更新的时间），其余按加入时间 */
+    fun follows(): MutableList<FollowShow> {
+        val text = sp.getString("follows", "") ?: ""
+        if (text.isBlank()) return ArrayList()
+        return try {
+            val arr = JSONArray(text)
+            (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i)?.let { FollowShow.fromJson(it) } }
+                .toMutableList()
+        } catch (e: Exception) {
+            ArrayList()
+        }
+    }
+
+    private fun saveFollows(list: List<FollowShow>) {
+        val arr = JSONArray()
+        list.forEach { arr.put(it.toJson()) }
+        sp.edit().putString("follows", arr.toString()).apply()
+    }
+
+    fun followOf(sourceUrl: String, vodId: String): FollowShow? =
+        follows().firstOrNull { it.sourceUrl == sourceUrl && it.vodId == vodId }
+
+    /** 追剧/取消追剧，返回操作后是否在追 */
+    fun toggleFollow(show: FollowShow): Boolean {
+        val list = follows()
+        val idx = list.indexOfFirst { it.identity == show.identity }
+        if (idx >= 0) {
+            list.removeAt(idx)
+            saveFollows(list)
+            return false
+        }
+        list.add(0, show)
+        while (list.size > 100) list.removeAt(list.size - 1)
+        saveFollows(list)
+        return true
+    }
+
+    fun removeFollow(identity: String) {
+        saveFollows(follows().filterNot { it.identity == identity })
+    }
+
+    /**
+     * 刷新回来的最新集数：比上次多就记下「发现更新」的时间。
+     * 返回这次新发现有更新的剧数（之前已经标过更新的不重复算）。
+     */
+    fun applyFollowCounts(counts: Map<String, Int>): Int {
+        if (counts.isEmpty()) return 0
+        var fresh = 0
+        val now = System.currentTimeMillis()
+        val list = follows().map { f ->
+            val latest = counts[f.identity] ?: return@map f
+            when {
+                latest > f.episodeCount -> {
+                    if (f.newCount == 0) fresh++
+                    f.copy(episodeCount = latest, updatedAt = now)
+                }
+                latest != f.episodeCount -> f.copy(episodeCount = latest, seenCount = minOf(f.seenCount, latest))
+                else -> f
+            }
+        }
+        saveFollows(list)
+        return fresh
+    }
+
+    /** 打开了详情页（看到了最新的集数）：这部剧的「新 N 集」标记清掉 */
+    fun ackFollow(sourceUrl: String, vodId: String, episodeCount: Int, cover: String = "") {
+        val list = follows()
+        val idx = list.indexOfFirst { it.sourceUrl == sourceUrl && it.vodId == vodId }
+        if (idx < 0) return
+        val f = list[idx]
+        val count = maxOf(episodeCount, 0)
+        if (f.seenCount == count && f.episodeCount == count && (cover.isEmpty() || f.cover == cover)) return
+        list[idx] = f.copy(episodeCount = count, seenCount = count, cover = cover.ifEmpty { f.cover })
+        saveFollows(list)
+    }
+
+    /** 上次后台刷新追剧的时间，用来节流 */
+    var followsRefreshedAt: Long
+        get() = sp.getLong("follows_refreshed_at", 0L)
+        set(v) = sp.edit().putLong("follows_refreshed_at", v).apply()
+
     /* ------------------------------------------------------------- 弹幕（红果短剧） */
 
     var danmakuEnabled: Boolean
@@ -655,6 +738,67 @@ data class FavShow(
             sourceName = item.sourceName,
             sourceUrl = item.sourceUrl,
         )
+    }
+}
+
+/**
+ * 追的一部剧。[episodeCount] 是最近一次刷新到的集数，[seenCount] 是用户上次打开详情页时的集数，
+ * 两者之差就是「新 N 集」。剧集（采集站）和红果短剧都用这一个结构。
+ */
+data class FollowShow(
+    val title: String,
+    val cover: String,
+    val vodId: String,
+    val sourceName: String,
+    val sourceUrl: String,
+    val episodeCount: Int,
+    val seenCount: Int,
+    val addedAt: Long = System.currentTimeMillis(),
+    /** 最近一次发现更新的时间；0 = 加入后还没更新过 */
+    val updatedAt: Long = 0L,
+) {
+    val identity: String get() = "$sourceUrl#$vodId"
+    val newCount: Int get() = (episodeCount - seenCount).coerceAtLeast(0)
+
+    fun toSearchItem(): SearchItem = SearchItem(
+        sourceName = sourceName,
+        vodId = vodId,
+        name = title,
+        pic = cover,
+        typeName = "",
+        year = "",
+        remarks = "",
+        sourceUrl = sourceUrl,
+    )
+
+    fun toJson(): JSONObject = JSONObject()
+        .put("title", title)
+        .put("cover", cover)
+        .put("vodId", vodId)
+        .put("sourceName", sourceName)
+        .put("sourceUrl", sourceUrl)
+        .put("episodeCount", episodeCount)
+        .put("seenCount", seenCount)
+        .put("addedAt", addedAt)
+        .put("updatedAt", updatedAt)
+
+    companion object {
+        fun fromJson(o: JSONObject): FollowShow? {
+            val id = o.optString("vodId", "")
+            val src = o.optString("sourceUrl", "")
+            if (id.isEmpty() || src.isEmpty()) return null
+            return FollowShow(
+                title = o.optString("title", ""),
+                cover = o.optString("cover", ""),
+                vodId = id,
+                sourceName = o.optString("sourceName", ""),
+                sourceUrl = src,
+                episodeCount = o.optInt("episodeCount", 0),
+                seenCount = o.optInt("seenCount", 0),
+                addedAt = o.optLong("addedAt", 0L),
+                updatedAt = o.optLong("updatedAt", 0L),
+            )
+        }
     }
 }
 

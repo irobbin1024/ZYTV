@@ -158,6 +158,22 @@ object Hongguo {
         )
     }
 
+    /**
+     * 追剧刷新：批量拿最新集数（上游的追剧刷新接口，每批 20 部，比逐部请求省很多次调用）。
+     * 某部剧这次没拿到就不在结果里，调用方保留它上次的集数。
+     */
+    fun episodeCounts(ids: List<String>): Map<String, Int> {
+        val out = HashMap<String, Int>()
+        ids.filter { it.matches(Regex("[0-9]{1,30}")) }.distinct()
+            .chunked(Client.EPISODE_BATCH_SIZE)
+            .forEach { batch ->
+                Client.refreshEpisodesBatch(batch).forEach { (id, parsed) ->
+                    out[id] = Json.optArr(parsed["episodes"]).size
+                }
+            }
+        return out
+    }
+
     /* ------------------------------------------------------------ 分季 */
 
     /** 同一部剧的一季。[number] 是第几季（片名里没写季数的当作第 1 季） */
