@@ -53,6 +53,7 @@ object Hongguo {
         synchronized(this) {
             if (initialized) return
             val app = context.applicationContext
+            appContext = app
             val sp = app.getSharedPreferences("hongguo_installation", Context.MODE_PRIVATE)
             val deviceId = sp.getString("device_id", null) ?: run {
                 val random = SecureRandom()
@@ -202,23 +203,68 @@ object Hongguo {
 
     /** 去掉「第X季」之后的剧名，同一部剧的各季拿它来对 */
     fun baseTitle(title: String): String =
-        title.replace(SEASON_TAIL, "").trim().trimEnd('·', '-', '_', ':', '：', ' ')
+        title.replace(Regex("<[^>]+>"), "").replace(SEASON_TAIL, "").trim().trimEnd('·', '-', '_', ':', '：', ' ')
 
     /**
      * 这部剧的所有季（含当前这一季），按季数排好；只有一季时返回空列表。
      *
-     * 红果把每一季当成独立的剧（各自的剧 ID），没有现成的「季」字段可用，
-     * 这里用去掉季数后的剧名去搜，片名对得上的就是同一部剧的其它季。
-     * 结果缓存 10 分钟：进详情页、播放器判断下一季都会用到。
+     * 红果把每一季当成独立的剧（各自的剧 ID）。取季的顺序：
+     *   1. 官方「相关作品」接口（上游 RelatedWorksClient，详情页「更多」里的那一栏，带第 N 季标签）
+     *   2. 接口失败时：用去掉「第X季」后的剧名搜索兜底（不如接口准）
+     *   3. 都失败时：用本地记下的上一次结果
+     * 成功拿到的结果按剧 ID 记在本地（同一部剧的每一季都记），内存里再缓存 10 分钟。
      */
     fun seasons(seriesId: String, title: String): List<Season> {
-        val base = baseTitle(title)
-        if (base.length < 2) return emptyList()
         synchronized(seasonCache) {
-            seasonCache[base]?.let { (at, list) ->
-                if (System.currentTimeMillis() - at < 10 * 60_000L && (list.isEmpty() || list.any { it.id == seriesId })) return list
+            seasonCache[seriesId]?.let { (at, list) ->
+                if (System.currentTimeMillis() - at < 10 * 60_000L) return list
             }
         }
+        val fromApi = runCatching { seasonsFromRelated(seriesId, title) }.getOrNull()
+        // 接口说没有别的季（或接口失败）时再用搜索兜一次；两边都失败才用本地记录
+        val list = fromApi?.takeIf { it.isNotEmpty() }
+            ?: runCatching { seasonsFromSearch(seriesId, title) }.getOrNull()?.takeIf { it.isNotEmpty() || fromApi == null }
+            ?: fromApi
+            ?: return storedSeasons(seriesId)
+        remember(seriesId, list)
+        return list
+    }
+
+    private val relatedClient by lazy {
+        com.hongguo.account.protocol.RelatedWorksClient(
+            okhttp3.OkHttpClient.Builder()
+                .callTimeout(25, java.util.concurrent.TimeUnit.SECONDS)
+                .retryOnConnectionFailure(false)
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .build(),
+        )
+    }
+
+    /** 官方「相关作品」：列出除当前这部以外的各季（以及同 IP 作品，这里不要） */
+    private fun seasonsFromRelated(seriesId: String, title: String): List<Season> {
+        val works = relatedClient.related(seriesId)
+            .filter { it.seasonNumber > 0 && !it.upcoming && it.episodeCount > 0 }
+        if (works.isEmpty()) return emptyList()
+        val byNumber = LinkedHashMap<Int, Season>()
+        works.forEach { w ->
+            byNumber.putIfAbsent(
+                w.seasonNumber,
+                Season(w.series.id, w.series.title, w.seasonNumber, cleanUrl(w.series.cover), w.episodeCount),
+            )
+        }
+        // 当前这一季不在列表里：片名写了第几季就用它，否则取编号里唯一的空档，再不然排在最后
+        val own = seasonNumber(title).takeIf { it > 0 && it !in byNumber }
+            ?: (1..(byNumber.keys.maxOrNull() ?: 0) + 1).firstOrNull { it !in byNumber }
+            ?: ((byNumber.keys.maxOrNull() ?: 0) + 1)
+        byNumber[own] = Season(seriesId, title, own, "", 0)
+        return byNumber.values.sortedBy { it.number }
+    }
+
+    /** 兜底：用去掉季数的剧名搜，片名对得上的当成同一部剧的其它季 */
+    private fun seasonsFromSearch(seriesId: String, title: String): List<Season> {
+        val base = baseTitle(title)
+        if (base.length < 2) return emptyList()
         val found = LinkedHashMap<String, Card>()
         var offset = 0
         // 季多的剧（十几季）一页搜不全，最多翻 3 页
@@ -231,7 +277,7 @@ object Hongguo {
         val byNumber = LinkedHashMap<Int, Season>()
         found.values
             .filter { baseTitle(it.title) == base && (it.episodeCount > 0 || it.id == seriesId) }
-            .map { Season(it.id, it.title, seasonNumber(it.title).takeIf { n -> n > 0 } ?: 1, it.cover, it.episodeCount) }
+            .map { Season(it.id, plainTitle(it.title), seasonNumber(it.title).takeIf { n -> n > 0 } ?: 1, it.cover, it.episodeCount) }
             .forEach { season ->
                 val existing = byNumber[season.number]
                 // 同一季号撞车（比如「XX」和「XX第一季」都在）：当前这部优先，其次集数多的
@@ -245,10 +291,47 @@ object Hongguo {
             val n = seasonNumber(title).takeIf { it > 0 } ?: 1
             if (byNumber[n] == null) byNumber[n] = Season(seriesId, title, n, "", 0)
         }
-        val list = byNumber.values.sortedBy { it.number }.takeIf { it.size >= 2 }.orEmpty()
-        synchronized(seasonCache) { seasonCache[base] = System.currentTimeMillis() to list }
-        return list
+        return byNumber.values.sortedBy { it.number }.takeIf { it.size >= 2 }.orEmpty()
     }
+
+    /* ---- 季的本地记录：同一部剧的每一季都指向同一份列表，接口偶尔失败时还能显示 ---- */
+
+    @Volatile
+    private var appContext: Context? = null
+
+    private fun seasonPrefs() = appContext?.getSharedPreferences("hongguo_seasons", Context.MODE_PRIVATE)
+
+    private fun remember(seriesId: String, list: List<Season>) {
+        val now = System.currentTimeMillis()
+        synchronized(seasonCache) {
+            seasonCache[seriesId] = now to list
+            list.forEach { seasonCache[it.id] = now to list }
+        }
+        if (list.isEmpty()) return
+        val arr = org.json.JSONArray()
+        list.forEach { s ->
+            arr.put(
+                org.json.JSONObject().put("id", s.id).put("title", s.title).put("number", s.number)
+                    .put("cover", s.cover).put("episodes", s.episodeCount),
+            )
+        }
+        val text = arr.toString()
+        seasonPrefs()?.edit()?.apply { list.forEach { putString(it.id, text) } }?.apply()
+    }
+
+    private fun storedSeasons(seriesId: String): List<Season> {
+        val text = seasonPrefs()?.getString(seriesId, null) ?: return emptyList()
+        return runCatching {
+            val arr = org.json.JSONArray(text)
+            (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                Season(o.optString("id"), o.optString("title"), o.optInt("number"), o.optString("cover"), o.optInt("episodes"))
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    /** 搜索结果的片名可能带高亮标签 */
+    private fun plainTitle(title: String) = title.replace(Regex("<[^>]+>"), "").trim()
 
     /** 当前这一季之后的那一季；没有下一季返回 null */
     fun nextSeason(seriesId: String, title: String): Season? {

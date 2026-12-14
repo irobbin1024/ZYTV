@@ -5575,14 +5575,22 @@ class MainActivity : Activity() {
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(48), dp(20), dp(36), 0)
-            clipChildren = false
+            // 片单区上滑时，卡片不能画出自己的区域、盖到顶栏和大标题上（之前滚动时界面错乱的原因）
+            clipChildren = true
             clipToPadding = false
         }
 
         /* ---- 顶栏：字标 + 导航 + 更新胶囊 ---- */
+        // 顶栏铺一层不透明的底色（横向撑满整屏），并抬高一层：下面的内容滚上来时从它底下过
         val top = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(48), dp(14), dp(36), dp(10))
+            background = android.graphics.drawable.GradientDrawable(
+                android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(0xF7000000.toInt() or (Ui.BG and 0x00FFFFFF), 0xE6000000.toInt() or (Ui.BG and 0x00FFFFFF)),
+            )
+            elevation = dp(6).toFloat()
         }
         top.addView(brandRow(false))
         val bar = LinearLayout(this).apply {
@@ -5631,7 +5639,14 @@ class MainActivity : Activity() {
         }
         updateCapsule()?.let { capsuleHost?.addView(it) }
         top.addView(capsuleHost)
-        col.addView(top)
+        col.addView(top, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply {
+            // 抵消 col 的内边距，底色才能从屏幕最左铺到最右、贴住屏幕顶
+            leftMargin = -dp(48)
+            rightMargin = -dp(36)
+            topMargin = -dp(20)
+        })
         homeBar = bar
 
         /* ---- 大标题区 ---- */

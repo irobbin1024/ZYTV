@@ -26,6 +26,7 @@ Apache-2.0 与 GPL-3.0 兼容（Apache-2.0 的专利条款可作为额外许可�
 | `app/src/main/java/com/hongguo/android/danmaku/*` | 弹幕拉取与绘制（不含上游的 Compose 外壳 DanmakuOverlay），未改动 |
 | `app/src/main/java/com/hongguo/android/ProgressiveVideoDataSource.kt` | 只保留同名类，类体未改 |
 | `app/src/main/assets/upstream.json` | 上游接口配置，未改动 |
+| `app/src/main/java/com/hongguo/account/protocol/*` | 上游协议包（取「相关作品」即分季列表用，源自 tsukiyo-zero/hongguoTV），未改动；登录相关代码未被调用 |
 
 上游自身的来源说明（hongguo-web MIT、jackotom/hongguo-drama GPL-3.0、hongguoTV GPL-3.0 等）
 见上游 THIRD_PARTY_NOTICES.md；随附的许可文本放在 `docs/licenses/`。
