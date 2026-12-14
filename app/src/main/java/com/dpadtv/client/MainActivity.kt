@@ -240,6 +240,12 @@ class MainActivity : Activity() {
         hongguoReady = runCatching { Hongguo.init(this) }.isSuccess
         maybeCheckUpdate()
 
+        // 电视横屏不变；手机竖屏用（清单里不再写死横屏）
+        requestedOrientation = if (isPhone) {
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        } else {
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        }
         root = FrameLayout(this)
         root.setBackgroundColor(Ui.BG)
         setContentView(root)
@@ -261,6 +267,8 @@ class MainActivity : Activity() {
         super.onResume()
         foreground = true
         hideSystemUi()
+        // 手机：回到前台就和电视同步一次（看完一集回来，进度马上到电视上）
+        if (::prefs.isInitialized) autoSync()
         // 从播放器回来：把「看到哪了」刷新到当前界面上
         if (::prefs.isInitialized) {
             when (currentScreen) {
@@ -319,6 +327,7 @@ class MainActivity : Activity() {
             "detail" -> backFromDetail()
             "browse" -> showRecommend()
             "hongguo" -> showRecommend()
+            "remote" -> showRecommend()
             "live", "setup", "history" -> showRecommend()
             "sources" -> if (sourcesOrigin == "setup") showSetup() else showRecommend()
             "home" -> showRecommend()
@@ -512,7 +521,8 @@ class MainActivity : Activity() {
     private fun screen(padH: Int = Ui.PAD_H, padV: Int = Ui.PAD_V): LinearLayout =
         LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(padH), dp(padV), dp(padH), dp(padV))
+            val h = sidePad(padH)
+            setPadding(dp(h), dp(padV), dp(h), dp(padV))
         }
 
     /**
@@ -796,7 +806,7 @@ class MainActivity : Activity() {
     }
 
     private fun posterGrid(columns: Int): GridView = newGrid().apply {
-        numColumns = columns
+        numColumns = if (isPhone) minOf(columns, 3) else columns
         horizontalSpacing = dp(12)
         verticalSpacing = dp(6)
         setPadding(0, dp(4), 0, 0)
@@ -1273,6 +1283,10 @@ class MainActivity : Activity() {
     @Deprecated("系统文件选择器仍走 startActivityForResult")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_SCAN) {
+            if (resultCode == RESULT_OK) data?.getStringExtra(ScanActivity.EXTRA_TEXT)?.let { onScanned(it) }
+            return
+        }
         if (requestCode != REQ_PICK_JSON || resultCode != RESULT_OK) return
         val uri = data?.data ?: return
         runApi("读取文件…", {
@@ -1746,9 +1760,18 @@ class MainActivity : Activity() {
         val enabledCount = sources.count { it.enabled }
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(48), dp(24), dp(48), dp(24))
+            setPadding(dp(sidePad(48)), dp(24), dp(sidePad(48)), dp(24))
         }
         col.addView(brandRow())
+        // 最上面：电视显示配对二维码；手机显示扫码 / 同步 / 遥控
+        if (isPhone) {
+            col.addView(sectionLabel("电视同步"))
+            col.addView(phoneSyncCard())
+        } else {
+            col.addView(syncQrCard(), LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(10); bottomMargin = dp(6) })
+        }
         col.addView(TextView(this).apply {
             setText("设置")
             setTextSize(24f)
@@ -1862,7 +1885,7 @@ class MainActivity : Activity() {
         currentScreen = "serversettings"
         val rowRoot = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(48), dp(22), dp(48), dp(22))
+            setPadding(dp(sidePad(48)), dp(22), dp(sidePad(48)), dp(22))
         }
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         // 首次启动时没有「上一页」可回：直接退出应用，而不是原地重绘同一个页面
@@ -1870,7 +1893,14 @@ class MainActivity : Activity() {
             if (prefs.serverUrl.isEmpty()) finish() else showSetup()
         }
         col.addView(topBar("服务器设置", back = backFromServer))
-        col.addView(hintText("填写 LibreTV 服务端的地址与访问密码（按 OK 用遥控器输入，或用手机扫右边的二维码）"))
+        if (isPhone) {
+            // 手机：电视上已经配好了的话，扫一下电视设置页的二维码就全同步过来，不用手填
+            col.addView(button("扫码同步电视（不用手动填）", primary = true) { startScan() }, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)).apply { bottomMargin = dp(8) })
+            col.addView(hintText("或者手动填写 LibreTV 服务端的地址与访问密码"))
+        } else {
+            col.addView(hintText("填写 LibreTV 服务端的地址与访问密码（按 OK 用遥控器输入，或用手机扫右边的二维码）"))
+        }
 
         // 输入框的 hint 依赖 BuildConfig.DEFAULT_URL，开源版里它是空的 ——
         // 所以字段名必须显式写在框上方，不能指望占位文字。
@@ -1921,10 +1951,12 @@ class MainActivity : Activity() {
             ScrollView(this).apply { addView(col) },
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f),
         )
-        rowRoot.addView(
-            phoneQrCard("用手机填写", "扫码后在手机上填服务器地址和密码，\n电视自动填入并连接"),
-            LinearLayout.LayoutParams(dp(280), ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(36) },
-        )
+        if (!isPhone) {
+            rowRoot.addView(
+                phoneQrCard("用手机填写", "扫码后在手机上填服务器地址和密码，\n电视自动填入并连接"),
+                LinearLayout.LayoutParams(dp(280), ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(36) },
+            )
+        }
         setScreen(rowRoot, focusFirst = false)
         // 焦点落在地址框但不弹输入法（电视输入法会盖住半个屏幕）：按 OK 才开始打字
         urlField.requestFocus()
@@ -3047,9 +3079,11 @@ class MainActivity : Activity() {
         rowRoot.addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
 
         /* ---- 右栏：手机扫码 ---- */
-        val qrCard = phoneQrCard("用手机搜", "扫码后手机打字、点选结果和集数，\n电视同步显示并直接开播")
-        rowRoot.addView(qrCard, LinearLayout.LayoutParams(dp(280), ViewGroup.LayoutParams.WRAP_CONTENT)
-            .apply { leftMargin = dp(36) })
+        if (!isPhone) {
+            val qrCard = phoneQrCard("用手机搜", "扫码后手机打字、点选结果和集数，\n电视同步显示并直接开播")
+            rowRoot.addView(qrCard, LinearLayout.LayoutParams(dp(280), ViewGroup.LayoutParams.WRAP_CONTENT)
+                .apply { leftMargin = dp(36) })
+        }
 
         setScreen(frame, focusFirst = false)
         // 不默认聚焦输入框：一聚焦电视输入法就弹出来，把右边的二维码整个盖住。
@@ -3215,9 +3249,11 @@ class MainActivity : Activity() {
     private fun showBrowse() {
         currentScreen = "browse"
         val sources = browseSources()
+        val phone = isPhone
         val rowRoot = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(40), dp(22), dp(40), dp(16))
+            // 手机竖屏：采集站列表放上面（限高），海报网格在下面
+            orientation = if (phone) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+            setPadding(dp(if (phone) 12 else 40), dp(if (phone) 12 else 22), dp(if (phone) 12 else 40), dp(16))
             setBackgroundColor(Ui.BG)
         }
 
@@ -3275,12 +3311,16 @@ class MainActivity : Activity() {
             isVerticalScrollBarEnabled = false
             addView(list)
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-        rowRoot.addView(left, LinearLayout.LayoutParams(dp(210), ViewGroup.LayoutParams.MATCH_PARENT))
+        rowRoot.addView(left, if (phone) {
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(190))
+        } else {
+            LinearLayout.LayoutParams(dp(210), ViewGroup.LayoutParams.MATCH_PARENT)
+        })
 
         /* ---- 右栏：分类 + 海报网格 ---- */
         val right = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(28), 0, 0, 0)
+            setPadding(dp(if (phone) 0 else 28), dp(if (phone) 8 else 0), 0, 0)
         }
         val chips = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -3329,7 +3369,11 @@ class MainActivity : Activity() {
         })
         browseGrid = grid
         right.addView(grid, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-        rowRoot.addView(right, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+        rowRoot.addView(right, if (phone) {
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        } else {
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+        })
 
         setScreen(rowRoot, focusFirst = false)
         renderBrowseChips()
@@ -3474,17 +3518,22 @@ class MainActivity : Activity() {
      */
     private fun showHongguo() {
         currentScreen = "hongguo"
+        // 手机竖屏：左栏改成顶部一行（返回 + 页签），海报区在下面占满
+        val phone = isPhone
         val rowRoot = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(40), dp(22), dp(40), dp(16))
+            orientation = if (phone) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+            setPadding(dp(if (phone) 12 else 40), dp(if (phone) 12 else 22), dp(if (phone) 12 else 40), dp(16))
             setBackgroundColor(Ui.BG)
         }
 
         /* ---- 左栏：页签 ---- */
-        val left = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val left = LinearLayout(this).apply {
+            orientation = if (phone) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+            gravity = if (phone) Gravity.CENTER_VERTICAL else Gravity.NO_GRAVITY
+        }
         left.addView(button("返回") { showRecommend() }, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)))
-        left.addView(TextView(this).apply {
+        if (!phone) left.addView(TextView(this).apply {
             text = "红果短剧"
             setTextSize(24f)
             setTextColor(TEXT_COLOR)
@@ -3516,21 +3565,29 @@ class MainActivity : Activity() {
                 inset = 2,
                 focusedText = Ui.BG,
             )
-            left.addView(tv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46)))
+            left.addView(tv, if (phone) {
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(42)).apply { leftMargin = dp(4) }
+            } else {
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46))
+            })
             if (active) activeRow = tv
         }
-        left.addView(TextView(this).apply {
+        if (!phone) left.addView(TextView(this).apply {
             text = "看过的剧会出现在首页「继续观看」，详情页里可以收藏"
             setTextSize(12f)
             setTextColor(Ui.TEXT_FAINT)
             setPadding(dp(4), dp(18), dp(4), 0)
         })
-        rowRoot.addView(left, LinearLayout.LayoutParams(dp(190), ViewGroup.LayoutParams.MATCH_PARENT))
+        if (phone) {
+            rowRoot.addView(hScroll(left))
+        } else {
+            rowRoot.addView(left, LinearLayout.LayoutParams(dp(190), ViewGroup.LayoutParams.MATCH_PARENT))
+        }
 
         /* ---- 右栏：（搜索框）+ 状态 + 海报网格 ---- */
         val right = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(28), 0, 0, 0)
+            setPadding(dp(if (phone) 0 else 28), dp(if (phone) 8 else 0), 0, 0)
         }
         var hgSearchBtn: View? = null
         var hgField: EditText? = null
@@ -3567,7 +3624,7 @@ class MainActivity : Activity() {
         right.addView(status)
         // 每行几张：右栏宽度 ÷（海报 132dp + 间距 22dp）
         val dm = resources.displayMetrics
-        val rightDp = dm.widthPixels / dm.density - 80f - 190f - 28f
+        val rightDp = dm.widthPixels / dm.density - (if (phone) 40f else 80f + 190f + 28f)
         hgColumns = ((rightDp + 22f) / 154f).toInt().coerceIn(3, 12)
         val rowsBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -3589,7 +3646,11 @@ class MainActivity : Activity() {
         hgRows = rowsBox
         hgCards = ArrayList()
         right.addView(sc, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-        rowRoot.addView(right, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+        rowRoot.addView(right, if (phone) {
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        } else {
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+        })
 
         setScreen(rowRoot, focusFirst = false)
         updateHongguoStatus()
@@ -3759,6 +3820,261 @@ class MainActivity : Activity() {
             )
             row.addView(card)
             hgCards.add(card)
+        }
+    }
+
+    /* --------------------------------------------------------------- 手机端 ⇄ 电视：配对、同步、遥控 */
+
+    /**
+     * 是不是手机（或平板）：电视（leanback / UI 模式为电视）走原来的界面，其余按手机适配。
+     * 手机上竖屏、触摸操作；电视上横屏、遥控器操作。
+     */
+    private val isPhone: Boolean by lazy {
+        val ui = (getSystemService(UI_MODE_SERVICE) as? android.app.UiModeManager)?.currentModeType
+        val tv = ui == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION ||
+            packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK)
+        !tv
+    }
+
+    /** 页面左右留白：电视按原值，手机统一收窄 */
+    private fun sidePad(tv: Int): Int = if (isPhone) 16 else tv
+
+    private val REQ_SCAN = 1003
+
+    /** 电视设置页顶部的二维码内容：手机 ZYTV 扫它完成配对（地址 + 端口 + 口令） */
+    private fun pairUri(): String {
+        val ip = QrAddServer(this) { 0 }.localIp()
+        val name = java.net.URLEncoder.encode(android.os.Build.MODEL ?: "电视", "UTF-8")
+        return "zytv://pair?h=$ip&p=$REMOTE_PORT&t=${prefs.remoteToken}&n=$name"
+    }
+
+    /** 电视设置页顶部：「手机扫码同步」卡片（二维码 + 说明） */
+    private fun syncQrCard(): LinearLayout {
+        val running = ensureRemoteServer()
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(20), dp(18), dp(24), dp(18))
+            background = Ui.bg(this@MainActivity, Ui.SURFACE, 20, 0, 1, Ui.STROKE)
+        }
+        val size = dp(150)
+        card.addView(ImageView(this).apply {
+            background = Ui.bg(this@MainActivity, 0xFFFFFFFF.toInt(), 12)
+            setPadding(dp(7), dp(7), dp(7), dp(7))
+            qrBitmap(pairUri(), size)?.let { setImageBitmap(it) }
+        }, LinearLayout.LayoutParams(size + dp(14), size + dp(14)))
+        val text = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(22), 0, 0, 0)
+        }
+        text.addView(TextView(this).apply {
+            setText("手机扫码同步")
+            setTextSize(19f)
+            setTextColor(TEXT_COLOR)
+            setTypeface(typeface, Typeface.BOLD)
+        })
+        text.addView(TextView(this).apply {
+            setText(
+                "手机上装 ZYTV，打开「设置 → 扫码同步电视」扫这个码。\n" +
+                    "配对后两边自动互相同步：看剧记录、播放进度、收藏、追剧、\n" +
+                    "服务器、片源、直播源、播放设置、首页按钮，都以最近改的为准。\n" +
+                    "手机上还能当遥控器用。",
+            )
+            setTextSize(13f)
+            setTextColor(Ui.TEXT_DIM)
+            setLineSpacing(dp(3).toFloat(), 1f)
+            setPadding(0, dp(6), 0, dp(6))
+        })
+        text.addView(TextView(this).apply {
+            setText(if (running) "手机和电视要连同一个路由器" else "同步服务没启动（端口被占用），重开 App 试试")
+            setTextSize(12f)
+            setTextColor(if (running) Ui.TEXT_FAINT else Ui.DANGER)
+        })
+        card.addView(text, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        return card
+    }
+
+    /** 手机设置页顶部：配对状态 + 扫码 / 立即同步 / 遥控 / 取消配对 */
+    private fun phoneSyncCard(): LinearLayout {
+        val card = card()
+        val paired = prefs.isPaired
+        card.addView(settingRow(
+            if (paired) "已配对：${prefs.pairName.ifEmpty { prefs.pairHost }}" else "扫码同步电视",
+            if (paired) syncSummary() else "扫电视「设置」页顶部的二维码",
+        ) { startScan() })
+        if (paired) {
+            card.addView(divider())
+            card.addView(settingRow("立即同步") { syncNow(silent = false) })
+            card.addView(divider())
+            card.addView(settingRow("遥控电视") { showRemote() })
+            card.addView(divider())
+            card.addView(settingRow("取消配对") {
+                AlertDialog.Builder(this)
+                    .setTitle("取消和「${prefs.pairName.ifEmpty { prefs.pairHost }}」的配对？")
+                    .setMessage("两边已经同步的数据都保留，只是以后不再自动同步。")
+                    .setPositiveButton("取消配对") { _, _ ->
+                        prefs.clearPairing()
+                        showSetup()
+                    }
+                    .setNegativeButton("返回", null)
+                    .show()
+            })
+        }
+        return card
+    }
+
+    private fun syncSummary(): String {
+        val t = prefs.lastSyncAt
+        if (t <= 0L) return "还没同步过"
+        val min = (System.currentTimeMillis() - t) / 60_000
+        return when {
+            min < 1 -> "刚刚同步"
+            min < 60 -> "$min 分钟前同步"
+            min < 24 * 60 -> "${min / 60} 小时前同步"
+            else -> "${min / 1440} 天前同步"
+        }
+    }
+
+    private fun startScan() {
+        startActivityForResult(Intent(this, ScanActivity::class.java), REQ_SCAN)
+    }
+
+    /** 扫到了电视的二维码：记下配对信息，马上同步一次 */
+    private fun onScanned(text: String) {
+        val pair = SyncClient.parsePair(text)
+        if (pair == null) {
+            toast("这不是 ZYTV 电视设置页的二维码")
+            return
+        }
+        prefs.pairHost = pair.host
+        prefs.pairPort = pair.port
+        prefs.pairToken = pair.token
+        prefs.pairName = pair.name
+        toast("已配对「${pair.name.ifEmpty { pair.host }}」，正在同步…")
+        syncNow(silent = false)
+    }
+
+    @Volatile
+    private var syncing = false
+
+    /**
+     * 手机端和电视同步一次：把本机数据发给电视，电视合并后回传它那边的数据，本机再合并。
+     * silent = 自动同步（回到前台、改了收藏/追剧之后），失败不打扰。
+     */
+    private fun syncNow(silent: Boolean) {
+        if (!prefs.isPaired || syncing) return
+        syncing = true
+        val serverBefore = prefs.serverUrl
+        scope.launch {
+            val result = withContext(Dispatchers.IO) { SyncClient.sync(prefs) }
+            syncing = false
+            if (result.ok) {
+                prefs.lastSyncAt = System.currentTimeMillis()
+                if (result.name.isNotEmpty() && result.name != prefs.pairName) prefs.pairName = result.name
+                if (result.changed) afterSyncApplied(serverBefore)
+                if (!silent) toast(if (result.changed) "已同步：两边的数据合并好了" else "已同步：两边一致")
+                if (!silent && currentScreen == "setup") showSetup()
+            } else if (!silent) {
+                toast("同步失败：${result.message}")
+            }
+        }
+    }
+
+    private var lastAutoSync = 0L
+
+    /** 自动同步：回到前台时触发，20 秒内不重复 */
+    private fun autoSync() {
+        if (!isPhone || !prefs.isPaired) return
+        val now = System.currentTimeMillis()
+        if (now - lastAutoSync < 20_000L) return
+        lastAutoSync = now
+        syncNow(silent = true)
+    }
+
+    /** 改了收藏 / 追剧这类数据：稍等一下再同步（连着点几下只同步一次） */
+    private val pendingSync = Runnable { syncNow(silent = true) }
+
+    private fun requestSync() {
+        if (!isPhone || !prefs.isPaired) return
+        root.removeCallbacks(pendingSync)
+        root.postDelayed(pendingSync, 3_000L)
+    }
+
+    /**
+     * 同步改了本地数据之后：服务器地址变了就重新连接；否则把当前页面刷新成最新数据。
+     * 电视端（被手机同步）和手机端（同步回来）都走这里。
+     */
+    private fun afterSyncApplied(serverBefore: String) {
+        if (prefs.serverUrl.isNotEmpty() && prefs.serverUrl != serverBefore) {
+            api = Api(prefs.serverUrl)
+            imageLoader = ImageLoader(api)
+            if (currentScreen in setOf("setup", "serversettings", "boot", "recommend")) {
+                showBoot()
+                return
+            }
+        }
+        when (currentScreen) {
+            "recommend" -> fillContinueRow()
+            "history" -> showHistoryCards()
+            "detail" -> {
+                val item = openItem
+                val d = lastDetail
+                if (item != null && d != null) showDetail(item, d)
+            }
+        }
+    }
+
+    /* ---- 手机遥控器 ---- */
+
+    private fun showRemote() {
+        currentScreen = "remote"
+        val col = screen()
+        col.addView(topBar("遥控电视", back = { showRecommend() }, tail = prefs.pairName.ifEmpty { prefs.pairHost }))
+        val status = hintText("正在连接电视…")
+        col.addView(status)
+
+        fun send(k: String) {
+            scope.launch(Dispatchers.IO) { SyncClient.key(prefs, k) }
+        }
+        fun bigButton(label: String, primary: Boolean = false, k: String): Button =
+            button(label, primary) { send(k) }.apply {
+                setTextSize(20f)
+                minWidth = dp(96)
+                minimumWidth = dp(96)
+            }
+
+        val pad = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(0, dp(24), 0, dp(12))
+        }
+        fun row(vararg views: View): LinearLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            views.forEach { v ->
+                addView(v, LinearLayout.LayoutParams(dp(104), dp(76)).apply { setMargins(dp(6), dp(6), dp(6), dp(6)) })
+            }
+        }
+        fun spacer(): View = View(this)
+        pad.addView(row(spacer(), bigButton("▲", k = "up"), spacer()))
+        pad.addView(row(bigButton("◀", k = "left"), bigButton("OK", primary = true, k = "ok"), bigButton("▶", k = "right")))
+        pad.addView(row(spacer(), bigButton("▼", k = "down"), spacer()))
+        pad.addView(row(bigButton("返回", k = "back"), bigButton("菜单", k = "menu"), bigButton("⏯", k = "playpause")))
+        col.addView(pad)
+        col.addView(hintText("电视上的 ZYTV 要在前台；看剧时：OK 暂停 / 播放，◀ ▶ 快退快进，▲ 快捷菜单，▼ 操作栏"))
+        col.addView(button("同步数据") { syncNow(silent = false) }, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)).apply { topMargin = dp(8) })
+        setScreen(ScrollView(this).apply { addView(col) }, focusFirst = false)
+
+        scope.launch {
+            val st = withContext(Dispatchers.IO) { SyncClient.status(prefs) }
+            if (currentScreen != "remote") return@launch
+            status.text = when {
+                st == null -> "连不上电视：确认电视上 ZYTV 开着、两边在同一个路由器下"
+                st.optString("screen") == "player" -> "电视正在播放" + st.optString("title").let { if (it.isNotEmpty()) "：$it" else "" }
+                else -> "已连接「${prefs.pairName.ifEmpty { prefs.pairHost }}」"
+            }
+            status.setTextColor(if (st == null) Ui.DANGER else Ui.TEXT_DIM)
         }
     }
 
@@ -4035,6 +4351,26 @@ class MainActivity : Activity() {
             if (!url.startsWith("http://") && !url.startsWith("https://")) return null
             return api.imageBytes(url)
         }
+
+        /** 手机发来同步：合并进电视本地，回传电视这边合并后的全部数据 */
+        override fun sync(body: String): org.json.JSONObject {
+            val remote = runCatching { org.json.JSONObject(body).optJSONObject("data") }.getOrNull()
+                ?: return fail("同步数据格式不对")
+            val serverBefore = prefs.serverUrl
+            val changed = prefs.mergeSync(remote)
+            if (changed) onMain { afterSyncApplied(serverBefore) }
+            return org.json.JSONObject()
+                .put("ok", true)
+                .put("name", android.os.Build.MODEL ?: "电视")
+                .put("data", prefs.exportSync())
+        }
+
+        override fun remoteStatus(): org.json.JSONObject = onMain {
+            org.json.JSONObject()
+                .put("ok", true)
+                .put("screen", if (foreground) currentScreen else "player")
+                .put("title", openItem?.name.orEmpty())
+        } ?: fail("电视界面没有响应")
     }
 
     /** 采集站的简介常带 <p>/<br>/&nbsp; 这类标记，直接显示会很脏。 */
@@ -4162,6 +4498,7 @@ class MainActivity : Activity() {
         val bd = addBackdropLayers(frame)
         backdropUrl = ""
         val col = screen(padH = 56, padV = if (compact) 14 else 24)
+        val phone = isPhone
         frame.addView(col, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
@@ -4181,7 +4518,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             clipChildren = false
         }
-        val pw = dp(if (compact) 124 else 156)
+        val pw = dp(if (phone) 96 else if (compact) 124 else 156)
         val cover = ImageView(this).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
             setBackgroundColor(Ui.SURFACE_HI)
@@ -4192,11 +4529,11 @@ class MainActivity : Activity() {
 
         val info = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(32), 0, 0, 0)
+            setPadding(dp(if (phone) 14 else 32), 0, 0, 0)
         }
         info.addView(TextView(this).apply {
             text = title
-            setTextSize(if (compact) 26f else 32f)
+            setTextSize(if (phone) 20f else if (compact) 26f else 32f)
             setTextColor(TEXT_COLOR)
             setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
             maxLines = 1
@@ -4264,6 +4601,7 @@ class MainActivity : Activity() {
             favBtn = button(favLabel()) {
                 val on = prefs.toggleFavShow(FavShow.of(item, title, coverUrl))
                 favBtn.text = favLabel()
+                requestSync()
                 toast(if (on) "已收藏，首页「我的收藏」里能找到" else "已取消收藏")
             }
             actionRow.addView(favBtn)
@@ -4285,6 +4623,7 @@ class MainActivity : Activity() {
                     ),
                 )
                 followBtn.text = followLabel()
+                requestSync()
                 toast(if (on) "已追剧：有新集数时会出现在首页「追剧」最前面" else "已取消追剧")
             }
             actionRow.addView(followBtn)
@@ -4399,7 +4738,8 @@ class MainActivity : Activity() {
 
             // 每行放几集：按屏宽算（格子 108dp + 间距 10dp，左右各留 56dp 页边距）
             val widthDp = resources.displayMetrics.widthPixels / resources.displayMetrics.density
-            val columns = ((widthDp - 112f + 10f) / 118f).toInt().coerceIn(4, 14)
+            val sidePadDp = 2f * sidePad(56)
+            val columns = ((widthDp - sidePadDp + 10f) / 118f).toInt().coerceIn(if (phone) 2 else 4, 14)
             val rowsBox = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 clipChildren = false
@@ -5617,9 +5957,11 @@ class MainActivity : Activity() {
         homeBackdrop = addBackdropLayers(frame)
         backdropUrl = ""
 
+        val padL = sidePad(48)
+        val padR = sidePad(36)
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(48), dp(20), dp(36), 0)
+            setPadding(dp(padL), dp(20), dp(padR), 0)
             // 片单区上滑时，卡片不能画出自己的区域、盖到顶栏和大标题上（之前滚动时界面错乱的原因）
             clipChildren = true
             clipToPadding = false
@@ -5630,7 +5972,7 @@ class MainActivity : Activity() {
         val top = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(48), dp(14), dp(36), dp(10))
+            setPadding(dp(padL), dp(14), dp(padR), dp(10))
             background = android.graphics.drawable.GradientDrawable(
                 android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
                 intArrayOf(0xF7000000.toInt() or (Ui.BG and 0x00FFFFFF), 0xE6000000.toInt() or (Ui.BG and 0x00FFFFFF)),
@@ -5676,8 +6018,10 @@ class MainActivity : Activity() {
                 "setup" -> bar.addView(navTab("设置", false) { showSetup() })
             }
         }
+        // 手机：配对过电视的话，顶栏多一个「遥控」
+        if (isPhone && prefs.isPaired) bar.addView(navTab("遥控", false) { showRemote() })
         top.addView(hScroll(bar), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            .apply { leftMargin = dp(18) })
+            .apply { leftMargin = dp(if (isPhone) 8 else 18) })
         capsuleHost = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -5688,14 +6032,14 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
         ).apply {
             // 抵消 col 的内边距，底色才能从屏幕最左铺到最右、贴住屏幕顶
-            leftMargin = -dp(48)
-            rightMargin = -dp(36)
+            leftMargin = -dp(padL)
+            rightMargin = -dp(padR)
             topMargin = -dp(20)
         })
         homeBar = bar
 
         /* ---- 大标题区 ---- */
-        val compact = resources.displayMetrics.heightPixels / resources.displayMetrics.density < 620f
+        val compact = isPhone || resources.displayMetrics.heightPixels / resources.displayMetrics.density < 620f
         val hero = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.BOTTOM

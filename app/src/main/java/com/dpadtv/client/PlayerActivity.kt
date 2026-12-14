@@ -122,6 +122,8 @@ class PlayerActivity : Activity() {
     private var seriesKey = ""
     /** 播放列表里有红果短剧的分集（伪地址 hongguo://…）：要挂弹幕层、退出时释放片源会话 */
     private var hasHongguo = false
+    /** 手机上：触摸操作（单击呼出 / 收起控制条，双击左右快退快进、中间暂停），画面跟随旋转 */
+    private var isPhone = false
     private var danmaku: DanmakuLayer? = null
     private var danmakuActionBtn: TextView? = null
 
@@ -229,6 +231,15 @@ class PlayerActivity : Activity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         hideSystemUi()
+        val uiMode = (getSystemService(UI_MODE_SERVICE) as? android.app.UiModeManager)?.currentModeType
+        isPhone = uiMode != android.content.res.Configuration.UI_MODE_TYPE_TELEVISION &&
+            !packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK)
+        // 电视固定横屏；手机跟着手机方向转（短剧是竖屏视频，竖着看最合适）
+        requestedOrientation = if (isPhone) {
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_USER
+        } else {
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        }
 
         prefs = Prefs(this)
         urls = intent.getStringArrayListExtra(EXTRA_URLS)?.toList().orEmpty()
@@ -277,6 +288,9 @@ class PlayerActivity : Activity() {
         )
         // 弹幕层：盖在画面上、压在控制条下面（后加的控件在上层）
         if (hasHongguo) danmaku = DanmakuLayer(this, root, prefs)
+        // 手机触摸层：在画面和弹幕之上、控制条之下，控制条上的按钮照样能点
+        if (isPhone) root.addView(buildTouchLayer(), FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
 
         // 片名：默认隐藏，暂停 / 操作栏 / 出错时才显示。做成半透明胶囊，
         // 直接铺白字在亮画面上会看不清（原来的做法）。
@@ -374,6 +388,14 @@ class PlayerActivity : Activity() {
         actionBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+        }
+        if (isPhone) {
+            // 手机没有遥控器的 OK / 返回键：操作栏最前面放「暂停 / 播放」和「退出」
+            actionBar.addView(actionButton("⏯ 播放/暂停") {
+                player?.let { if (it.isPlaying) it.pause() else it.play() }
+                showActions()
+            })
+            actionBar.addView(actionButton("退出") { finish() })
         }
         if (urls.size > 1) {
             if (isLive) {
@@ -1552,6 +1574,40 @@ class PlayerActivity : Activity() {
                 showProgress()
             }
             .show()
+    }
+
+    /* ------------------------------------------------------------ 手机触摸 */
+
+    private fun buildTouchLayer(): View {
+        val layer = View(this)
+        val detector = android.view.GestureDetector(this, object : android.view.GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: android.view.MotionEvent): Boolean = true
+
+            override fun onSingleTapConfirmed(e: android.view.MotionEvent): Boolean {
+                when {
+                    pickerVisible -> hideEpisodePicker()
+                    isActionBarVisible() -> collapseToProgress()
+                    else -> showActions()
+                }
+                return true
+            }
+
+            override fun onDoubleTap(e: android.view.MotionEvent): Boolean {
+                val p = player ?: return true
+                val w = layer.width.coerceAtLeast(1)
+                when {
+                    e.x < w / 3f -> if (isLive) switchLiveChannel(-1) else seekBy(-seekStepMs)
+                    e.x > w * 2f / 3f -> if (isLive) switchLiveChannel(1) else seekBy(seekStepMs)
+                    else -> {
+                        if (p.isPlaying) p.pause() else p.play()
+                        showProgress()
+                    }
+                }
+                return true
+            }
+        })
+        layer.setOnTouchListener { _, ev -> detector.onTouchEvent(ev) }
+        return layer
     }
 
     /* ------------------------------------------------------------ 红果：自动进下一季 */

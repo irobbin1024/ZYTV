@@ -1,6 +1,7 @@
 package com.dpadtv.client
 
 import android.content.Context
+import android.content.SharedPreferences
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -75,15 +76,33 @@ data class HistoryEntry(
 /** 本地配置：服务器、会话 Cookie、片源列表。全部存在应用私有 SharedPreferences。 */
 class Prefs(ctx: Context) {
 
+    companion object {
+        /**
+         * 两端同步的设置项：键名 → 类型（S 字符串 / I 整数 / B 布尔 / F 浮点）。
+         * 解码方式、缓存大小、更新检查这类跟设备有关的不在里面。
+         */
+        val SYNC_SETTINGS: Map<String, Char> = linkedMapOf(
+            "server_url" to 'S', "password" to 'S',
+            "sources" to 'S', "live_urls" to 'S', "live_favorites" to 'S', "active_live" to 'S',
+            "search_only_available" to 'B',
+            "seek_step" to 'I', "auto_next" to 'B', "resume_enabled" to 'B', "resume_threshold" to 'I',
+            "playback_speed" to 'F',
+            "skip_enabled" to 'B', "skip_intro_default" to 'I', "skip_outro_default" to 'I',
+            "danmaku_enabled" to 'B', "danmaku_coverage" to 'I', "danmaku_font" to 'I',
+            "danmaku_opacity" to 'I', "danmaku_speed" to 'I',
+            "home_bar_order" to 'S', "home_bar_hidden" to 'S',
+        )
+    }
+
     private val sp = ctx.applicationContext.getSharedPreferences("dpadtv_native", Context.MODE_PRIVATE)
 
     var serverUrl: String
         get() = sp.getString("server_url", "") ?: ""
-        set(v) = sp.edit().putString("server_url", v.trim().trimEnd('/')).apply()
+        set(v) = sp.edit().putString("server_url", v.trim().trimEnd('/')).stamp("server_url").apply()
 
     var password: String
         get() = sp.getString("password", "") ?: ""
-        set(v) = sp.edit().putString("password", v).apply()
+        set(v) = sp.edit().putString("password", v).stamp("password").apply()
 
     var cookie: String
         get() = sp.getString("cookie", "") ?: ""
@@ -105,7 +124,7 @@ class Prefs(ctx: Context) {
     fun saveSources(list: List<SourceConfig>) {
         val arr = JSONArray()
         list.forEach { arr.put(it.toJson()) }
-        sp.edit().putString("sources", arr.toString()).apply()
+        sp.edit().putString("sources", arr.toString()).stamp("sources").apply()
     }
 
     fun addSources(newOnes: List<SourceConfig>): Int {
@@ -127,11 +146,14 @@ class Prefs(ctx: Context) {
 
     fun saveProgress(playUrl: String, positionMs: Long) {
         if (positionMs <= 5_000L) return // 开头几秒不值得记
-        sp.edit().putLong("pos:" + playUrl.hashCode(), positionMs).apply()
+        val h = playUrl.hashCode()
+        // posu / post：同步用 —— 键里只有地址的哈希，另存原地址和修改时间，两端才能按地址对上、按时间取新
+        sp.edit().putLong("pos:$h", positionMs).putString("posu:$h", playUrl).putLong("post:$h", now()).apply()
     }
 
     fun clearProgress(playUrl: String) {
-        sp.edit().remove("pos:" + playUrl.hashCode()).apply()
+        val h = playUrl.hashCode()
+        sp.edit().remove("pos:$h").putString("posu:$h", playUrl).putLong("post:$h", now()).apply()
     }
 
     /* --------------------------------------------------------------- 直播源 */
@@ -154,7 +176,7 @@ class Prefs(ctx: Context) {
         val text = list.joinToString("\n") { s ->
             if (s.name.isEmpty()) s.url else s.name + "\t" + s.url
         }
-        sp.edit().putString("live_urls", text).apply()
+        sp.edit().putString("live_urls", text).stamp("live_urls").apply()
     }
 
     fun liveUrls(): MutableList<String> = liveSources().map { it.url }.toMutableList()
@@ -179,7 +201,7 @@ class Prefs(ctx: Context) {
     fun saveFavorites(list: List<FavLive>) {
         val arr = JSONArray()
         list.forEach { arr.put(it.toJson()) }
-        sp.edit().putString("live_favorites", arr.toString()).apply()
+        sp.edit().putString("live_favorites", arr.toString()).stamp("live_favorites").apply()
     }
 
     fun isFavorite(url: String): Boolean = favorites().any { it.url == url }
@@ -200,7 +222,7 @@ class Prefs(ctx: Context) {
 
     var activeLiveUrl: String
         get() = sp.getString("active_live", "") ?: ""
-        set(v) = sp.edit().putString("active_live", v).apply()
+        set(v) = sp.edit().putString("active_live", v).stamp("active_live").apply()
 
     /* ------------------------------------------------------------- 搜索历史 */
 
@@ -271,7 +293,10 @@ class Prefs(ctx: Context) {
     }
 
     fun removeHistory(playUrl: String) {
-        writeHistory(history().filterNot { it.playUrl == playUrl || it.identity == playUrl })
+        val all = history()
+        val gone = all.filter { it.playUrl == playUrl || it.identity == playUrl }
+        writeHistory(all.filterNot { it.playUrl == playUrl || it.identity == playUrl })
+        addTombstones("hist_del", gone.map { it.identity })
     }
 
     /* ------------------------------------------------------------- 整季集数 */
@@ -304,8 +329,9 @@ class Prefs(ctx: Context) {
      */
     fun markWatched(playUrl: String) {
         if (playUrl.isEmpty()) return
-        sp.edit().putBoolean("done:" + playUrl.hashCode(), true)
-            .remove("pos:" + playUrl.hashCode()).apply()
+        val h = playUrl.hashCode()
+        sp.edit().putBoolean("done:$h", true)
+            .remove("pos:$h").putString("posu:$h", playUrl).putLong("post:$h", now()).apply()
     }
 
     fun isWatched(playUrl: String): Boolean = sp.getBoolean("done:" + playUrl.hashCode(), false)
@@ -318,16 +344,16 @@ class Prefs(ctx: Context) {
     /** 总开关：关掉后任何剧都不跳 */
     var skipIntroOutro: Boolean
         get() = sp.getBoolean("skip_enabled", true)
-        set(v) = sp.edit().putBoolean("skip_enabled", v).apply()
+        set(v) = sp.edit().putBoolean("skip_enabled", v).stamp("skip_enabled").apply()
 
     /** 全局默认片头 / 片尾时长（秒），没有单独设置的剧用它；0 = 不跳 */
     var defaultIntroSec: Int
         get() = sp.getInt("skip_intro_default", 0)
-        set(v) = sp.edit().putInt("skip_intro_default", v).apply()
+        set(v) = sp.edit().putInt("skip_intro_default", v).stamp("skip_intro_default").apply()
 
     var defaultOutroSec: Int
         get() = sp.getInt("skip_outro_default", 0)
-        set(v) = sp.edit().putInt("skip_outro_default", v).apply()
+        set(v) = sp.edit().putInt("skip_outro_default", v).stamp("skip_outro_default").apply()
 
     /**
      * 某部剧的片头 / 片尾时长（毫秒）。同一部剧每集的片头片尾基本一样长，
@@ -342,11 +368,14 @@ class Prefs(ctx: Context) {
     }
 
     fun saveSeriesSkip(title: String, introMs: Long, outroMs: Long) {
-        sp.edit().putString("skip:" + title.trim().hashCode(), "${introMs.coerceAtLeast(0)},${outroMs.coerceAtLeast(0)}").apply()
+        val h = title.trim().hashCode()
+        sp.edit().putString("skip:$h", "${introMs.coerceAtLeast(0)},${outroMs.coerceAtLeast(0)}")
+            .putString("skipn:$h", title.trim()).putLong("skipt:$h", now()).apply()
     }
 
     fun clearSeriesSkip(title: String) {
-        sp.edit().remove("skip:" + title.trim().hashCode()).apply()
+        val h = title.trim().hashCode()
+        sp.edit().remove("skip:$h").putString("skipn:$h", title.trim()).putLong("skipt:$h", now()).apply()
     }
 
     /* ------------------------------------------------------------- 手机遥控 */
@@ -365,6 +394,7 @@ class Prefs(ctx: Context) {
         }
 
     fun clearHistory() {
+        addTombstones("hist_del", history().map { it.identity })
         sp.edit().remove("history").apply()
     }
 
@@ -373,27 +403,27 @@ class Prefs(ctx: Context) {
     /** 快进/快退步长（秒） */
     var seekStepSeconds: Int
         get() = sp.getInt("seek_step", 10)
-        set(v) = sp.edit().putInt("seek_step", v).apply()
+        set(v) = sp.edit().putInt("seek_step", v).stamp("seek_step").apply()
 
     /** 一集放完是否自动播下一集 */
     var autoNext: Boolean
         get() = sp.getBoolean("auto_next", true)
-        set(v) = sp.edit().putBoolean("auto_next", v).apply()
+        set(v) = sp.edit().putBoolean("auto_next", v).stamp("auto_next").apply()
 
     /** 是否记住播放进度并在下次续播 */
     var resumeEnabled: Boolean
         get() = sp.getBoolean("resume_enabled", true)
-        set(v) = sp.edit().putBoolean("resume_enabled", v).apply()
+        set(v) = sp.edit().putBoolean("resume_enabled", v).stamp("resume_enabled").apply()
 
     /** 进度超过这个秒数才续播（避免片头就被"续"到几秒处） */
     var resumeThresholdSeconds: Int
         get() = sp.getInt("resume_threshold", 5)
-        set(v) = sp.edit().putInt("resume_threshold", v).apply()
+        set(v) = sp.edit().putInt("resume_threshold", v).stamp("resume_threshold").apply()
 
     /** 播放倍速（1.0 = 原速） */
     var playbackSpeed: Float
         get() = sp.getFloat("playback_speed", 1f)
-        set(v) = sp.edit().putFloat("playback_speed", v).apply()
+        set(v) = sp.edit().putFloat("playback_speed", v).stamp("playback_speed").apply()
 
     /** 解码方式：0 自动 / 1 强制软解 / 2 强制硬解（下次打开播放器生效） */
     var decodeMode: Int
@@ -453,7 +483,7 @@ class Prefs(ctx: Context) {
     }
 
     fun saveHomeBarOrder(list: List<String>) {
-        sp.edit().putString("home_bar_order", list.joinToString(",")).apply()
+        sp.edit().putString("home_bar_order", list.joinToString(",")).stamp("home_bar_order").apply()
     }
 
     /** 记录某个源最近一次连通性测试结果（列表直接展示，不用每次重测） */
@@ -469,7 +499,7 @@ class Prefs(ctx: Context) {
     /** 搜索时只用「测试可用且有结果条目」的源（片源管理 → 更多 里切换） */
     var searchOnlyAvailable: Boolean
         get() = sp.getBoolean("search_only_available", false)
-        set(v) = sp.edit().putBoolean("search_only_available", v).apply()
+        set(v) = sp.edit().putBoolean("search_only_available", v).stamp("search_only_available").apply()
 
     /** 最近一次测试结果：null 表示没测过 */
     fun sourceTest(url: String): Pair<Boolean, Long>? {
@@ -484,7 +514,7 @@ class Prefs(ctx: Context) {
     }
 
     fun saveHomeBarHidden(ids: Set<String>) {
-        sp.edit().putString("home_bar_hidden", ids.joinToString(",")).apply()
+        sp.edit().putString("home_bar_hidden", ids.joinToString(",")).stamp("home_bar_hidden").apply()
     }
 
     /* ------------------------------------------------------------- 收藏的剧 */
@@ -518,9 +548,10 @@ class Prefs(ctx: Context) {
         if (idx >= 0) {
             list.removeAt(idx)
             saveFavShows(list)
+            addTombstones("fav_del", listOf(show.identity))
             return false
         }
-        list.add(0, show)
+        list.add(0, show.copy(addedAt = now()))
         while (list.size > 200) list.removeAt(list.size - 1)
         saveFavShows(list)
         return true
@@ -528,6 +559,7 @@ class Prefs(ctx: Context) {
 
     fun removeFavShow(identity: String) {
         saveFavShows(favShows().filterNot { it.identity == identity })
+        addTombstones("fav_del", listOf(identity))
     }
 
     /* ------------------------------------------------------------- 追剧 */
@@ -561,9 +593,10 @@ class Prefs(ctx: Context) {
         if (idx >= 0) {
             list.removeAt(idx)
             saveFollows(list)
+            addTombstones("follow_del", listOf(show.identity))
             return false
         }
-        list.add(0, show)
+        list.add(0, show.copy(addedAt = now(), modifiedAt = now()))
         while (list.size > 100) list.removeAt(list.size - 1)
         saveFollows(list)
         return true
@@ -571,6 +604,7 @@ class Prefs(ctx: Context) {
 
     fun removeFollow(identity: String) {
         saveFollows(follows().filterNot { it.identity == identity })
+        addTombstones("follow_del", listOf(identity))
     }
 
     /**
@@ -586,9 +620,9 @@ class Prefs(ctx: Context) {
             when {
                 latest > f.episodeCount -> {
                     if (f.newCount == 0) fresh++
-                    f.copy(episodeCount = latest, updatedAt = now)
+                    f.copy(episodeCount = latest, updatedAt = now, modifiedAt = now)
                 }
-                latest != f.episodeCount -> f.copy(episodeCount = latest, seenCount = minOf(f.seenCount, latest))
+                latest != f.episodeCount -> f.copy(episodeCount = latest, seenCount = minOf(f.seenCount, latest), modifiedAt = now)
                 else -> f
             }
         }
@@ -604,7 +638,7 @@ class Prefs(ctx: Context) {
         val f = list[idx]
         val count = maxOf(episodeCount, 0)
         if (f.seenCount == count && f.episodeCount == count && (cover.isEmpty() || f.cover == cover)) return
-        list[idx] = f.copy(episodeCount = count, seenCount = count, cover = cover.ifEmpty { f.cover })
+        list[idx] = f.copy(episodeCount = count, seenCount = count, cover = cover.ifEmpty { f.cover }, modifiedAt = now())
         saveFollows(list)
     }
 
@@ -617,25 +651,309 @@ class Prefs(ctx: Context) {
 
     var danmakuEnabled: Boolean
         get() = sp.getBoolean("danmaku_enabled", true)
-        set(v) = sp.edit().putBoolean("danmaku_enabled", v).apply()
+        set(v) = sp.edit().putBoolean("danmaku_enabled", v).stamp("danmaku_enabled").apply()
 
     /** 占屏档位，取值见 DanmakuPrefs.COVERAGE_LABELS */
     var danmakuCoverage: Int
         get() = sp.getInt("danmaku_coverage", com.hongguo.android.danmaku.DanmakuPrefs.COVERAGE_DEFAULT)
-        set(v) = sp.edit().putInt("danmaku_coverage", v).apply()
+        set(v) = sp.edit().putInt("danmaku_coverage", v).stamp("danmaku_coverage").apply()
 
     var danmakuFont: Int
         get() = sp.getInt("danmaku_font", com.hongguo.android.danmaku.DanmakuPrefs.FONT_DEFAULT)
-        set(v) = sp.edit().putInt("danmaku_font", v).apply()
+        set(v) = sp.edit().putInt("danmaku_font", v).stamp("danmaku_font").apply()
 
     /** 透明度百分比：25 / 50 / 75 / 100 */
     var danmakuOpacity: Int
         get() = sp.getInt("danmaku_opacity", com.hongguo.android.danmaku.DanmakuPrefs.OPACITY_DEFAULT)
-        set(v) = sp.edit().putInt("danmaku_opacity", v).apply()
+        set(v) = sp.edit().putInt("danmaku_opacity", v).stamp("danmaku_opacity").apply()
 
     var danmakuSpeed: Int
         get() = sp.getInt("danmaku_speed", com.hongguo.android.danmaku.DanmakuPrefs.SPEED_DEFAULT)
-        set(v) = sp.edit().putInt("danmaku_speed", v).apply()
+        set(v) = sp.edit().putInt("danmaku_speed", v).stamp("danmaku_speed").apply()
+
+    /* ------------------------------------------------------------- 手机 ⇄ 电视 同步 */
+
+    private fun now() = System.currentTimeMillis()
+
+    /** 同步设置项改动时顺手记一下修改时间（mt:键名），两端合并时按它取新 */
+    private fun SharedPreferences.Editor.stamp(key: String): SharedPreferences.Editor =
+        putLong("mt:$key", now())
+
+    /** 删除记录（墓碑）：一端删了，另一端同步时也要删，而不是又被同步回来 */
+    private fun tombstones(name: String): MutableMap<String, Long> {
+        val out = HashMap<String, Long>()
+        val text = sp.getString(name, "") ?: ""
+        if (text.isBlank()) return out
+        runCatching {
+            val o = JSONObject(text)
+            o.keys().forEach { k -> out[k] = o.optLong(k, 0L) }
+        }
+        return out
+    }
+
+    private fun saveTombstones(name: String, map: Map<String, Long>) {
+        // 60 天前的删除记录不再需要
+        val cutoff = now() - 60L * 24 * 3600 * 1000
+        val o = JSONObject()
+        map.filterValues { it > cutoff }.forEach { (k, v) -> o.put(k, v) }
+        sp.edit().putString(name, o.toString()).apply()
+    }
+
+    private fun addTombstones(name: String, ids: List<String>) {
+        if (ids.isEmpty()) return
+        val map = tombstones(name)
+        val t = now()
+        ids.forEach { map[it] = t }
+        saveTombstones(name, map)
+    }
+
+    /* ---- 配对信息（只在手机上有；不参与同步） ---- */
+
+    var pairHost: String
+        get() = sp.getString("pair_host", "") ?: ""
+        set(v) = sp.edit().putString("pair_host", v).apply()
+
+    var pairPort: Int
+        get() = sp.getInt("pair_port", 0)
+        set(v) = sp.edit().putInt("pair_port", v).apply()
+
+    var pairToken: String
+        get() = sp.getString("pair_token", "") ?: ""
+        set(v) = sp.edit().putString("pair_token", v).apply()
+
+    var pairName: String
+        get() = sp.getString("pair_name", "") ?: ""
+        set(v) = sp.edit().putString("pair_name", v).apply()
+
+    var lastSyncAt: Long
+        get() = sp.getLong("last_sync_at", 0L)
+        set(v) = sp.edit().putLong("last_sync_at", v).apply()
+
+    val isPaired: Boolean get() = pairHost.isNotEmpty() && pairPort > 0 && pairToken.isNotEmpty()
+
+    fun clearPairing() {
+        sp.edit().remove("pair_host").remove("pair_port").remove("pair_token").remove("pair_name").apply()
+    }
+
+    /**
+     * 导出要同步的全部数据：设置项（带修改时间）、播放进度 / 看完标记、观看历史（含整季集数）、
+     * 收藏、追剧、片头片尾，以及各自的删除记录。
+     */
+    fun exportSync(): JSONObject {
+        val all = sp.all
+        val settings = JSONObject()
+        for ((key, type) in SYNC_SETTINGS) {
+            if (!sp.contains(key)) continue
+            val v: Any = when (type) {
+                'B' -> sp.getBoolean(key, false)
+                'I' -> sp.getInt(key, 0)
+                'F' -> sp.getFloat(key, 0f).toDouble()
+                else -> sp.getString(key, "") ?: ""
+            }
+            settings.put(key, JSONObject().put("v", v).put("t", sp.getLong("mt:$key", 0L)))
+        }
+
+        val progress = JSONArray()
+        all.keys.filter { it.startsWith("posu:") }.forEach { k ->
+            val h = k.removePrefix("posu:")
+            val url = all[k] as? String ?: return@forEach
+            progress.put(
+                JSONObject().put("u", url)
+                    .put("p", (all["pos:$h"] as? Long) ?: 0L)
+                    .put("d", (all["done:$h"] as? Boolean) ?: false)
+                    .put("t", (all["post:$h"] as? Long) ?: 0L),
+            )
+        }
+
+        val history = JSONArray()
+        history().forEach { h ->
+            val o = h.toJson()
+            if (h.seriesKey.isNotEmpty()) {
+                val eps = seriesEpisodes(h.seriesKey)
+                if (eps.isNotEmpty()) o.put("eps", JSONArray(eps))
+            }
+            history.put(o)
+        }
+
+        val skips = JSONArray()
+        all.keys.filter { it.startsWith("skipn:") }.forEach { k ->
+            val h = k.removePrefix("skipn:")
+            skips.put(
+                JSONObject().put("n", all[k] as? String ?: return@forEach)
+                    .put("v", (all["skip:$h"] as? String) ?: "")
+                    .put("t", (all["skipt:$h"] as? Long) ?: 0L),
+            )
+        }
+
+        return JSONObject()
+            .put("v", 1)
+            .put("settings", settings)
+            .put("progress", progress)
+            .put("history", history)
+            .put("hist_del", JSONObject(tombstones("hist_del") as Map<*, *>))
+            .put("fav", JSONArray().apply { favShows().forEach { put(it.toJson()) } })
+            .put("fav_del", JSONObject(tombstones("fav_del") as Map<*, *>))
+            .put("follow", JSONArray().apply { follows().forEach { put(it.toJson()) } })
+            .put("follow_del", JSONObject(tombstones("follow_del") as Map<*, *>))
+            .put("skip", skips)
+    }
+
+    /**
+     * 把另一端导出的数据合进本地：每一项各自按修改时间取较新的那份，删除记录也按时间生效。
+     * 返回本地有没有变化（有变化时界面要刷新）。
+     */
+    fun mergeSync(remote: JSONObject): Boolean {
+        var changed = false
+        val e = sp.edit()
+
+        /* 设置项 */
+        remote.optJSONObject("settings")?.let { rs ->
+            for ((key, type) in SYNC_SETTINGS) {
+                val r = rs.optJSONObject(key) ?: continue
+                val rt = r.optLong("t", 0L)
+                val lt = sp.getLong("mt:$key", 0L)
+                if (sp.contains(key) && rt <= lt) continue
+                if (!sp.contains(key) || rt > lt) {
+                    when (type) {
+                        'B' -> e.putBoolean(key, r.optBoolean("v"))
+                        'I' -> e.putInt(key, r.optInt("v"))
+                        'F' -> e.putFloat(key, r.optDouble("v", 1.0).toFloat())
+                        else -> e.putString(key, r.optString("v", ""))
+                    }
+                    e.putLong("mt:$key", rt)
+                    changed = true
+                }
+            }
+        }
+
+        /* 进度 / 看完 */
+        remote.optJSONArray("progress")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val url = o.optString("u", "")
+                if (url.isEmpty()) continue
+                val h = url.hashCode()
+                val rt = o.optLong("t", 0L)
+                if (rt <= sp.getLong("post:$h", -1L)) continue
+                val pos = o.optLong("p", 0L)
+                if (pos > 0) e.putLong("pos:$h", pos) else e.remove("pos:$h")
+                if (o.optBoolean("d", false)) e.putBoolean("done:$h", true) else e.remove("done:$h")
+                e.putString("posu:$h", url).putLong("post:$h", rt)
+                changed = true
+            }
+        }
+
+        /* 片头片尾 */
+        remote.optJSONArray("skip")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val name = o.optString("n", "")
+                if (name.isEmpty()) continue
+                val h = name.hashCode()
+                val rt = o.optLong("t", 0L)
+                if (rt <= sp.getLong("skipt:$h", -1L)) continue
+                val v = o.optString("v", "")
+                if (v.isEmpty()) e.remove("skip:$h") else e.putString("skip:$h", v)
+                e.putString("skipn:$h", name).putLong("skipt:$h", rt)
+                changed = true
+            }
+        }
+        e.apply()
+
+        /* 观看历史 */
+        val histDel = mergeTombstones("hist_del", remote.optJSONObject("hist_del"))
+        run {
+            val local = history()
+            val byId = LinkedHashMap<String, HistoryEntry>()
+            local.forEach { byId[it.identity] = it }
+            val remoteEps = HashMap<String, List<String>>()
+            remote.optJSONArray("history")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val h = HistoryEntry.fromJson(o) ?: continue
+                    o.optJSONArray("eps")?.let { eps ->
+                        remoteEps[h.seriesKey] = (0 until eps.length()).map { eps.optString(it, "") }.filter { it.isNotEmpty() }
+                    }
+                    val cur = byId[h.identity]
+                    if (cur == null || h.updatedAt > cur.updatedAt) byId[h.identity] = h
+                }
+            }
+            val merged = byId.values
+                .filter { it.updatedAt > (histDel[it.identity] ?: 0L) }
+                .sortedByDescending { it.updatedAt }
+                .take(40)
+            if (merged != local) {
+                writeHistory(merged)
+                changed = true
+            }
+            merged.forEach { h ->
+                val eps = remoteEps[h.seriesKey] ?: return@forEach
+                if (h.seriesKey.isNotEmpty() && eps.isNotEmpty() && seriesEpisodes(h.seriesKey) != eps) {
+                    saveSeriesEpisodes(h.seriesKey, eps)
+                }
+            }
+        }
+
+        /* 收藏 */
+        val favDel = mergeTombstones("fav_del", remote.optJSONObject("fav_del"))
+        run {
+            val local = favShows()
+            val byId = LinkedHashMap<String, FavShow>()
+            local.forEach { byId[it.identity] = it }
+            remote.optJSONArray("fav")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val f = arr.optJSONObject(i)?.let { FavShow.fromJson(it) } ?: continue
+                    val cur = byId[f.identity]
+                    if (cur == null || f.addedAt > cur.addedAt) byId[f.identity] = f
+                }
+            }
+            val merged = byId.values.filter { it.addedAt > (favDel[it.identity] ?: 0L) }
+                .sortedByDescending { it.addedAt }.take(200)
+            if (merged != local) {
+                saveFavShows(merged)
+                changed = true
+            }
+        }
+
+        /* 追剧 */
+        val followDel = mergeTombstones("follow_del", remote.optJSONObject("follow_del"))
+        run {
+            val local = follows()
+            val byId = LinkedHashMap<String, FollowShow>()
+            local.forEach { byId[it.identity] = it }
+            remote.optJSONArray("follow")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val f = arr.optJSONObject(i)?.let { FollowShow.fromJson(it) } ?: continue
+                    val cur = byId[f.identity]
+                    if (cur == null || f.modifiedAt > cur.modifiedAt) byId[f.identity] = f
+                }
+            }
+            val merged = byId.values.filter { it.modifiedAt > (followDel[it.identity] ?: 0L) }
+                .sortedByDescending { it.addedAt }.take(100)
+            if (merged != local) {
+                saveFollows(merged)
+                changed = true
+            }
+        }
+        return changed
+    }
+
+    /** 合并两端的删除记录（同一条取较晚的时间），返回合并后的结果 */
+    private fun mergeTombstones(name: String, remote: JSONObject?): Map<String, Long> {
+        val map = tombstones(name)
+        if (remote != null) {
+            var dirty = false
+            remote.keys().forEach { k ->
+                val t = remote.optLong(k, 0L)
+                if (t > (map[k] ?: 0L)) {
+                    map[k] = t
+                    dirty = true
+                }
+            }
+            if (dirty) saveTombstones(name, map)
+        }
+        return map
+    }
 
     /** 给某条历史补封面（历史页自动补图用） */
     fun updateHistoryCover(playUrl: String, cover: String) {
@@ -756,6 +1074,8 @@ data class FollowShow(
     val addedAt: Long = System.currentTimeMillis(),
     /** 最近一次发现更新的时间；0 = 加入后还没更新过 */
     val updatedAt: Long = 0L,
+    /** 这条记录最后一次被改动的时间（加入、集数变化、看过）：两端同步时取较新的那条 */
+    val modifiedAt: Long = maxOf(addedAt, updatedAt),
 ) {
     val identity: String get() = "$sourceUrl#$vodId"
     val newCount: Int get() = (episodeCount - seenCount).coerceAtLeast(0)
@@ -781,6 +1101,7 @@ data class FollowShow(
         .put("seenCount", seenCount)
         .put("addedAt", addedAt)
         .put("updatedAt", updatedAt)
+        .put("modifiedAt", modifiedAt)
 
     companion object {
         fun fromJson(o: JSONObject): FollowShow? {
@@ -797,6 +1118,7 @@ data class FollowShow(
                 seenCount = o.optInt("seenCount", 0),
                 addedAt = o.optLong("addedAt", 0L),
                 updatedAt = o.optLong("updatedAt", 0L),
+                modifiedAt = o.optLong("modifiedAt", maxOf(o.optLong("addedAt", 0L), o.optLong("updatedAt", 0L))),
             )
         }
     }

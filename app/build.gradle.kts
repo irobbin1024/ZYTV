@@ -100,6 +100,11 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer:1.9.4")
     implementation("androidx.media3:media3-exoplayer-hls:1.9.4")
     implementation("androidx.media3:media3-ui:1.9.4")
-    // 二维码生成（纯 Java，仅 core，不含 Android 集成包）
+    // 二维码生成 + 手机端扫码解码（纯 Java，仅 core，不含 Android 集成包）
     implementation("com.google.zxing:core:3.5.3")
+    // 手机端「扫码同步电视」：相机预览与逐帧分析；ScanActivity 继承 ComponentActivity 拿到 LifecycleOwner
+    implementation("androidx.activity:activity:1.10.1")
+    implementation("androidx.camera:camera-camera2:1.4.2")
+    implementation("androidx.camera:camera-lifecycle:1.4.2")
+    implementation("androidx.camera:camera-view:1.4.2")
 }

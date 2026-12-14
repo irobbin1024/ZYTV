@@ -44,6 +44,10 @@ class RemoteServer(
         fun draft(text: String)
         fun key(code: String)
         fun image(url: String): ByteArray?
+        /** 手机端同步：body 是手机导出的数据（JSON），返回合并后电视这边的数据 */
+        fun sync(body: String): JSONObject
+        /** 手机端「遥控器」页顶部显示的电视当前状态（在哪一页 / 正在播什么） */
+        fun remoteStatus(): JSONObject
     }
 
     private var serverSocket: ServerSocket? = null
@@ -85,7 +89,7 @@ class RemoteServer(
 
     /* ------------------------------------------------------------ HTTP 解析 */
 
-    private class Request(val method: String, val path: String, val params: Map<String, String>)
+    private class Request(val method: String, val path: String, val params: Map<String, String>, val body: String)
 
     private fun readRequest(input: InputStream): Request? {
         // 头部：逐字节读到 \r\n\r\n（上限 16 KB，防止被灌垃圾）
@@ -112,7 +116,10 @@ class RemoteServer(
         val path = target.substringBefore('?')
         val params = HashMap<String, String>()
         if (target.contains('?')) parseForm(target.substringAfter('?'), params)
-        if (length in 1..(256 * 1024)) {
+        var text = ""
+        // 同步接口的请求体是整份数据（历史、进度、收藏……），放宽到 8 MB；其它接口还是 256 KB
+        val limit = if (path == "/api/sync") 8 * 1024 * 1024 else 256 * 1024
+        if (length in 1..limit) {
             val body = ByteArray(length)
             var read = 0
             while (read < length) {
@@ -120,9 +127,10 @@ class RemoteServer(
                 if (n <= 0) break
                 read += n
             }
-            parseForm(String(body, 0, read, Charsets.UTF_8), params)
+            text = String(body, 0, read, Charsets.UTF_8)
+            if (path != "/api/sync") parseForm(text, params)
         }
-        return Request(parts[0], path, params)
+        return Request(parts[0], path, params, text)
     }
 
     private fun parseForm(text: String, out: MutableMap<String, String>) {
@@ -163,6 +171,8 @@ class RemoteServer(
                         handler.draft(req.params["text"].orEmpty())
                         sendJson(out, JSONObject().put("ok", true))
                     }
+                    "/api/sync" -> sendJson(out, handler.sync(req.body))
+                    "/api/status" -> sendJson(out, handler.remoteStatus())
                     "/api/key" -> {
                         handler.key(req.params["k"].orEmpty())
                         sendJson(out, JSONObject().put("ok", true))
