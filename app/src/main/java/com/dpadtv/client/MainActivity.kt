@@ -381,6 +381,8 @@ class MainActivity : Activity() {
      * 所以在派发之前判断：邻居不在同一个栏里，就直接吞掉按键。
      */
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // 自带键盘开着：返回键收键盘，遥控器数字键 / 删除键直接输入
+        if (tvKeyboard?.handleKey(event) == true) return true
         if (event.action == KeyEvent.ACTION_DOWN &&
             (event.keyCode == KeyEvent.KEYCODE_DPAD_LEFT || event.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT)
         ) {
@@ -399,6 +401,7 @@ class MainActivity : Activity() {
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
     private fun setScreen(view: View, focusFirst: Boolean = true) {
+        tvKeyboard?.dismissSilently()
         root.removeAllViews()
         // 手机：一级页面（首页 / 红果 / 夸克 / 搜索 / 设置）底部挂 Tab 栏
         val content = if (isPhone && currentScreen in PHONE_TAB_SCREENS) {
@@ -534,6 +537,87 @@ class MainActivity : Activity() {
             setPadding(0, dp(6), 0, dp(10))
         }
 
+    /* ------------------------------------------------------------ 电视自带键盘 */
+
+    private var tvKeyboard: TvKeyboard? = null
+
+    private fun openTvKeyboard(t: EditText) {
+        val kb = tvKeyboard ?: TvKeyboard(
+            act = this,
+            host = root,
+            qrUrl = { ensureRemoteServer(); remoteUrl() },
+            qrBitmap = { text, size -> qrBitmap(text, size) },
+            suggest = { q, cb ->
+                if (!::api.isInitialized) {
+                    cb(emptyList())
+                } else {
+                    scope.launch {
+                        cb(withContext(Dispatchers.IO) { runCatching { api.suggestTitles(q) }.getOrDefault(emptyList()) })
+                    }
+                }
+            },
+            onSystemIme = { et ->
+                et.showSoftInputOnFocus = true
+                et.requestFocus()
+                et.postDelayed({
+                    (getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager)
+                        ?.showSoftInput(et, InputMethodManager.SHOW_FORCED)
+                }, 120)
+            },
+        ).also { tvKeyboard = it }
+        kb.open(t)
+    }
+
+    /** 电视当前「正在输入」的输入框：自带键盘开着就是它的目标；否则焦点在输入框上也算 */
+    private fun activeInputField(): EditText? {
+        if (!foreground) return null
+        tvKeyboard?.let { if (it.isOpen) return it.target }
+        return currentFocus as? EditText
+    }
+
+    private fun isPasswordField(t: EditText): Boolean {
+        val v = t.inputType and InputType.TYPE_MASK_VARIATION
+        return v == InputType.TYPE_TEXT_VARIATION_PASSWORD || v == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+    }
+
+    /** 给手机遥控看的输入状态：在输入哪个框、当前内容（密码框不外传内容） */
+    private fun inputJson(): org.json.JSONObject {
+        val f = activeInputField() ?: return org.json.JSONObject().put("active", false)
+        val pwd = isPasswordField(f)
+        val label = tvKeyboard?.labelOf(f) ?: f.hint?.toString().orEmpty()
+        val hint = f.hint?.toString().orEmpty()
+        return org.json.JSONObject()
+            .put("active", true)
+            .put("label", label)
+            .put("text", if (pwd) "" else f.text?.toString().orEmpty())
+            .put("password", pwd)
+            .put("url", hint.contains("http") || hint.contains("://"))
+            .put("screen", currentScreen)
+    }
+
+    /** 手机遥控写入电视当前的输入框；done = 在电视上按了「完成 / 搜索」 */
+    private fun applyRemoteInput(text: String, done: Boolean): org.json.JSONObject {
+        val f = activeInputField() ?: return fail("电视当前不在输入状态")
+        if (f.text?.toString() != text) {
+            f.setText(text)
+            f.setSelection(f.text?.length ?: 0)
+        }
+        val kb = tvKeyboard
+        if (kb != null && kb.isOpen && kb.target === f) {
+            kb.refresh()
+            if (done) kb.submit()
+        } else if (done) {
+            val action = f.imeOptions and EditorInfo.IME_MASK_ACTION
+            (getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager)?.hideSoftInputFromWindow(f.windowToken, 0)
+            if (action != EditorInfo.IME_ACTION_UNSPECIFIED && action != EditorInfo.IME_ACTION_NONE) {
+                f.onEditorAction(action)
+            } else {
+                f.focusSearch(View.FOCUS_DOWN)?.requestFocus()
+            }
+        }
+        return org.json.JSONObject().put("ok", true).put("message", if (done) "已在电视上确认" else "")
+    }
+
     /**
      * @param autoIme 聚焦就弹输入法。搜索页传 false：电视输入法一弹就是全屏，
      *                会把整页（包括手机扫码的二维码）盖住；改成按 OK 才弹。
@@ -581,14 +665,31 @@ class MainActivity : Activity() {
                 focusScale = 1f,
                 radiusDp = Ui.R_CARD,
                 onFocusChanged = { hasFocus ->
-                    if (hasFocus && autoIme) {
-                        postDelayed({
-                            (getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager)
-                                ?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
-                        }, 120)
+                    if (isPhone) {
+                        if (hasFocus && autoIme) {
+                            postDelayed({
+                                (getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager)
+                                    ?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+                            }, 120)
+                        }
+                    } else if (!hasFocus) {
+                        // 临时切过「系统输入法」的话，离开输入框就恢复成「按 OK 弹自带键盘」
+                        showSoftInputOnFocus = false
                     }
                 },
             )
+            if (!isPhone) {
+                // 电视：不弹系统输入法（它占半屏、左边是改不了的「历史」面板），
+                // 按 OK 打开 ZYTV 自带键盘 —— 左边是手机扫码输入的二维码
+                showSoftInputOnFocus = false
+                setOnKeyListener { v, code, ev ->
+                    val confirm = code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER ||
+                        code == KeyEvent.KEYCODE_NUMPAD_ENTER
+                    if (!confirm || (v as EditText).showSoftInputOnFocus) return@setOnKeyListener false
+                    if (ev.action == KeyEvent.ACTION_UP) openTvKeyboard(v)
+                    true
+                }
+            }
         }
 
     private fun button(label: String, primary: Boolean = false, onClick: () -> Unit): Button =
@@ -3068,7 +3169,7 @@ class MainActivity : Activity() {
                 changed = true
             }
             // 正在打字时不重建页面（会抢走输入框焦点）；只在搜索框没聚焦时补上热门词
-            if (changed && currentScreen == "home" && searchField?.hasFocus() != true) showHome()
+            if (changed && currentScreen == "home" && searchField?.hasFocus() != true && tvKeyboard?.isOpen != true) showHome()
         }
     }
 
@@ -3123,6 +3224,7 @@ class MainActivity : Activity() {
         col.addView(header)
 
         val keywordField = field("按 OK 用遥控器输入，或用手机扫右边的二维码", searchDraft, autoIme = false)
+        (keywordField as? NoScrollEditText)?.kbSuggest = true
         searchField = keywordField
         // 热门搜索是异步加载的，加载完可能重建这一页；草稿要留住
         keywordField.addTextChangedListener(object : android.text.TextWatcher {
@@ -3704,6 +3806,7 @@ class MainActivity : Activity() {
         var hgField: EditText? = null
         if (hgTab == "search") {
             val kw = field("按 OK 输入剧名", hgQuery, autoIme = false)
+            (kw as? NoScrollEditText)?.kbSuggest = true
             kw.imeOptions = EditorInfo.IME_ACTION_SEARCH or
                 EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
             kw.setOnEditorActionListener { _, actionId, _ ->
@@ -4069,6 +4172,7 @@ class MainActivity : Activity() {
             }
             "search" -> {
                 val kw = field("按 OK 输入片名（只搜你网盘里扫到的）", qkQuery, autoIme = false)
+                (kw as? NoScrollEditText)?.kbSuggest = true
                 kw.imeOptions = EditorInfo.IME_ACTION_SEARCH or
                     EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
                 val submit = {
@@ -4673,6 +4777,8 @@ class MainActivity : Activity() {
 
     /* ---- 手机遥控器 ---- */
 
+    private var remoteLoopGen = 0
+
     private fun showRemote() {
         currentScreen = "remote"
         val col = screen()
@@ -4707,21 +4813,123 @@ class MainActivity : Activity() {
         pad.addView(row(bigButton("◀", k = "left"), bigButton("OK", primary = true, k = "ok"), bigButton("▶", k = "right")))
         pad.addView(row(spacer(), bigButton("▼", k = "down"), spacer()))
         pad.addView(row(bigButton("返回", k = "back"), bigButton("菜单", k = "menu"), bigButton("⏯", k = "playpause")))
+        // 电视在输入状态时出现：手机打字实时写进电视的输入框，「完成」= 电视上按确认 / 搜索
+        val inputCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            background = Ui.bg(this@MainActivity, Ui.SURFACE, 16, 0, 1, ACCENT)
+            visibility = View.GONE
+        }
+        val inputLabel = TextView(this).apply {
+            setTextColor(ACCENT)
+            setTextSize(14f)
+            setPadding(0, 0, 0, dp(8))
+        }
+        inputCard.addView(inputLabel)
+        val inputField = field("在这里打字，电视上同步显示", autoIme = false)
+        inputCard.addView(inputField)
+        var applyingRemote = false
+        var lastTvText = ""
+        var sendJob: Job? = null
+        inputField.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: android.text.Editable?) {
+                if (applyingRemote) return
+                val text = s?.toString().orEmpty()
+                sendJob?.cancel()
+                sendJob = scope.launch {
+                    kotlinx.coroutines.delay(180)
+                    withContext(Dispatchers.IO) { SyncClient.input(prefs, text, false) }
+                }
+            }
+        })
+        val submitInput = {
+            sendJob?.cancel()
+            val text = inputField.text.toString()
+            scope.launch {
+                val err = withContext(Dispatchers.IO) { SyncClient.input(prefs, text, true) }
+                toast(err ?: "已在电视上确认")
+                if (err == null) {
+                    (getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager)
+                        ?.hideSoftInputFromWindow(inputField.windowToken, 0)
+                    inputField.clearFocus()
+                }
+            }
+            Unit
+        }
+        inputField.imeOptions = EditorInfo.IME_ACTION_DONE
+        inputField.setOnEditorActionListener { _, _, _ ->
+            submitInput()
+            true
+        }
+        val inputBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(10), 0, 0)
+        }
+        inputBar.addView(button("完成", primary = true) { submitInput() })
+        inputBar.addView(button("清空") { inputField.setText("") })
+        inputCard.addView(inputBar)
+        col.addView(inputCard, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(12) })
+
         col.addView(pad)
-        col.addView(hintText("电视上的 ZYTV 要在前台；看剧时：OK 暂停 / 播放，◀ ▶ 快退快进，▲ 快捷菜单，▼ 操作栏"))
+        col.addView(hintText("电视上的 ZYTV 要在前台；看剧时：OK 暂停 / 播放，◀ ▶ 快退快进，▲ 快捷菜单，▼ 操作栏；电视在输入时，上方会出现输入框"))
         col.addView(button("同步数据") { syncNow(silent = false) }, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)).apply { topMargin = dp(8) })
         setScreen(ScrollView(this).apply { addView(col) }, focusFirst = false)
 
+        // 每 1.5 秒问一次电视在干什么：在哪一页、有没有在输入。
+        // 用代号防止「离开遥控页又马上回来」时新旧两个轮询同时跑
+        val gen = ++remoteLoopGen
         scope.launch {
-            val st = withContext(Dispatchers.IO) { SyncClient.status(prefs) }
-            if (currentScreen != "remote") return@launch
-            status.text = when {
-                st == null -> "连不上电视：确认电视上 ZYTV 开着、两边在同一个路由器下"
-                st.optString("screen") == "player" -> "电视正在播放" + st.optString("title").let { if (it.isNotEmpty()) "：$it" else "" }
-                else -> "已连接「${prefs.pairName.ifEmpty { prefs.pairHost }}」"
+            var wasActive = false
+            while (currentScreen == "remote" && gen == remoteLoopGen) {
+                val st = withContext(Dispatchers.IO) { SyncClient.status(prefs) }
+                if (currentScreen != "remote" || gen != remoteLoopGen) break
+                status.text = when {
+                    st == null -> "连不上电视：确认电视上 ZYTV 开着、两边在同一个路由器下"
+                    st.optString("screen") == "player" -> "电视正在播放" + st.optString("title").let { if (it.isNotEmpty()) "：$it" else "" }
+                    else -> "已连接「${prefs.pairName.ifEmpty { prefs.pairHost }}」"
+                }
+                status.setTextColor(if (st == null) Ui.DANGER else Ui.TEXT_DIM)
+                val inp = st?.optJSONObject("input")
+                val active = inp?.optBoolean("active") == true
+                if (active) {
+                    val pwd = inp!!.optBoolean("password")
+                    inputLabel.text = "电视正在输入：" + inp.optString("label").ifEmpty { "文字" }
+                    val wantType = when {
+                        pwd -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                        inp.optBoolean("url") -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+                        else -> InputType.TYPE_CLASS_TEXT
+                    }
+                    // 只在类型真的变了时才改：每次都设会让手机输入法重启、光标乱跳
+                    if (inputField.inputType != wantType) inputField.inputType = wantType
+                    val tvText = inp.optString("text")
+                    // 电视那边内容变了（用遥控器打的），且手机没在打字：同步过来
+                    if (!wasActive || (!inputField.hasFocus() && tvText != lastTvText)) {
+                        applyingRemote = true
+                        inputField.setText(tvText)
+                        inputField.setSelection(tvText.length)
+                        applyingRemote = false
+                    }
+                    lastTvText = tvText
+                    if (inputCard.visibility != View.VISIBLE) {
+                        inputCard.visibility = View.VISIBLE
+                        inputField.requestFocus()
+                        inputField.postDelayed({
+                            (getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager)
+                                ?.showSoftInput(inputField, InputMethodManager.SHOW_IMPLICIT)
+                        }, 150)
+                    }
+                } else if (inputCard.visibility == View.VISIBLE) {
+                    inputCard.visibility = View.GONE
+                    (getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager)
+                        ?.hideSoftInputFromWindow(inputField.windowToken, 0)
+                }
+                wasActive = active
+                kotlinx.coroutines.delay(1_500)
             }
-            status.setTextColor(if (st == null) Ui.DANGER else Ui.TEXT_DIM)
         }
     }
 
@@ -4854,6 +5062,7 @@ class MainActivity : Activity() {
         override fun state(): org.json.JSONObject = onMain {
             val o = org.json.JSONObject().put("ok", true).put("screen", currentScreen)
             o.put("query", lastQuery)
+            o.put("input", inputJson())
             o.put("server", org.json.JSONObject()
                 .put("url", prefs.serverUrl)
                 .put("needed", prefs.serverUrl.isEmpty() || currentScreen == "serversettings"))
@@ -4967,6 +5176,9 @@ class MainActivity : Activity() {
             }
         }
 
+        override fun input(text: String, done: Boolean): org.json.JSONObject =
+            onMain { applyRemoteInput(text, done) } ?: fail("电视界面没有响应")
+
         override fun draft(text: String) {
             onMain(1_000L) {
                 searchDraft = text
@@ -5017,6 +5229,7 @@ class MainActivity : Activity() {
                 .put("ok", true)
                 .put("screen", if (foreground) currentScreen else "player")
                 .put("title", openItem?.name.orEmpty())
+                .put("input", inputJson())
         } ?: fail("电视界面没有响应")
     }
 

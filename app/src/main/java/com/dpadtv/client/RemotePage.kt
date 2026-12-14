@@ -85,6 +85,12 @@ h3{font-size:13px;font-weight:600;color:#6e6e78;margin:18px 0 8px;letter-spacing
 .tabs button.on{color:#ff8a3d}
 .toast{position:fixed;left:50%;bottom:calc(92px + env(safe-area-inset-bottom));transform:translateX(-50%);background:rgba(36,36,43,.96);color:#f5f5f7;padding:10px 18px;border-radius:999px;font-size:14px;opacity:0;transition:opacity .2s;pointer-events:none;z-index:9;max-width:86vw;text-align:center}
 .toast.on{opacity:1}
+.tvin{display:none;margin:10px 0 0;background:#1d1410;border:1px solid #ff8a3d;border-radius:14px;padding:12px}
+.tvin.on{display:block}
+.tvin .lb{font-size:13px;color:#ff8a3d;margin-bottom:8px}
+.tvin .rw{display:flex;gap:8px}
+.tvin input{flex:1;min-width:0;height:46px;border-radius:12px;border:1px solid #2e2e37;background:#0f0f13;color:#f5f5f7;padding:0 14px;font-size:17px;outline:none}
+.tvin input:focus{border-color:#ff8a3d}
 .srv{background:#17171c;border:1px solid #2e2e37;border-radius:16px;padding:16px;margin:8px 0 6px}
 .srv h4{margin:0 0 4px;font-size:17px}
 .srv p{margin:0 0 12px;color:#a1a1aa;font-size:13px}
@@ -97,6 +103,13 @@ h3{font-size:13px;font-weight:600;color:#6e6e78;margin:18px 0 8px;letter-spacing
 <body>
 <div class="top">
   <div class="brand"><div class="logo">Z</div><span>ZY<span class="tv">TV</span></span><span id="st" class="status">连接中…</span></div>
+  <div class="tvin" id="tvin">
+    <div class="lb" id="tvinl">电视正在输入</div>
+    <form class="rw" id="tvinf">
+      <input id="tvint" autocomplete="off" autocapitalize="off" autocorrect="off" enterkeyhint="done">
+      <button class="btn" type="submit">完成</button>
+    </form>
+  </div>
   <form class="sbox" id="sf">
     <input id="kw" type="search" placeholder="输入片名，电视同步显示" autocomplete="off" enterkeyhint="search">
     <button class="btn" type="submit">搜索</button>
@@ -287,6 +300,46 @@ Array.prototype.forEach.call(document.querySelectorAll('[data-k]'), function(b){
 ['gesturestart', 'gesturechange', 'gestureend'].forEach(function(t){
   document.addEventListener(t, function(e){ e.preventDefault() }, {passive: false});
 });
+// 电视在输入状态（自带键盘开着 / 焦点在输入框）：顶部出现「接管输入」框，
+// 打字实时写进电视的输入框，「完成」= 电视上按确认 / 搜索。每 1.5 秒问一次电视状态
+var tvinActive = false, tvinLast = '', tvinTimer = null, tvinSending = false;
+function pollInput(){
+  if (document.hidden) return;
+  var body = new URLSearchParams(); body.set('t', T);
+  fetch('/api/status', {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: body.toString()})
+    .then(function(r){ return r.json() }).then(function(j){
+      setOnline(true);
+      var inp = j.input || {}, box = el('tvin'), f = el('tvint');
+      if (inp.active) {
+        el('tvinl').textContent = '电视正在输入：' + (inp.label || '文字');
+        var type = inp.password ? 'password' : (inp.url ? 'url' : 'text');
+        if (f.type != type) f.type = type;
+        // 电视那边内容变了（用遥控器打的），且手机没在打字：同步过来
+        if (!tvinActive || (document.activeElement !== f && inp.text !== tvinLast)) f.value = inp.text || '';
+        tvinLast = inp.text || '';
+        if (!tvinActive) { box.classList.add('on'); f.focus() }
+      } else if (tvinActive) {
+        box.classList.remove('on'); f.blur();
+      }
+      tvinActive = !!inp.active;
+    }).catch(function(){ setOnline(false) });
+}
+el('tvint').addEventListener('input', function(){
+  clearTimeout(tvinTimer);
+  var v = el('tvint').value;
+  tvinTimer = setTimeout(function(){ api('/api/input', {text: v, done: '0'}).catch(function(){}) }, 150);
+});
+el('tvinf').addEventListener('submit', function(e){
+  e.preventDefault(); clearTimeout(tvinTimer);
+  if (tvinSending) return; tvinSending = true;
+  api('/api/input', {text: el('tvint').value, done: '1'}).then(function(j){
+    tvinSending = false;
+    if (j.ok) { toast('已在电视上确认'); el('tvint').blur(); setTimeout(pollInput, 300) }
+  }).catch(function(){ tvinSending = false });
+});
+setInterval(pollInput, 1500);
+pollInput();
+
 // 电视换页（比如进了服务器设置）时，手机这边跟着出现对应的表单
 setInterval(function(){ if (!document.hidden && curTab == 'search' && !inDetail) refreshState().catch(function(){}) }, 4000);
 api('/api/state').then(function(st){

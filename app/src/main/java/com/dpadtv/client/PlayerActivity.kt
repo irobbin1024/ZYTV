@@ -124,6 +124,12 @@ class PlayerActivity : Activity() {
     private var hasHongguo = false
     /** 手机上：触摸操作（单击呼出 / 收起控制条，双击左右快退快进、中间暂停），画面跟随旋转 */
     private var isPhone = false
+
+    /* ---- 手机横竖屏 ---- */
+    /** 手动切换后锁定的方向：0 = 跟随传感器，1 = 锁横屏，2 = 锁竖屏 */
+    private var forcedOrientation = 0
+    private var orientationListener: android.view.OrientationEventListener? = null
+    private var rotateActionBtn: TextView? = null
     private var danmaku: DanmakuLayer? = null
     private var danmakuActionBtn: TextView? = null
 
@@ -234,9 +240,10 @@ class PlayerActivity : Activity() {
         val uiMode = (getSystemService(UI_MODE_SERVICE) as? android.app.UiModeManager)?.currentModeType
         isPhone = uiMode != android.content.res.Configuration.UI_MODE_TYPE_TELEVISION &&
             !packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK)
-        // 电视固定横屏；手机跟着手机方向转（短剧是竖屏视频，竖着看最合适）
+        // 电视固定横屏；手机跟着手机的实际方向转 —— 用 FULL_SENSOR：就算手机开了「方向锁定」，
+        // 横过来也会自动横屏（短剧是竖屏视频，竖着拿就竖屏看）。操作栏里还有「横屏 / 竖屏」手动切换
         requestedOrientation = if (isPhone) {
-            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_USER
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
         } else {
             android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
         }
@@ -391,6 +398,13 @@ class PlayerActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         if (isPhone) {
+            // 横竖屏切换放在最前面：手机上最常用
+            val rotateBtn = actionButton(rotateLabel()) {
+                toggleOrientation()
+                showActions()
+            }
+            rotateActionBtn = rotateBtn
+            actionBar.addView(rotateBtn)
             // 手机没有遥控器的 OK / 返回键：操作栏最前面放「暂停 / 播放」和「退出」
             actionBar.addView(actionButton("⏯ 播放/暂停") {
                 player?.let { if (it.isPlaying) it.pause() else it.play() }
@@ -1896,7 +1910,47 @@ class PlayerActivity : Activity() {
         player?.pause()
     }
 
+    private fun isLandscapeNow(): Boolean =
+        resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+
+    private fun rotateLabel(): String = if (isLandscapeNow()) "⤓ 竖屏" else "⤢ 横屏"
+
+    /**
+     * 点「横屏 / 竖屏」：先强制转过去；等手机真的被转到那个方向后，再交还给传感器 ——
+     * 这样之后转手机依然会自动横竖切换（和视频 App 的全屏按钮一样的手感）。
+     */
+    private fun toggleOrientation() {
+        val toLandscape = !isLandscapeNow()
+        forcedOrientation = if (toLandscape) 1 else 2
+        requestedOrientation = if (toLandscape) {
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
+        if (orientationListener == null) {
+            orientationListener = object : android.view.OrientationEventListener(this) {
+                override fun onOrientationChanged(deg: Int) {
+                    if (deg == android.view.OrientationEventListener.ORIENTATION_UNKNOWN || forcedOrientation == 0) return
+                    val physLandscape = deg in 60..120 || deg in 240..300
+                    val physPortrait = deg <= 25 || deg >= 335 || deg in 155..205
+                    if ((forcedOrientation == 1 && physLandscape) || (forcedOrientation == 2 && physPortrait)) {
+                        forcedOrientation = 0
+                        requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+                    }
+                }
+            }.also { if (it.canDetectOrientation()) it.enable() }
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        rotateActionBtn?.text = rotateLabel()
+        hideSystemUi()
+    }
+
     override fun onDestroy() {
+        orientationListener?.disable()
+        orientationListener = null
         handler.removeCallbacks(saveTick)
         handler.removeCallbacks(uiTick)
         handler.removeCallbacks(hideUi)

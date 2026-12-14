@@ -48,6 +48,8 @@ class RemoteServer(
         fun sync(body: String): JSONObject
         /** 手机端「遥控器」页顶部显示的电视当前状态（在哪一页 / 正在播什么） */
         fun remoteStatus(): JSONObject
+        /** 手机接管电视当前的输入框：text 整段替换；done = 按「完成 / 搜索」 */
+        fun input(text: String, done: Boolean): JSONObject
     }
 
     private var serverSocket: ServerSocket? = null
@@ -173,6 +175,7 @@ class RemoteServer(
                     }
                     "/api/sync" -> sendJson(out, handler.sync(req.body))
                     "/api/status" -> sendJson(out, handler.remoteStatus())
+                    "/api/input" -> sendJson(out, handler.input(req.params["text"].orEmpty(), req.params["done"] == "1"))
                     "/api/key" -> {
                         handler.key(req.params["k"].orEmpty())
                         sendJson(out, JSONObject().put("ok", true))

@@ -293,6 +293,37 @@ class Api(baseUrl: String) {
         }
     }
 
+    /**
+     * 豆瓣搜索联想（电视自带键盘用）：支持中文、全拼和首字母，「kb」能联想出「狂飙」。
+     * 先由电视直连豆瓣；连不上（个别网络屏蔽）再走服务端 /api/proxy。只取影视条目的片名，最多 8 个。
+     */
+    fun suggestTitles(q: String): List<String> {
+        val url = "https://movie.douban.com/j/subject_suggest?q=" + enc(q)
+        val text = try {
+            val conn = URL(url).openConnection() as HttpURLConnection
+            try {
+                conn.connectTimeout = 4000
+                conn.readTimeout = 6000
+                conn.setRequestProperty("User-Agent",
+                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36")
+                conn.setRequestProperty("Referer", "https://movie.douban.com/")
+                if (conn.responseCode !in 200..299) throw HttpError(conn.responseCode, "")
+                conn.inputStream.bufferedReader().use { it.readText() }
+            } finally {
+                conn.disconnect()
+            }
+        } catch (e: Exception) {
+            readBody(open("/api/proxy?url=" + enc(url)))
+        }
+        val arr = JSONArray(text)
+        return (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            val type = o.optString("type", "movie")
+            if (type != "movie" && type != "tv" && type.isNotEmpty()) return@mapNotNull null
+            o.optString("title", "").trim().takeIf { it.isNotEmpty() }
+        }.distinct().take(8)
+    }
+
     /** 图片走站点代理：豆瓣封面有防盗链，直连 403；顺带复用会话 Cookie。 */
     /* ------------------------------------------------------------ 浏览片源 */
 

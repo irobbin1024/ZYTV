@@ -89,6 +89,32 @@ object SyncClient {
         }
     }
 
+    /**
+     * 接管电视当前的输入框（阻塞，放 IO 线程调）：text 整段替换，done = 在电视上按「完成 / 搜索」。
+     * 返回错误说明；成功返回 null。
+     */
+    fun input(prefs: Prefs, text: String, done: Boolean): String? {
+        if (!prefs.isPaired) return "还没有配对电视"
+        return try {
+            val conn = URL(base(prefs) + "/api/input?" + tokenParam(prefs) +
+                "&text=" + URLEncoder.encode(text, "UTF-8") + "&done=" + (if (done) "1" else "0"))
+                .openConnection() as HttpURLConnection
+            try {
+                conn.connectTimeout = 3_000
+                conn.readTimeout = 8_000
+                val code = conn.responseCode
+                val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                    ?.bufferedReader()?.use { it.readText() }.orEmpty()
+                val o = runCatching { JSONObject(body) }.getOrNull()
+                if (o?.optBoolean("ok") == true) null else (o?.optString("error")?.ifEmpty { null } ?: "电视返回 HTTP $code")
+            } finally {
+                conn.disconnect()
+            }
+        } catch (e: Exception) {
+            "连不上电视"
+        }
+    }
+
     /** 电视当前在哪一页（阻塞）；连不上返回 null */
     fun status(prefs: Prefs): JSONObject? {
         if (!prefs.isPaired) return null
