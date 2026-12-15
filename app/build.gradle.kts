@@ -99,6 +99,8 @@ dependencies {
     // 原生播放：ExoPlayer 对 HLS 的容错远好于 MediaPlayer，H.265 取决于 SoC 硬解
     implementation("androidx.media3:media3-exoplayer:1.9.4")
     implementation("androidx.media3:media3-exoplayer-hls:1.9.4")
+    // 哔哩哔哩：音视频分离的 DASH（Bili.kt 现场生成清单）
+    implementation("androidx.media3:media3-exoplayer-dash:1.9.4")
     implementation("androidx.media3:media3-ui:1.9.4")
     // 二维码生成 + 手机端扫码解码（纯 Java，仅 core，不含 Android 集成包）
     implementation("com.google.zxing:core:3.5.3")

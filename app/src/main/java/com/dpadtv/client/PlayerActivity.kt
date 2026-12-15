@@ -786,6 +786,8 @@ class PlayerActivity : Activity() {
                         // 红果分集出错：丢掉这一集的片源缓存，用户按「刷新」或重进时重新解析
                         Hongguo.parseEpisodeUrl(currentUrl())?.let { HongguoPlayback.evict(it.second) }
                         Quark.parseFid(currentUrl())?.let { Quark.evict(it) }
+                        // B 站：播放地址可能过期了，下次重新取
+                        if (Bili.isBili(currentUrl())) Bili.evict(currentUrl())
                         showPlaybackError(error)
                     }
 
@@ -799,9 +801,15 @@ class PlayerActivity : Activity() {
                                 .firstOrNull { it is QuarkApi.QuarkException || (it is java.io.IOException && it.message?.contains("夸克") == true) }
                                 ?.message
                         } else null
+                        val biliMsg = if (Bili.isBili(currentUrl())) {
+                            generateSequence<Throwable>(error) { it.cause }.take(10)
+                                .firstOrNull { it is Bili.BiliException || it is java.net.UnknownHostException || it is java.net.SocketTimeoutException }
+                                ?.let { Bili.readableFailure(it, "取播放地址") }
+                        } else null
                         val msg = when {
                             hongguoMsg != null -> hongguoMsg
                             quarkMsg != null -> quarkMsg
+                            biliMsg != null -> biliMsg
                             error.errorCodeName.contains("DECODER", true) ->
                                 "解码失败：这个片源可能是 H.265 / 不支持的编码"
                             // 直播重试 8 次都连不上，基本就是台挂了/被地区限制，别甩错误码给用户。
@@ -1411,6 +1419,8 @@ class PlayerActivity : Activity() {
         if (isLive) builder.setMimeType(androidx.media3.common.MimeTypes.APPLICATION_M3U8)
         // 红果分集是（解密后的）MP4，伪地址没有扩展名，显式声明格式
         if (Hongguo.isHongguo(url)) builder.setMimeType(androidx.media3.common.MimeTypes.VIDEO_MP4)
+        // B 站分 P：数据源现场生成 DASH 清单（音视频分离、多清晰度自动切换）
+        if (Bili.isBili(url)) builder.setMimeType(androidx.media3.common.MimeTypes.APPLICATION_MPD)
         return builder.build()
     }
 

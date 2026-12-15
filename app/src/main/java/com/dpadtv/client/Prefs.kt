@@ -1000,7 +1000,7 @@ class Prefs(ctx: Context) {
 
 object HomeBar {
     // 「片源管理」不在首页顶栏：在 设置 → 内容 → 片源管理，以及「片源」浏览页里的「管理片源」按钮
-    val DEFAULT = listOf("movie", "tv", "anime", "show", "hongguo", "quark", "search", "browse", "live", "history", "setup")
+    val DEFAULT = listOf("movie", "tv", "anime", "show", "hongguo", "quark", "bili", "search", "browse", "live", "history", "setup")
 
     /**
      * 把存下来的顺序和默认顺序合并。
@@ -1026,6 +1026,7 @@ object HomeBar {
         "show" -> "综艺"
         "hongguo" -> "红果短剧"
         "quark" -> "夸克网盘"
+        "bili" -> "哔哩哔哩"
         "search" -> "搜索"
         "browse" -> "片源"
         "live" -> "直播"

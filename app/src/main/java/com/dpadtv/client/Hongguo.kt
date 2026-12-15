@@ -714,6 +714,26 @@ class HongguoDataSource(private val fallback: DataSource.Factory) : DataSource {
                 }
             }
             throw IOException("夸克播放地址失效")
+        } else if (uri.scheme == Bili.SCHEME) {
+            // B 站分 P：取播放地址，现场生成一份 DASH 清单交给 DashMediaSource
+            val mpd = try {
+                Bili.manifest(uri.toString())
+            } catch (e: IOException) {
+                throw e
+            } catch (e: Exception) {
+                throw IOException(Bili.readableFailure(e, "取播放地址"), e)
+            }
+            source = androidx.media3.datasource.ByteArrayDataSource(mpd)
+        } else if (Bili.isCdn(uri)) {
+            // 清单里的音视频分片：换回真实地址，带 B 站要求的 Referer / UA
+            source = DefaultHttpDataSource.Factory()
+                .setUserAgent(Bili.UA)
+                .setConnectTimeoutMs(15_000)
+                .setReadTimeoutMs(20_000)
+                .setAllowCrossProtocolRedirects(true)
+                .setDefaultRequestProperties(Bili.headers())
+                .createDataSource()
+            spec = dataSpec.buildUpon().setUri(Bili.realCdnUrl(uri)).build()
         } else {
             source = fallback.createDataSource()
         }
