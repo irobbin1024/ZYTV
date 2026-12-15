@@ -239,6 +239,7 @@ class MainActivity : Activity() {
         // 红果短剧的上游核心：只做本地初始化（读配置、生成本机设备号），不发网络请求
         hongguoReady = runCatching { Hongguo.init(this) }.isSuccess
         Quark.init(this)
+        Bili.init(this)
         maybeCheckUpdate()
 
         // 电视横屏不变；手机竖屏用（清单里不再写死横屏）
@@ -4123,6 +4124,10 @@ class MainActivity : Activity() {
     private var blColumns = 4
     private var blCardW = 200
     private var blStatus: TextView? = null
+    private var blLoginJob: Job? = null
+    /** 本次启动是否已经核对过 B 站登录态（过期了要提示重新扫码） */
+    private var blUserChecked = false
+    private var blFavLoading = false
 
     /**
      * 哔哩哔哩页：和红果短剧页同一套布局。左栏（手机是顶部一行）页签：推荐 / 热门 / 排行榜 / 各分区排行 / 搜索；
@@ -4184,33 +4189,39 @@ class MainActivity : Activity() {
             setPadding(dp(if (phone) 8 else 16), dp(if (phone) 0 else 12), dp(4), dp(4))
             gravity = Gravity.CENTER_VERTICAL
         }
-        val groups = Bili.CATEGORIES.groupBy { it.group }
+        val groups = Bili.tabs().groupBy { it.group }
+        val accountLabel = if (Bili.loggedIn) "👤 " + Bili.userName.ifEmpty { "我的账号" } else "登录 B 站"
         if (phone) {
-            // 手机：两行横向滑动 —— 第一行精选 + 搜索，第二行分区
+            // 手机：两行横向滑动 —— 第一行 账号 + 精选 + 搜索 + 我的，第二行 收藏 / 直播 / 分区
             val row1 = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
-            groups["精选"].orEmpty().forEach { c ->
-                row1.addView(tabView(c.id, c.name), LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)).apply { leftMargin = dp(2) })
-            }
-            row1.addView(tabView("search", "搜索"), LinearLayout.LayoutParams(
+            fun add1(id: String, label: String) = row1.addView(tabView(id, label), LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)).apply { leftMargin = dp(2) })
+            add1("account", accountLabel)
+            groups["精选"].orEmpty().forEach { c -> add1(c.id, c.name) }
+            add1("search", "搜索")
+            groups["我的"].orEmpty().forEach { c -> add1(c.id, c.name) }
             val row2 = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
-            row2.addView(groupLabel("分区"))
-            groups["分区"].orEmpty().forEach { c ->
-                row2.addView(tabView(c.id, c.name), LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)).apply { leftMargin = dp(2) })
+            for (g in listOf("收藏", "直播", "分区")) {
+                val cats = groups[g].orEmpty()
+                if (cats.isEmpty()) continue
+                row2.addView(groupLabel(g))
+                cats.forEach { c ->
+                    row2.addView(tabView(c.id, c.name), LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)).apply { leftMargin = dp(2) })
+                }
             }
             left.addView(hScroll(row1))
             left.addView(hScroll(row2))
             rowRoot.addView(left)
         } else {
             val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            list.addView(tabView("account", accountLabel), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)))
             list.addView(tabView("search", "搜索"), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)))
             for ((g, cats) in groups) {
                 list.addView(groupLabel(g))
@@ -4223,6 +4234,20 @@ class MainActivity : Activity() {
                 addView(list)
             }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
             rowRoot.addView(left, LinearLayout.LayoutParams(dp(170), ViewGroup.LayoutParams.MATCH_PARENT))
+        }
+
+        // 登录了但还没核对过（凭证可能过期）/ 收藏夹还没加载：后台补上，完成后重建页面
+        checkBiliAccount()
+
+        if (blTab == "account") {
+            rowRoot.addView(biliAccountPanel(), if (phone) {
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            } else {
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+            })
+            setScreen(rowRoot, focusFirst = false)
+            activeRow?.requestFocus()
+            return
         }
 
         val right = LinearLayout(this).apply {
@@ -4351,14 +4376,26 @@ class MainActivity : Activity() {
         val st = blStatus ?: return
         val label = when (blTab) {
             "search" -> if (blQuery.isBlank()) "搜索" else "搜索「$blQuery」"
-            else -> Bili.category(blTab)?.let { c -> if (c.group == "分区") "${c.name}区排行" else c.name } ?: "视频"
+            else -> Bili.category(blTab)?.let { c ->
+                when (c.group) {
+                    "分区" -> "${c.name}区排行"
+                    "直播" -> if (c.id.startsWith("la")) "${c.name}直播" else c.name
+                    "收藏" -> "收藏夹 · ${c.name}"
+                    else -> c.name
+                }
+            } ?: "视频"
         }
+        val isLiveTab = blTab == "live" || blTab == "livefollow" || blTab.startsWith("la")
         st.text = when {
             blTab == "search" && blQuery.isBlank() -> "输入关键词后按「搜索」"
             blError.isNotEmpty() && blItems.isEmpty() -> "加载失败：$blError（按左栏页签重试）"
             blLoading && blItems.isEmpty() -> "正在加载$label…"
-            blItems.isEmpty() -> if (blTab == "search") "没有搜到相关视频" else "暂时没有内容"
-            else -> "$label  ·  ${blItems.size} 个视频  ·  长按看详情 / 选 P" + when {
+            blItems.isEmpty() -> when {
+                blTab == "search" -> "没有搜到相关视频"
+                blTab == "livefollow" -> "关注的主播现在都没在直播"
+                else -> "暂时没有内容"
+            }
+            else -> "$label  ·  " + (if (isLiveTab) "${blItems.size} 个直播间  ·  播放时左右键换台" else "${blItems.size} 个视频  ·  长按看详情 / 选 P") + when {
                 blLoading -> "  ·  加载中…"
                 !blHasMore -> "  ·  到底了"
                 else -> ""
@@ -4368,6 +4405,7 @@ class MainActivity : Activity() {
     }
 
     private fun loadBili(more: Boolean) {
+        if (blTab == "account") return
         if (blTab == "search" && blQuery.isBlank()) return
         if (more && (blLoading || !blHasMore || blItems.isEmpty())) return
         if (!more) {
@@ -4444,13 +4482,15 @@ class MainActivity : Activity() {
                 },
                 onClick = {
                     blSelection = index
-                    playBili(v)
+                    if (v.live > 0) playBiliLive(index) else playBili(v)
                 },
             )
-            card.setOnLongClickListener {
-                blSelection = index
-                openDetail(Bili.toSearchItem(v), from = "bili")
-                true
+            if (v.live == 0L) {
+                card.setOnLongClickListener {
+                    blSelection = index
+                    openDetail(Bili.toSearchItem(v), from = "bili")
+                    true
+                }
             }
             row.addView(card)
             blCards.add(card)
@@ -4480,6 +4520,186 @@ class MainActivity : Activity() {
                 throw e
             } catch (e: Exception) {
                 toast(Bili.readableFailure(e, "打开视频"))
+            }
+        }
+    }
+
+    /** 直播：把这一页的直播间整组交给播放器（左右键 / 上一下一频道换台），地址在播放器里现场取 */
+    private fun playBiliLive(index: Int) {
+        val rooms = blItems.filter { it.live > 0 }
+        val target = blItems.getOrNull(index) ?: return
+        val idx = rooms.indexOfFirst { it.live == target.live }.coerceAtLeast(0)
+        if (rooms.isEmpty()) return
+        playFromList(
+            urls = rooms.map { Bili.liveUrl(it.live) },
+            index = idx,
+            title = target.title,
+            cover = target.cover,
+            isLive = true,
+            itemTitles = rooms.map { r -> if (r.author.isNotEmpty()) "${r.author} · ${r.title}" else r.title },
+        )
+    }
+
+    /** 登录态核对（每次启动一次）+ 收藏夹加载；有变化就重建 B 站页 */
+    private fun checkBiliAccount() {
+        if (!Bili.loggedIn) return
+        if (!blUserChecked) {
+            blUserChecked = true
+            scope.launch {
+                val ok = withContext(Dispatchers.IO) { runCatching { Bili.refreshUser() }.getOrDefault(true) }
+                if (!ok) {
+                    toast("B 站登录已过期，请重新扫码登录")
+                    if (currentScreen == "bili") {
+                        if (Bili.category(blTab) == null && blTab != "search") blTab = "account"
+                        showBili()
+                    }
+                }
+            }
+        }
+        if (Bili.favFolders == null && !blFavLoading) {
+            blFavLoading = true
+            scope.launch {
+                val got = withContext(Dispatchers.IO) { runCatching { Bili.loadFavFolders() }.getOrNull() }
+                blFavLoading = false
+                if (!got.isNullOrEmpty() && currentScreen == "bili" && blTab != "search") showBili()
+            }
+        }
+    }
+
+    /** 账号页签：未登录显示扫码二维码；已登录显示账号信息和「退出登录」 */
+    private fun biliAccountPanel(): View {
+        val phone = isPhone
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(if (phone) 4 else 36), dp(if (phone) 16 else 8), dp(8), dp(8))
+        }
+        fun line(text: String, size: Float, color: Int, bold: Boolean = false) = TextView(this).apply {
+            this.text = text
+            setTextSize(size)
+            setTextColor(color)
+            if (bold) setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, dp(4), 0, dp(4))
+        }
+        if (Bili.loggedIn) {
+            blLoginJob?.cancel()
+            panel.addView(line(Bili.userName.ifEmpty { "已登录" }, 26f, TEXT_COLOR, bold = true))
+            val meta = listOf(
+                if (Bili.userMid > 0) "UID ${Bili.userMid}" else "",
+                Bili.vipLabel,
+            ).filter { it.isNotEmpty() }.joinToString("  ·  ")
+            if (meta.isNotEmpty()) panel.addView(line(meta, 15f, Ui.ACCENT))
+            panel.addView(line(
+                "已登录哔哩哔哩：推荐按你的账号个性化，清晰度按账号权限（大会员可到 4K），" +
+                    "看过的进度会同步回 B 站，手机上能接着看。左边多了「关注动态 / 历史记录 / 稍后再看 / 收藏夹 / 关注的直播」。",
+                15f, Ui.TEXT_DIM,
+            ).apply { setPadding(0, dp(12), 0, dp(20)) })
+            val btn = button("退出登录") {
+                AlertDialog.Builder(this)
+                    .setTitle("退出 B 站登录？")
+                    .setMessage("退出后回到游客模式（一般最高 1080P），本机「最近播放」不受影响。")
+                    .setPositiveButton("退出") { _, _ ->
+                        scope.launch {
+                            withContext(Dispatchers.IO) { runCatching { Bili.logout() } }
+                            blUserChecked = false
+                            blItems.clear()
+                            toast("已退出 B 站登录")
+                            if (currentScreen == "bili") showBili()
+                        }
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+            }
+            panel.addView(btn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(52)))
+            return panel
+        }
+
+        panel.addView(line("扫码登录哔哩哔哩", 24f, TEXT_COLOR, bold = true))
+        val body = LinearLayout(this).apply {
+            orientation = if (phone) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+            gravity = if (phone) Gravity.CENTER_HORIZONTAL else Gravity.CENTER_VERTICAL
+            setPadding(0, dp(12), 0, 0)
+        }
+        val qrSize = dp(if (phone) 200 else 240)
+        val qrBox = FrameLayout(this).apply {
+            background = Ui.bg(this@MainActivity, 0xFFFFFFFF.toInt(), Ui.R_CARD)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+        }
+        val qrImg = ImageView(this)
+        qrBox.addView(qrImg, FrameLayout.LayoutParams(qrSize, qrSize))
+        body.addView(qrBox)
+        val side = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(if (phone) 0 else 28), dp(if (phone) 14 else 0), 0, 0)
+        }
+        val state = line("正在获取二维码…", 17f, TEXT_COLOR, bold = true)
+        side.addView(state)
+        side.addView(line(
+            "1. 打开手机上的哔哩哔哩 App\n2. 点右上角「扫一扫」扫左边的二维码\n3. 在手机上点「确认登录」" +
+                if (phone) "\n\n（手机上登录：用另一台手机扫这个码，或者在电视上登录后用「设置 → 同步」带过来）" else "",
+            15f, Ui.TEXT_DIM,
+        ))
+        side.addView(line("登录后：个性化推荐、按账号清晰度播放、进度同步回 B 站、关注动态、收藏夹、关注的直播。凭证只存在本机。", 13f, Ui.TEXT_FAINT)
+            .apply { setPadding(0, dp(10), 0, dp(14)) })
+        val refresh = button("刷新二维码") { startBiliLogin(qrImg, state, qrSize) }
+        side.addView(refresh, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)))
+        body.addView(side, LinearLayout.LayoutParams(
+            if (phone) ViewGroup.LayoutParams.MATCH_PARENT else 0, ViewGroup.LayoutParams.WRAP_CONTENT,
+            if (phone) 0f else 1f,
+        ))
+        panel.addView(body)
+        startBiliLogin(qrImg, state, qrSize)
+        return ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            addView(panel)
+        }
+    }
+
+    /** 取二维码并每 2 秒问一次扫码状态；离开账号页签就停 */
+    private fun startBiliLogin(qrImg: ImageView, state: TextView, qrSize: Int) {
+        blLoginJob?.cancel()
+        blLoginJob = scope.launch {
+            try {
+                state.text = "正在获取二维码…"
+                state.setTextColor(TEXT_COLOR)
+                val qr = withContext(Dispatchers.IO) { Bili.loginQr() }
+                val bmp = withContext(Dispatchers.Default) { qrBitmap(qr.url, qrSize) }
+                qrImg.setImageBitmap(bmp)
+                qrImg.alpha = 1f
+                state.text = "等待扫码…"
+                while (currentScreen == "bili" && blTab == "account") {
+                    kotlinx.coroutines.delay(2_000L)
+                    if (currentScreen != "bili" || blTab != "account") break
+                    val code = withContext(Dispatchers.IO) { runCatching { Bili.pollLogin(qr.key) }.getOrDefault(-1) }
+                    when (code) {
+                        0 -> {
+                            toast("B 站登录成功" + Bili.userName.let { if (it.isNotEmpty()) "：$it" else "" })
+                            blUserChecked = true
+                            blTab = "rcmd"
+                            blItems.clear()
+                            blNext = 0
+                            blHasMore = true
+                            blError = ""
+                            blSelection = 0
+                            showBili()
+                            return@launch
+                        }
+                        Bili.QR_SCANNED -> {
+                            state.text = "已扫码，请在手机上点「确认登录」"
+                            state.setTextColor(Ui.ACCENT)
+                        }
+                        Bili.QR_EXPIRED -> {
+                            state.text = "二维码已过期，按「刷新二维码」重新获取"
+                            state.setTextColor(Ui.DANGER)
+                            qrImg.alpha = 0.25f
+                            return@launch
+                        }
+                    }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                state.text = Bili.readableFailure(e, "获取二维码")
+                state.setTextColor(Ui.DANGER)
             }
         }
     }
@@ -6352,7 +6572,8 @@ class MainActivity : Activity() {
     ) {
         if (urls.isEmpty()) return
         // 直播统一走服务端代理：地方台直连经常被地区限制或断流，网页版就是靠代理播的
-        val finalUrls = if (isLive) urls.map { api.proxyUrl(it) } else urls
+        // B 站直播间（bililive://）不走代理：播放器现场取地址
+        val finalUrls = if (isLive) urls.map { if (Bili.isLive(it)) it else api.proxyUrl(it) } else urls
         startActivity(Intent(this, PlayerActivity::class.java).apply {
             putStringArrayListExtra(PlayerActivity.EXTRA_URLS, ArrayList(finalUrls))
             if (isLive) putExtra(PlayerActivity.EXTRA_COOKIE, api.sessionCookie)

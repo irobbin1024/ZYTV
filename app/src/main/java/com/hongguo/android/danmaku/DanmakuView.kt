@@ -65,14 +65,7 @@ internal class DanmakuView(
         var padTop: Float = 0f,
         var bitmapAttempted: Boolean = false,
     ) {
-        fun recycleBitmap() {
-            val bmp = bitmap
-            if (bmp != null) {
-                bitmap = null
-                if (!bmp.isRecycled) bmp.recycle()
-            }
-            bitmapAttempted = false
-        }
+        // 位图的回收交给视图的复用池（releaseBitmap），不在这里直接 recycle
     }
 
     private val active = ArrayList<Active>()
@@ -299,8 +292,48 @@ internal class DanmakuView(
         }
     }
 
+    /* ---- 位图复用池：弹幕多的时候每条都新建 / 回收位图，GC 会把播放卡住 ---- */
+
+    private val bitmapPool = ArrayList<Bitmap>()
+
+    /** 取一张至少 [w]×[h] 的透明位图：优先复用池里高度相同、宽度合适的 */
+    private fun obtainBitmap(w: Int, h: Int): Bitmap? {
+        for (i in bitmapPool.size - 1 downTo 0) {
+            val b = bitmapPool[i]
+            if (b.isRecycled) {
+                bitmapPool.removeAt(i)
+                continue
+            }
+            if (b.height == h && b.width >= w && b.width <= w + w / 2 + 64) {
+                bitmapPool.removeAt(i)
+                b.eraseColor(Color.TRANSPARENT)
+                return b
+            }
+        }
+        // 宽度按 64px 取整，复用命中率更高
+        val bw = ((w + 63) / 64) * 64
+        return try {
+            Bitmap.createBitmap(bw, h, Bitmap.Config.ARGB_8888)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun releaseBitmap(item: Active) {
+        val bmp = item.bitmap
+        item.bitmap = null
+        item.bitmapAttempted = false
+        if (bmp == null || bmp.isRecycled) return
+        if (bitmapPool.size < POOL_MAX) bitmapPool.add(bmp) else bmp.recycle()
+    }
+
+    private fun drainPool() {
+        for (b in bitmapPool) if (!b.isRecycled) b.recycle()
+        bitmapPool.clear()
+    }
+
     private fun buildItemBitmap(item: Active) {
-        item.recycleBitmap()
+        releaseBitmap(item)
         if (active.size > MAX_CACHED_BITMAPS) return
         val metrics = paint.fontMetrics
         val centerOffset = (metrics.ascent + metrics.descent) / 2f
@@ -314,11 +347,7 @@ internal class DanmakuView(
         val bmpWidth = ceil(item.width + pad * 2f).toInt()
         val bmpHeight = ceil(maxY - minY + pad * 2f).toInt()
         if (bmpWidth <= 0 || bmpHeight <= 0 || bmpWidth > MAX_BITMAP_WIDTH || bmpHeight > MAX_BITMAP_HEIGHT) return
-        val bmp = try {
-            Bitmap.createBitmap(bmpWidth, bmpHeight, Bitmap.Config.ARGB_8888)
-        } catch (_: Throwable) {
-            return
-        }
+        val bmp = obtainBitmap(bmpWidth, bmpHeight) ?: return
         val padLeft = pad
         val padTop = ceil(-minY + pad)
         configureStylePaints(255)
@@ -342,13 +371,13 @@ internal class DanmakuView(
         bitmapsBuiltThisFrame = 0
         for (i in 0 until active.size) {
             val item = active[i]
-            item.recycleBitmap()
+            releaseBitmap(item)
             buildItemBitmapWithinBudget(item)
         }
     }
 
     private fun clearActive() {
-        for (i in 0 until active.size) active[i].recycleBitmap()
+        for (i in 0 until active.size) releaseBitmap(active[i])
         active.clear()
     }
 
@@ -404,6 +433,7 @@ internal class DanmakuView(
         gapPx = newGapPx
         relayout()
 
+        if (sizeChanged || effectChanged) drainPool()
         when {
             sizeChanged -> reseat(currentRenderPos(), remeasure = true)
             effectChanged -> rebuildAllBitmaps()
@@ -421,11 +451,11 @@ internal class DanmakuView(
             val item = carried[i]
             val progress = (position - item.anchorMs) / currentCrossMs.toDouble()
             if (progress < 0.0 || progress >= 1.0) {
-                item.recycleBitmap()
+                releaseBitmap(item)
                 continue
             }
             val next = if (remeasure) {
-                item.recycleBitmap()
+                releaseBitmap(item)
                 val (runs, textWidth) = buildRuns(item.danmaku.text)
                 val badgeLayout = item.badge?.let(::badgeMetrics)
                 Active(
@@ -457,7 +487,7 @@ internal class DanmakuView(
                 active.add(item)
                 if (item.bitmap == null) buildItemBitmapWithinBudget(item)
             } else {
-                item.recycleBitmap()
+                releaseBitmap(item)
             }
         }
         lastEmit = position.toLong()
@@ -524,7 +554,7 @@ internal class DanmakuView(
         var removed = false
         for (i in active.size - 1 downTo 0) {
             if (blocked(active[i].text)) {
-                active[i].recycleBitmap()
+                releaseBitmap(active[i])
                 active.removeAt(i)
                 removed = true
             }
@@ -544,6 +574,7 @@ internal class DanmakuView(
         playingProvider = { true }
         speedProvider = { 1f }
         clearActive()
+        drainPool()
         lastEmit = -1L
         renderPosMs = 0.0
         renderPosInitialized = false
@@ -556,6 +587,7 @@ internal class DanmakuView(
         removeCallbacks(frame)
         emojiPack.removeListener(emojiPackListener)
         clearActive()
+        drainPool()
         super.onDetachedFromWindow()
     }
 
@@ -663,9 +695,20 @@ internal class DanmakuView(
         if (lastEmit < 0L) lastEmit = emitPos
         if (emitPos > lastEmit) {
             val incoming = loader.between(lastEmit, emitPos)
-            for (i in 0 until incoming.size) emit(incoming[i], renderPosMs)
+            if (incoming.isNotEmpty()) {
+                // 弹幕密集时的关键：每帧先算一次各轨道「最右一条的右边缘」（O(屏上条数)），
+                // 新弹幕只看轨道有没有空位（O(轨道数)），没空位就直接丢，不再量字宽、不建对象；
+                // 每帧最多放 MAX_EMITS_PER_FRAME 条、同屏最多 MAX_ACTIVE 条，超出的就是「刷屏」，丢掉
+                computeTrackTails(renderPosMs)
+                var emitted = 0
+                for (i in 0 until incoming.size) {
+                    if (emitted >= MAX_EMITS_PER_FRAME || active.size >= MAX_ACTIVE) break
+                    if (emit(incoming[i], renderPosMs)) emitted++
+                    else if (!anyTrackFree()) break
+                }
+                dirty = true
+            }
             lastEmit = emitPos
-            if (incoming.isNotEmpty()) dirty = true
         }
 
         val nowElapsed = SystemClock.elapsedRealtime()
@@ -677,7 +720,7 @@ internal class DanmakuView(
         for (i in active.size - 1 downTo 0) {
             val item = active[i]
             if (x(item, renderPosMs) + item.width < 0f) {
-                item.recycleBitmap()
+                releaseBitmap(item)
                 active.removeAt(i)
                 dirty = true
             }
@@ -703,54 +746,70 @@ internal class DanmakuView(
         }
     }
 
-    private fun emit(comment: Danmaku, position: Double) {
-        if (pxPerMs <= 0f) return
-        if (blocked(comment.text)) return
+    /** 每条轨道上最右一条弹幕的右边缘（px）；没有弹幕的轨道是负无穷 */
+    private var trackTails = FloatArray(0)
+
+    private fun computeTrackTails(position: Double) {
+        if (trackTails.size != tracks) trackTails = FloatArray(tracks)
+        java.util.Arrays.fill(trackTails, Float.NEGATIVE_INFINITY)
+        for (i in 0 until active.size) {
+            val item = active[i]
+            if (item.track !in 0 until tracks) continue
+            val right = x(item, position) + item.width
+            if (right > trackTails[item.track]) trackTails[item.track] = right
+        }
+    }
+
+    private fun trackFree(track: Int): Boolean = trackTails[track] < width.toFloat() - gapPx
+
+    private fun anyTrackFree(): Boolean {
+        for (t in 0 until tracks) if (trackFree(t)) return true
+        return false
+    }
+
+    /** 放一条新弹幕；返回 false 表示没放上（被屏蔽 / 没有空轨道） */
+    private fun emit(comment: Danmaku, position: Double): Boolean {
+        if (pxPerMs <= 0f) return false
+        if (trackTails.size != tracks) computeTrackTails(position)
+        // 先找空轨道（不依赖新弹幕的宽度），找不到就不用量字了
+        var chosen = -1
+        for (offset in 0 until tracks) {
+            val track = (nextTrack + offset) % tracks
+            if (trackFree(track)) {
+                chosen = track
+                break
+            }
+        }
+        if (chosen < 0) return false
+        if (blocked(comment.text)) return false
         val text = DanmakuEmoji.display(comment.text)
         val (runs, textWidth) = buildRuns(comment.text)
         val badge = DanmakuBadge.label(comment.diggCount)
         val badgeLayout = badge?.let(::badgeMetrics)
         val totalWidth = textWidth + badgeTotalWidth(badgeLayout)
-        val widthF = width.toFloat()
-        for (offset in 0 until tracks) {
-            val track = (nextTrack + offset) % tracks
-            var rightmost: Active? = null
-            var rightmostX = Float.NEGATIVE_INFINITY
-            for (i in 0 until active.size) {
-                val candidate = active[i]
-                if (candidate.track == track) {
-                    val cx = x(candidate, position)
-                    if (cx > rightmostX) {
-                        rightmostX = cx
-                        rightmost = candidate
-                    }
-                }
-            }
-            if (rightmost == null || rightmostX + rightmost.width < widthF - gapPx) {
-                // Anchor entering comments smoothly at the current render clock (clamped close to offset)
-                // so a slight polling delay never makes a comment pop in mid-screen.
-                val anchor = if (abs(position - comment.offsetMs.toDouble()) <= 120.0) {
-                    comment.offsetMs.toDouble()
-                } else {
-                    position
-                }
-                val item = Active(
-                    danmaku = comment,
-                    text = text,
-                    runs = runs,
-                    textWidth = textWidth,
-                    width = totalWidth,
-                    badge = badge,
-                    badgeLayout = badgeLayout,
-                    track = track,
-                    anchorMs = anchor,
-                )
-                active.add(item)
-                buildItemBitmapWithinBudget(item)
-                nextTrack = (track + 1) % tracks
-                return
-            }
+        // Anchor entering comments smoothly at the current render clock (clamped close to offset)
+        // so a slight polling delay never makes a comment pop in mid-screen.
+        val anchor = if (abs(position - comment.offsetMs.toDouble()) <= 120.0) {
+            comment.offsetMs.toDouble()
+        } else {
+            position
         }
+        val item = Active(
+            danmaku = comment,
+            text = text,
+            runs = runs,
+            textWidth = textWidth,
+            width = totalWidth,
+            badge = badge,
+            badgeLayout = badgeLayout,
+            track = chosen,
+            anchorMs = anchor,
+        )
+        active.add(item)
+        trackTails[chosen] = x(item, position) + totalWidth
+        buildItemBitmapWithinBudget(item)
+        nextTrack = (chosen + 1) % tracks
+        return true
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -758,7 +817,7 @@ internal class DanmakuView(
         if (active.isEmpty()) return
         val position = currentRenderPos()
         val widthF = width.toFloat()
-        val baseline = -paint.fontMetrics.ascent
+        val baseline = -paint.ascent()
         var fallbackAlphaApplied = false
         for (i in 0 until active.size) {
             val item = active[i]
@@ -768,6 +827,10 @@ internal class DanmakuView(
             val bmp = item.bitmap
             if (bmp != null && !bmp.isRecycled) {
                 canvas.drawBitmap(bmp, x - item.padLeft, y - item.padTop, bitmapDrawPaint)
+            } else if (!item.bitmapAttempted) {
+                // 位图下一两帧就排好（刚从右边缘进来，晚一帧看不出来）；
+                // 不再现场逐字描边画 —— 那正是弹幕一多就卡的原因
+                continue
             } else {
                 if (!fallbackAlphaApplied) {
                     configureStylePaints(userAlpha)
@@ -892,8 +955,14 @@ internal class DanmakuView(
         private const val SOFT_SYNC_GAIN = 0.12
         private const val HARD_SYNC_DRIFT_MS = 280.0
         private const val PAUSE_SYNC_THRESHOLD_MS = 60.0
-        private const val MAX_CACHED_BITMAPS = 48
-        private const val MAX_BITMAPS_PER_FRAME = 2
+        /** 同屏位图上限（以前 48：超过就整屏逐字描边现画，弹幕一多就卡） */
+        private const val MAX_CACHED_BITMAPS = 200
+        private const val MAX_BITMAPS_PER_FRAME = 4
+        /** 同屏弹幕上限、每帧最多新放几条：超出的是刷屏，直接丢 */
+        private const val MAX_ACTIVE = 160
+        private const val MAX_EMITS_PER_FRAME = 6
+        /** 位图复用池大小 */
+        private const val POOL_MAX = 48
         private const val MAX_BITMAP_WIDTH = 2048
         private const val MAX_BITMAP_HEIGHT = 256
     }

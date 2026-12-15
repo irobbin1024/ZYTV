@@ -280,6 +280,7 @@ class PlayerActivity : Activity() {
             runCatching { Hongguo.init(this) }
         }
         if (!isLive && urls.any { Quark.isQuark(it) }) Quark.init(this)
+        if (urls.any { Bili.isBili(it) || Bili.isLive(it) }) Bili.init(this)
         if (!isLive) {
             // 没带剧集标识但确实是一整季（老入口）：用片名 + 首集地址兜一个，照样能按剧记历史
             if (seriesKey.isEmpty() && urls.size > 1) {
@@ -756,6 +757,8 @@ class PlayerActivity : Activity() {
                     }
 
                     override fun onPlayerError(error: PlaybackException) {
+                        // B 站（视频 / 直播）：地址可能过期了，下次加载重新取（直播重连时也就拿到新地址）
+                        if (Bili.isBili(currentUrl()) || Bili.isLive(currentUrl())) Bili.evict(currentUrl())
                         // 直播的错误基本都不是「台挂了」，而是分片层面的问题（短窗口滑走、
                         // 某个分片的编码数据让解析器翻车、临时抖动）。处理原则只有一条：
                         // 尽快回到直播边缘继续播，别把画面停在错误页上。
@@ -786,8 +789,6 @@ class PlayerActivity : Activity() {
                         // 红果分集出错：丢掉这一集的片源缓存，用户按「刷新」或重进时重新解析
                         Hongguo.parseEpisodeUrl(currentUrl())?.let { HongguoPlayback.evict(it.second) }
                         Quark.parseFid(currentUrl())?.let { Quark.evict(it) }
-                        // B 站：播放地址可能过期了，下次重新取
-                        if (Bili.isBili(currentUrl())) Bili.evict(currentUrl())
                         showPlaybackError(error)
                     }
 
@@ -801,7 +802,7 @@ class PlayerActivity : Activity() {
                                 .firstOrNull { it is QuarkApi.QuarkException || (it is java.io.IOException && it.message?.contains("夸克") == true) }
                                 ?.message
                         } else null
-                        val biliMsg = if (Bili.isBili(currentUrl())) {
+                        val biliMsg = if (Bili.isBili(currentUrl()) || Bili.isLive(currentUrl())) {
                             generateSequence<Throwable>(error) { it.cause }.take(10)
                                 .firstOrNull { it is Bili.BiliException || it is java.net.UnknownHostException || it is java.net.SocketTimeoutException }
                                 ?.let { Bili.readableFailure(it, "取播放地址") }
@@ -1476,6 +1477,8 @@ class PlayerActivity : Activity() {
             val inOutro = outroMs > 0 && dur > 0 && p.currentPosition >= dur - outroMs
             if (inOutro || prefs.isWatched(url) && p.currentPosition < 5_000L) return
             prefs.saveProgress(url, p.currentPosition)
+            // B 站登录后：进度同步回账号（15 秒节流）
+            if (Bili.isBili(url)) Bili.reportProgress(url, p.currentPosition)
             if (p.currentPosition > 5_000L) {
                 prefs.upsertHistory(
                     HistoryEntry(
@@ -1756,7 +1759,7 @@ class PlayerActivity : Activity() {
         items += ("倍速：" + speedLabel(p.playbackParameters.speed)) to { showSpeedMenu(resumeAfter = wasPlaying) }
         if (Hongguo.isHongguo(currentUrl())) {
             items += danmakuLabel().replace("弹幕 ", "弹幕：") to { toggleDanmaku() }
-            items += "弹幕设置（占屏 / 字号 / 透明度 / 速度）" to { showDanmakuSettings(resumeAfter = wasPlaying) }
+            items += "弹幕设置（占屏 / 字号 / 透明度 / 速度 / 密度）" to { showDanmakuSettings(resumeAfter = wasPlaying) }
         }
 
         var reopened = false
@@ -2116,6 +2119,7 @@ class PlayerActivity : Activity() {
             "字号：" + D.fontLabel(prefs.danmakuFont),
             "透明度：" + D.opacityLabel(prefs.danmakuOpacity),
             "速度：" + D.speedLabel(prefs.danmakuSpeed),
+            "密度：" + D.densityLabel(prefs.danmakuDensity) + "（卡的话选「稀疏」）",
         )
         var sub = false
         android.app.AlertDialog.Builder(this)
@@ -2133,8 +2137,11 @@ class PlayerActivity : Activity() {
                     2 -> pickDanmakuOption("透明度", D.OPACITY_LABELS, D.opacityIndex(prefs.danmakuOpacity), wasPlaying) {
                         prefs.danmakuOpacity = D.OPACITY_STEPS[it]
                     }
-                    else -> pickDanmakuOption("速度", D.SPEED_LABELS, D.speed(prefs.danmakuSpeed), wasPlaying) {
+                    3 -> pickDanmakuOption("速度", D.SPEED_LABELS, D.speed(prefs.danmakuSpeed), wasPlaying) {
                         prefs.danmakuSpeed = it
+                    }
+                    else -> pickDanmakuOption("密度", D.DENSITY_LABELS, D.density(prefs.danmakuDensity), wasPlaying) {
+                        prefs.danmakuDensity = it
                     }
                 }
             }
@@ -2307,6 +2314,11 @@ class PlayerActivity : Activity() {
     override fun onStop() {
         super.onStop()
         persistProgress()
+        // B 站：离开播放页时把最后的位置立刻报上去（平时 15 秒一次）
+        player?.let { p ->
+            val url = currentUrl()
+            if (Bili.isBili(url) && p.currentPosition > 5_000L) Bili.reportProgress(url, p.currentPosition, force = true)
+        }
         player?.pause()
     }
 

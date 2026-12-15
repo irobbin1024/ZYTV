@@ -101,7 +101,7 @@ class DanmakuLayer(context: Context, root: FrameLayout, private val prefs: Prefs
             prefs.danmakuFont,
             prefs.danmakuSpeed,
             DanmakuPrefs.EFFECT_DEFAULT,
-            DanmakuPrefs.DENSITY_DEFAULT,
+            DanmakuPrefs.density(prefs.danmakuDensity),
         )
     }
 

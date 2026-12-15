@@ -704,6 +704,11 @@ class Prefs(ctx: Context) {
         get() = sp.getInt("danmaku_speed", com.hongguo.android.danmaku.DanmakuPrefs.SPEED_DEFAULT)
         set(v) = sp.edit().putInt("danmaku_speed", v).stamp("danmaku_speed").apply()
 
+    /** 弹幕密度：0 稀疏（行距、间距更大，同屏条数少，老电视更流畅）/ 1 标准 */
+    var danmakuDensity: Int
+        get() = sp.getInt("danmaku_density", com.hongguo.android.danmaku.DanmakuPrefs.DENSITY_DEFAULT)
+        set(v) = sp.edit().putInt("danmaku_density", v).stamp("danmaku_density").apply()
+
     /* ------------------------------------------------------------- 手机 ⇄ 电视 同步 */
 
     private fun now() = System.currentTimeMillis()

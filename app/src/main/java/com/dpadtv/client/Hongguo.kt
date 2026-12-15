@@ -724,15 +724,26 @@ class HongguoDataSource(private val fallback: DataSource.Factory) : DataSource {
                 throw IOException(Bili.readableFailure(e, "取播放地址"), e)
             }
             source = androidx.media3.datasource.ByteArrayDataSource(mpd)
+        } else if (uri.scheme == Bili.LIVE_SCHEME) {
+            // B 站直播间：换成 HLS 地址。getUri 报 bilis:// 形式，清单里的相对分片地址解析出来也是 bilis://，
+            // 于是分片同样走下面那条带 Referer 的路
+            val room = Bili.parseRoom(uri.toString()) ?: throw IOException("B 站直播间地址无效")
+            val cdn = try {
+                Bili.liveStream(room)
+            } catch (e: IOException) {
+                throw e
+            } catch (e: Exception) {
+                throw IOException(Bili.readableFailure(e, "取直播地址"), e)
+            }
+            val http = biliHttp()
+            listeners.forEach { http.addTransferListener(it) }
+            val len = http.open(dataSpec.buildUpon().setUri(Bili.realCdnUrl(Uri.parse(cdn))).build())
+            delegate = http
+            openedUri = Uri.parse(cdn)
+            return len
         } else if (Bili.isCdn(uri)) {
             // 清单里的音视频分片：换回真实地址，带 B 站要求的 Referer / UA
-            source = DefaultHttpDataSource.Factory()
-                .setUserAgent(Bili.UA)
-                .setConnectTimeoutMs(15_000)
-                .setReadTimeoutMs(20_000)
-                .setAllowCrossProtocolRedirects(true)
-                .setDefaultRequestProperties(Bili.headers())
-                .createDataSource()
+            source = biliHttp()
             spec = dataSpec.buildUpon().setUri(Bili.realCdnUrl(uri)).build()
         } else {
             source = fallback.createDataSource()
@@ -742,6 +753,14 @@ class HongguoDataSource(private val fallback: DataSource.Factory) : DataSource {
         openedUri = uri
         return source.open(spec)
     }
+
+    private fun biliHttp(): DataSource = DefaultHttpDataSource.Factory()
+        .setUserAgent(Bili.UA)
+        .setConnectTimeoutMs(15_000)
+        .setReadTimeoutMs(20_000)
+        .setAllowCrossProtocolRedirects(true)
+        .setDefaultRequestProperties(Bili.headers())
+        .createDataSource()
 
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
         val d = delegate ?: throw IOException("数据源未打开")
