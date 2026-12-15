@@ -153,10 +153,7 @@ class QuarkLoginActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val ui = (getSystemService(UI_MODE_SERVICE) as? android.app.UiModeManager)?.currentModeType
-        val tv = ui == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION ||
-            packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK)
-        isPhone = !tv && resources.configuration.smallestScreenWidthDp < 600
+        isPhone = Ui.isPhoneMode(this)
         showQr()
     }
 

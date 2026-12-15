@@ -445,6 +445,14 @@ class Prefs(ctx: Context) {
         get() = sp.getInt("resume_threshold", 5)
         set(v) = sp.edit().putInt("resume_threshold", v).stamp("resume_threshold").apply()
 
+    /**
+     * 设备模式：auto 自动识别 / phone 手机界面 / tv 电视界面。
+     * 少数电视盒子不报 Leanback 特性会被认成手机，平板想用电视界面，都靠这个手动指定
+     */
+    var deviceMode: String
+        get() = sp.getString("device_mode", "auto") ?: "auto"
+        set(v) = sp.edit().putString("device_mode", v).apply()
+
     /** 播放倍速（1.0 = 原速） */
     var playbackSpeed: Float
         get() = sp.getFloat("playback_speed", 1f)

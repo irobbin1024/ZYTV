@@ -72,6 +72,9 @@ class PlayerActivity : Activity() {
         const val EXTRA_SOURCE_URL = "source_url"
         const val EXTRA_VOD_ID = "vod_id"
 
+        /** 长按临时倍速 */
+        private const val HOLD_SPEED = 1.25f
+
         /** 片尾前多少毫秒开始显示「即将播放下一集」倒计时 */
         private const val UP_NEXT_LEAD_MS = 10_000L
 
@@ -92,11 +95,13 @@ class PlayerActivity : Activity() {
     private lateinit var bufferingBox: LinearLayout
     private lateinit var bufferingText: TextView
     private lateinit var speedText: TextView
-    private lateinit var actionBar: LinearLayout
+    private lateinit var actionBar: FlowRow
     private lateinit var speedActionBtn: TextView
     private lateinit var decodeActionBtn: TextView
     private lateinit var aspectActionBtn: TextView
-    private lateinit var actionScroll: HorizontalScrollView
+    private lateinit var actionScroll: FrameLayout
+    /** 暂停时出现的关闭按钮（手机） */
+    private var closeBtn: TextView? = null
     private lateinit var seekHint: TextView
     private lateinit var pickerOverlay: FrameLayout
     private lateinit var pickerGrid: GridView
@@ -237,9 +242,8 @@ class PlayerActivity : Activity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         hideSystemUi()
-        val uiMode = (getSystemService(UI_MODE_SERVICE) as? android.app.UiModeManager)?.currentModeType
-        isPhone = uiMode != android.content.res.Configuration.UI_MODE_TYPE_TELEVISION &&
-            !packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK)
+        // 和主界面同一个口径：设置里的「设备模式」优先，其次自动识别
+        isPhone = Ui.isPhoneMode(this)
         // 电视固定横屏；手机跟着手机的实际方向转 —— 用 FULL_SENSOR：就算手机开了「方向锁定」，
         // 横过来也会自动横屏（短剧是竖屏视频，竖着拿就竖屏看）。操作栏里还有「横屏 / 竖屏」手动切换
         requestedOrientation = if (isPhone) {
@@ -344,9 +348,29 @@ class PlayerActivity : Activity() {
                 Gravity.TOP or Gravity.RIGHT,
             ).apply {
                 topMargin = dp(24)
-                rightMargin = dp(28)
+                // 手机右上角留给关闭按钮，倍速角标往左让
+                rightMargin = dp(if (isPhone) 84 else 28)
             },
         )
+
+        // 手机：暂停时右上角出现「✕」关闭按钮（手机没有遥控器的返回键，暂停后要能一下退出）
+        if (isPhone) {
+            val close = TextView(this).apply {
+                text = "✕"
+                setTextColor(Ui.TEXT)
+                setTextSize(20f)
+                gravity = Gravity.CENTER
+                background = Ui.bg(this@PlayerActivity, 0x99000000.toInt(), 22)
+                visibility = View.GONE
+                isClickable = true
+                setOnClickListener { finish() }
+            }
+            closeBtn = close
+            root.addView(close, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.TOP or Gravity.RIGHT).apply {
+                topMargin = dp(20)
+                rightMargin = dp(24)
+            })
+        }
 
         // 进度条：左播放/暂停图标 + 进度 + 时间 + 倍速标签（都不可聚焦）
         progressRow = LinearLayout(this).apply {
@@ -393,9 +417,12 @@ class PlayerActivity : Activity() {
 
         // 底部操作栏（默认隐藏）。单集影片没有「选集/上下集」，只留播放相关的项，
         // 免得点了一圈都是「已是最后一集」的提示。
-        actionBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+        // 多层布局：一行放不下自动折行，所有按钮一眼看全，不用左右滑
+        actionBar = FlowRow(this).apply {
+            rowSpacing = dp(10)
+            centerRows = isPhone
+            clipChildren = false
+            clipToPadding = false
         }
         if (isPhone) {
             // 横竖屏切换放在最前面：手机上最常用
@@ -481,11 +508,14 @@ class PlayerActivity : Activity() {
             showActions()
         })
 
-        actionScroll = HorizontalScrollView(this).apply {
+        actionScroll = FrameLayout(this).apply {
             isFocusable = false
             descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
-            setPadding(dp(28), 0, dp(28), 0)
-            addView(actionBar)
+            setPadding(dp(if (isPhone) 16 else 28), dp(10), dp(if (isPhone) 16 else 28), 0)
+            clipChildren = false
+            clipToPadding = false
+            addView(actionBar, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT))
             visibility = View.GONE
         }
         root.addView(
@@ -632,8 +662,8 @@ class PlayerActivity : Activity() {
             .build()
             .also { exo ->
                 playerView.player = exo
-                // 直播恒为 1.0：上回点播开的 1.5 倍不该带到直播里
-                exo.setPlaybackSpeed(if (isLive) 1f else prefs.playbackSpeed)
+                // 倍速只在这一次播放页里生效：每次打开都从 1.0 开始，关掉播放页就失效
+                exo.setPlaybackSpeed(1f)
                 exo.pauseAtEndOfMediaItems = !prefs.autoNext
                 // 调试包挂 EventLogger：直播这种短窗口源出问题时，光一个错误码没法定位，
                 // 得知道出错前发生了什么（清单刷新 / 分片加载 / 时间轴变化 / seek）。
@@ -791,9 +821,6 @@ class PlayerActivity : Activity() {
             }
 
         updateSpeedAction()
-        if (!isLive && kotlin.math.abs(prefs.playbackSpeed - 1f) > 0.01f) {
-            toast("当前倍速 ${speedLabel(prefs.playbackSpeed)}（在上键菜单里可改回 X1.00）")
-        }
         handler.postDelayed(saveTick, SAVE_INTERVAL_MS)
         if (!isLive) handler.postDelayed(skipTick, 400)
         updatePlayPauseIcon()
@@ -934,6 +961,7 @@ class PlayerActivity : Activity() {
         val chromeVisible = (::progressRow.isInitialized && progressRow.visibility == View.VISIBLE) ||
             isActionBarVisible() || pickerVisible || titleHold > 0
         titleText.visibility = if (hasError || paused || chromeVisible) View.VISIBLE else View.GONE
+        closeBtn?.visibility = if (hasError || paused || chromeVisible) View.VISIBLE else View.GONE
         updateSpeedBadge()
     }
 
@@ -953,7 +981,7 @@ class PlayerActivity : Activity() {
             speedBadge.visibility = View.GONE
             return
         }
-        val s = player?.playbackParameters?.speed ?: prefs.playbackSpeed
+        val s = player?.playbackParameters?.speed ?: 1f
         val show = kotlin.math.abs(s - 1f) > 0.01f
         speedBadge.text = speedLabel(s)
         speedBadge.visibility = if (show) View.VISIBLE else View.GONE
@@ -1118,7 +1146,7 @@ class PlayerActivity : Activity() {
 
     private fun updateSpeedAction() {
         if (!::speedActionBtn.isInitialized) return
-        val s = player?.playbackParameters?.speed ?: prefs.playbackSpeed
+        val s = player?.playbackParameters?.speed ?: 1f
         speedActionBtn.text = "倍速 " + speedLabel(s)
         updateSpeedBadge()
     }
@@ -1138,16 +1166,15 @@ class PlayerActivity : Activity() {
 
     /** @param resumeAfter 从快捷菜单进来时播放器是暂停的，关掉倍速菜单要恢复播放 */
     private fun showSpeedMenu(resumeAfter: Boolean = false) {
-        val speeds = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+        val speeds = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f, 3.0f)
         val labels = speeds.map { speedLabel(it) }
         val cur = speeds.indexOfFirst {
             kotlin.math.abs(it - (player?.playbackParameters?.speed ?: 1f)) < 0.01f
         }
         android.app.AlertDialog.Builder(this)
-            .setTitle("播放倍速")
+            .setTitle("播放倍速（只对这次播放有效）")
             .setSingleChoiceItems(labels.toTypedArray(), cur.coerceAtLeast(-1)) { d, which ->
                 player?.setPlaybackSpeed(speeds[which])
-                prefs.playbackSpeed = speeds[which]
                 updateSpeedAction()
                 d.dismiss()
             }
@@ -1603,8 +1630,27 @@ class PlayerActivity : Activity() {
 
     /* ------------------------------------------------------------ 手机触摸 */
 
+    /*
+     * 手机手势（只在手机模式下有）：
+     *   单击      呼出 / 收起控制条
+     *   双击      左 1/3 快退、右 1/3 快进、中间暂停 / 播放
+     *   左右滑    拖动调进度：屏幕宽度 = min(片长, 2 分钟)，松手跳过去
+     *   长按      按住期间 1.25 倍速；按住不放继续往下滑 → 固定 1.25 倍（这次播放有效）
+     *   上下滑    只在红果短剧里：画面跟手走，上滑下一集、下滑上一集（同红果 App）
+     */
+    private var touchMode = 0              // 0 未定 / 1 拖进度 / 2 翻集 / 3 长按倍速 / -1 忽略本次
+    private var scrubBase = 0L
+    private var scrubTarget = -1L
+    private var holdSpeedPrev = 1f
+    private var holdLocked = false
+    private var pageAnimating = false
+
     private fun buildTouchLayer(): View {
         val layer = View(this)
+        val slop = android.view.ViewConfiguration.get(this).scaledTouchSlop * 1.5f
+        var downX = 0f
+        var downY = 0f
+        var velocity: android.view.VelocityTracker? = null
         val detector = android.view.GestureDetector(this, object : android.view.GestureDetector.SimpleOnGestureListener() {
             override fun onDown(e: android.view.MotionEvent): Boolean = true
 
@@ -1630,9 +1676,209 @@ class PlayerActivity : Activity() {
                 }
                 return true
             }
+
+            override fun onLongPress(e: android.view.MotionEvent) {
+                if (touchMode != 0 || isLive || pageAnimating) return
+                val p = player ?: return
+                if (!p.isPlaying) return
+                touchMode = 3
+                holdLocked = false
+                holdSpeedPrev = p.playbackParameters.speed
+                p.setPlaybackSpeed(HOLD_SPEED)
+                layer.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                showHoldHint()
+                updateSpeedAction()
+            }
         })
-        layer.setOnTouchListener { _, ev -> detector.onTouchEvent(ev) }
+        layer.setOnTouchListener { _, ev ->
+            detector.onTouchEvent(ev)
+            when (ev.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    downX = ev.x
+                    downY = ev.y
+                    touchMode = 0
+                    velocity?.recycle()
+                    velocity = android.view.VelocityTracker.obtain().also { it.addMovement(ev) }
+                }
+                android.view.MotionEvent.ACTION_MOVE -> {
+                    velocity?.addMovement(ev)
+                    val dx = ev.x - downX
+                    val dy = ev.y - downY
+                    if (touchMode == 0 && (kotlin.math.abs(dx) > slop || kotlin.math.abs(dy) > slop)) {
+                        val dur = player?.duration ?: 0L
+                        touchMode = when {
+                            pageAnimating -> -1
+                            kotlin.math.abs(dx) > kotlin.math.abs(dy) -> if (!isLive && dur > 0) 1 else -1
+                            hasHongguo && urls.isNotEmpty() -> 2
+                            else -> -1
+                        }
+                        if (touchMode == 1) {
+                            scrubBase = player?.currentPosition ?: 0L
+                            scrubTarget = -1L
+                            showProgress()
+                        }
+                    }
+                    when (touchMode) {
+                        1 -> scrubTo(dx, layer.width)
+                        2 -> dragPage(dy)
+                        3 -> if (!holdLocked && dy > dp(64)) {
+                            holdLocked = true
+                            layer.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                            showHoldHint()
+                        }
+                    }
+                }
+                android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
+                    velocity?.computeCurrentVelocity(1000)
+                    val vy = velocity?.yVelocity ?: 0f
+                    velocity?.recycle()
+                    velocity = null
+                    when (touchMode) {
+                        1 -> finishScrub()
+                        2 -> finishPage(ev.y - downY, vy)
+                        3 -> finishHold()
+                    }
+                    touchMode = 0
+                }
+            }
+            true
+        }
         return layer
+    }
+
+    /* ---- 左右滑：拖进度 ---- */
+
+    private fun scrubTo(dx: Float, width: Int) {
+        val p = player ?: return
+        val dur = p.duration.takeIf { it > 0 } ?: return
+        val span = minOf(dur, 120_000L)
+        val delta = (dx / width.coerceAtLeast(1) * span).toLong()
+        scrubTarget = (scrubBase + delta).coerceIn(0L, dur)
+        // 进度条跟着手指走（松手才真正 seek，拖动中不反复缓冲）
+        if (::seekBar.isInitialized) seekBar.progress = (scrubTarget * 1000 / dur).toInt()
+        if (::timeText.isInitialized) timeText.text = formatTime(scrubTarget) + " / " + formatTime(dur)
+        handler.removeCallbacks(uiTick)
+        val d = scrubTarget - scrubBase
+        seekHint.text = (if (d >= 0) "▶▶  +" else "◀◀  -") + formatTime(kotlin.math.abs(d)) +
+            "    " + formatTime(scrubTarget) + " / " + formatTime(dur)
+        seekHint.visibility = View.VISIBLE
+        handler.removeCallbacks(hideSeekHint)
+    }
+
+    private fun finishScrub() {
+        val p = player ?: return
+        if (scrubTarget >= 0) {
+            p.seekTo(scrubTarget)
+            pendingSeek = scrubTarget
+            handler.removeCallbacks(clearPendingSeek)
+            handler.postDelayed(clearPendingSeek, 1_500)
+        }
+        scrubTarget = -1L
+        handler.postDelayed(hideSeekHint, 700L)
+        showProgress()
+    }
+
+    /* ---- 长按：1.25 倍速 ---- */
+
+    private fun showHoldHint() {
+        seekHint.text = if (holdLocked) {
+            "▶▶  已固定 " + speedLabel(HOLD_SPEED) + "（松手保持，可在「倍速」里改回）"
+        } else {
+            "▶▶  " + speedLabel(HOLD_SPEED) + " 快进中   ·   按住往下滑可固定"
+        }
+        seekHint.visibility = View.VISIBLE
+        handler.removeCallbacks(hideSeekHint)
+    }
+
+    private fun finishHold() {
+        val p = player
+        if (!holdLocked) p?.setPlaybackSpeed(holdSpeedPrev)
+        updateSpeedAction()
+        if (holdLocked) toast("已固定 ${speedLabel(HOLD_SPEED)}，只对这次播放有效")
+        handler.postDelayed(hideSeekHint, if (holdLocked) 1_200L else 200L)
+    }
+
+    /* ---- 红果：上下滑翻集（画面跟手走，和红果 App 一样） ---- */
+
+    private fun canPage(dir: Int): Boolean {
+        val p = player ?: return false
+        return if (dir > 0) p.hasNextMediaItem() || (wantsSeasonJumpAny() && nextSeason != null)
+        else p.hasPreviousMediaItem()
+    }
+
+    /** 最后一集往上滑进下一季：不要求开着自动连播（这是用户主动划的） */
+    private fun wantsSeasonJumpAny(): Boolean =
+        hasHongguo && vodId.isNotEmpty() && (player?.currentMediaItemIndex ?: 0) >= urls.lastIndex
+
+    private fun dragPage(dy: Float) {
+        if (pageAnimating) return
+        val dir = if (dy < 0) 1 else -1
+        // 到头了还往外拉：阻尼，拉不动
+        val shown = if (canPage(dir)) dy else dy * 0.3f
+        playerView.translationY = shown
+        val h = playerView.height.coerceAtLeast(1)
+        if (kotlin.math.abs(dy) > h * 0.12f) {
+            val idx = player?.currentMediaItemIndex ?: 0
+            seekHint.text = when {
+                dir > 0 && player?.hasNextMediaItem() == true -> "松手看第 ${idx + 2} 集"
+                dir > 0 && canPage(1) -> "松手进入下一季"
+                dir > 0 -> "已经是最后一集"
+                canPage(-1) -> "松手看第 $idx 集"
+                else -> "已经是第一集"
+            }
+            seekHint.visibility = View.VISIBLE
+            handler.removeCallbacks(hideSeekHint)
+        }
+        // 第一次触发时预取下一季，划到最后一集时就能直接进
+        if (dir > 0 && hasHongguo) prefetchNextSeason()
+    }
+
+    private fun finishPage(dy: Float, vy: Float) {
+        val h = playerView.height.coerceAtLeast(1).toFloat()
+        val dir = if (dy < 0) 1 else -1
+        val passed = kotlin.math.abs(dy) > h * 0.2f || (kotlin.math.abs(vy) > 1_800f && kotlin.math.abs(dy) > h * 0.05f && (vy < 0) == (dy < 0))
+        handler.postDelayed(hideSeekHint, 300L)
+        if (!passed || !canPage(dir)) {
+            if (passed) {
+                toast(when {
+                    dir < 0 -> "已经是第一集"
+                    nextSeasonLoading -> "正在查找下一季，稍等再划"
+                    else -> "已经是最后一集"
+                })
+            }
+            playerView.animate().translationY(0f).setDuration(220)
+                .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+            return
+        }
+        pageAnimating = true
+        // 旧画面顺着手势方向滑出去，再从另一头把新一集滑进来
+        playerView.animate().translationY(if (dir > 0) -h else h).setDuration(180)
+            .setInterpolator(android.view.animation.AccelerateInterpolator())
+            .withEndAction {
+                val p = player
+                if (p == null) {
+                    pageAnimating = false
+                    return@withEndAction
+                }
+                val idx = p.currentMediaItemIndex
+                if (dir > 0 && !p.hasNextMediaItem()) {
+                    pageAnimating = false
+                    startNextSeason("进入下一季")
+                    return@withEndAction
+                }
+                if (dir > 0) urls.getOrNull(idx)?.let { prefs.markWatched(it) }
+                val target = idx + dir
+                p.seekTo(target, startPositionOf(target))
+                p.playWhenReady = true
+                hideUpNext()
+                flashTitle()
+                playerView.translationY = if (dir > 0) h else -h
+                playerView.animate().translationY(0f).setDuration(260)
+                    .setInterpolator(android.view.animation.DecelerateInterpolator())
+                    .withEndAction { pageAnimating = false }
+                    .start()
+            }
+            .start()
     }
 
     /* ------------------------------------------------------------ 红果：自动进下一季 */

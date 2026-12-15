@@ -1832,6 +1832,34 @@ class MainActivity : Activity() {
     /* ------------------------------------------------------------- 播放设置 */
 
     /** 单选弹窗（用全局对话框主题，和片源操作菜单同一套样式） */
+    private fun deviceModeLabel(): String {
+        val auto = if (Ui.detectPhone(this)) "手机" else "电视"
+        return when (prefs.deviceMode) {
+            "phone" -> "手机"
+            "tv" -> "电视"
+            else -> "自动（识别为$auto）"
+        }
+    }
+
+    /**
+     * 设备模式：手机界面（竖屏、底部 Tab、触摸手势）/ 电视界面（横屏、遥控器焦点、自带键盘）。
+     * 切换后重建整个界面立即生效；播放页下次打开生效。
+     */
+    private fun chooseDeviceMode() {
+        val modes = listOf("auto", "phone", "tv")
+        val auto = if (Ui.detectPhone(this)) "手机" else "电视"
+        chooseOption(
+            "设备模式（切换后界面立即重建）",
+            listOf("自动识别（当前识别为$auto）", "手机模式：竖屏、触摸手势", "电视模式：横屏、遥控器操作"),
+            modes.indexOf(prefs.deviceMode).coerceAtLeast(0),
+        ) { i ->
+            if (modes[i] == prefs.deviceMode) return@chooseOption
+            prefs.deviceMode = modes[i]
+            toast("已切换为" + listOf("自动识别", "手机模式", "电视模式")[i])
+            recreate()
+        }
+    }
+
     private fun chooseOption(title: String, options: List<String>, current: Int, onPick: (Int) -> Unit) {
         AlertDialog.Builder(this)
             .setTitle(title)
@@ -2018,6 +2046,8 @@ class MainActivity : Activity() {
 
         col.addView(sectionLabel("界面"))
         val interfaceCard = card()
+        interfaceCard.addView(settingRow("设备模式", deviceModeLabel()) { chooseDeviceMode() })
+        interfaceCard.addView(divider())
         interfaceCard.addView(settingRow("首页按钮排序") { showHomeBarSettings() })
         interfaceCard.addView(divider())
         interfaceCard.addView(settingRow(
@@ -4574,13 +4604,8 @@ class MainActivity : Activity() {
      * 是不是手机（或平板）：电视（leanback / UI 模式为电视）走原来的界面，其余按手机适配。
      * 手机上竖屏、触摸操作；电视上横屏、遥控器操作。
      */
-    private val isPhone: Boolean by lazy {
-        val ui = (getSystemService(UI_MODE_SERVICE) as? android.app.UiModeManager)?.currentModeType
-        val tv = ui == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION ||
-            packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK)
-        // 平板和电脑上的大窗口（最短边 ≥ 600dp）用横屏的电视布局；只有手机用竖屏布局
-        !tv && resources.configuration.smallestScreenWidthDp < 600
-    }
+    /** 手机 / 电视界面：设置里可手动切换（「设备模式」），默认自动识别。切换后整个页面重建 */
+    private val isPhone: Boolean by lazy { Ui.isPhoneMode(this) }
 
     /** 页面左右留白：电视按原值，手机统一收窄 */
     private fun sidePad(tv: Int): Int = if (isPhone) 16 else tv

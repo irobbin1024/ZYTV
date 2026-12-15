@@ -61,6 +61,21 @@ object Ui {
             cornerRadius = dp(ctx, radiusDp).toFloat()
         }
 
+    /** 系统层面看起来像不像手机：不是电视（UI 模式 / Leanback 特性），且最短边 < 600dp（排除平板） */
+    fun detectPhone(ctx: Context): Boolean {
+        val ui = (ctx.getSystemService(Context.UI_MODE_SERVICE) as? android.app.UiModeManager)?.currentModeType
+        val tv = ui == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION ||
+            ctx.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK)
+        return !tv && ctx.resources.configuration.smallestScreenWidthDp < 600
+    }
+
+    /** 当前按手机还是电视来显示 / 操作：设置里手动指定的优先，其次自动识别。所有页面都用这一个口径 */
+    fun isPhoneMode(ctx: Context): Boolean = when (Prefs(ctx).deviceMode) {
+        "phone" -> true
+        "tv" -> false
+        else -> detectPhone(ctx)
+    }
+
     fun dp(ctx: Context, v: Int): Int = (v * ctx.resources.displayMetrics.density).toInt()
 
     /** 圆角纯色背景；insetDp > 0 时四周留白，相邻控件之间自然有缝 */
