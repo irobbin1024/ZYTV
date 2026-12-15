@@ -999,7 +999,8 @@ class Prefs(ctx: Context) {
 }
 
 object HomeBar {
-    val DEFAULT = listOf("movie", "tv", "anime", "show", "hongguo", "quark", "search", "browse", "live", "history", "sources", "setup")
+    // 「片源管理」不在首页顶栏：在 设置 → 内容 → 片源管理，以及「片源」浏览页里的「管理片源」按钮
+    val DEFAULT = listOf("movie", "tv", "anime", "show", "hongguo", "quark", "search", "browse", "live", "history", "setup")
 
     /**
      * 把存下来的顺序和默认顺序合并。

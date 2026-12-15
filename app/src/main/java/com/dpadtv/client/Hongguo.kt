@@ -124,6 +124,90 @@ object Hongguo {
         return page(page.items, page.hasMore, page.nextSkip, start, seen)
     }
 
+    /* ------------------------------------------------------------ 分类 */
+
+    /**
+     * 红果页的一个分类页签。[opts] 原样交给上游 browsePage（sort / gender / status / theme / setting / background），
+     * 题材类（[group] = 题材）的筛选位置由 [themeSlot] 在运行时按官方筛选面板确定。
+     */
+    data class Category(
+        val id: String,
+        val name: String,
+        val group: String,
+        val genre: String = "short_play",
+        val opts: Map<String, String> = emptyMap(),
+    )
+
+    private val THEME_NAMES = listOf(
+        "都市", "豪门", "总裁", "逆袭", "重生", "穿越", "古代", "玄幻", "奇幻", "年代", "民国", "乡村", "校园",
+        "职场", "娱乐圈", "脑洞", "反转", "系统", "末世", "异能", "科幻", "冒险", "剧情", "架空", "异界",
+    )
+
+    /** 页签全集：精选 → 体裁 → 题材。最热 / 最新沿用原来的专用接口，其余都走筛选浏览 */
+    val CATEGORIES: List<Category> = listOf(
+        Category("hot", "最热", "精选"),
+        Category("latest", "最新", "精选"),
+        Category("c:collect", "最多收藏", "精选", opts = mapOf("sort" to "hot_collect")),
+        Category("c:finished", "已完结", "精选", opts = mapOf("sort" to "hot_score", "status" to "已完结")),
+        Category("c:male", "男频", "精选", opts = mapOf("sort" to "hot_score", "gender" to "男频")),
+        Category("c:female", "女频", "精选", opts = mapOf("sort" to "hot_score", "gender" to "女频")),
+        Category("c:comic", "漫剧", "体裁", genre = "comic_series", opts = mapOf("sort" to "hot_score")),
+        Category("c:ai", "AI 短剧", "体裁", genre = "ai_series", opts = mapOf("sort" to "hot_score")),
+    ) + THEME_NAMES.map { Category("t:$it", it, "题材", opts = mapOf("sort" to "hot_score")) }
+
+    fun category(id: String): Category? = CATEGORIES.firstOrNull { it.id == id }
+
+    /**
+     * 题材名 → (筛选位置, 分类 ID)。红果把题材分在「主题 / 角色设定 / 时代背景」三栏，
+     * 放错栏会被忽略、等于没筛。所以第一次用时拉一次官方筛选面板，按它的分栏来放；
+     * 面板拉不到时退回「主题」栏 + 上游内置的分类 ID 表。
+     */
+    @Volatile
+    private var themeSlots: Map<String, Pair<String, String>>? = null
+
+    private fun themeSlot(name: String): Pair<String, String> {
+        val known = themeSlots ?: synchronized(this) {
+            themeSlots ?: runCatching { loadThemeSlots() }.getOrDefault(emptyMap()).also { themeSlots = it }
+        }
+        return known[name] ?: ("theme" to name)
+    }
+
+    private fun loadThemeSlots(): Map<String, Pair<String, String>> {
+        val out = HashMap<String, Pair<String, String>>()
+        for (rowObj in Client.filters("short_play")) {
+            val row = Json.optObj(rowObj) ?: continue
+            val type = Json.optStr(row["type"], "") + " " + Json.optStr(row["row_name"], "")
+            val slot = when {
+                type.contains("theme") || type.contains("主题") || type.contains("题材") -> "theme"
+                type.contains("role") || type.contains("角色") || type.contains("设定") -> "setting"
+                type.contains("epoch") || type.contains("背景") || type.contains("时代") -> "background"
+                else -> continue
+            }
+            for (itObj in Json.optArr(row["items"])) {
+                val item = Json.optObj(itObj) ?: continue
+                val name = Json.optStr(item["name"], "").trim()
+                val id = Json.optStr(item["id"], "").trim()
+                if (name.isNotEmpty() && id.isNotEmpty()) out[name] = slot to id
+            }
+        }
+        return out
+    }
+
+    /** 按分类浏览（最热 / 最新走原接口，其余走上游筛选浏览） */
+    fun browse(cat: Category, offset: Int, seen: List<String>): Page {
+        if (cat.id == "hot") return hot(offset, seen)
+        if (cat.id == "latest") return latest(offset, seen)
+        val start = offset.coerceAtLeast(0)
+        val opts = LinkedHashMap(cat.opts)
+        opts["limit"] = PAGE_SIZE.toString()
+        if (cat.group == "题材") {
+            val (slot, value) = themeSlot(cat.name)
+            opts[slot] = value
+        }
+        val page = Client.browsePage(cat.genre, opts, seenTail(seen), start)
+        return page(page.items, page.hasMore, page.nextSkip, start, seen)
+    }
+
     fun search(query: String, offset: Int): Page {
         val page = Client.searchPage(query, 20, offset.coerceAtLeast(0))
         return Page(cards(page.items), page.hasMore, page.nextSkip)

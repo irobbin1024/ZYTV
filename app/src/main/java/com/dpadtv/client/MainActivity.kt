@@ -3736,7 +3736,7 @@ class MainActivity : Activity() {
 
     /** 上游核心初始化是否成功（读 assets 配置失败时整个入口给出提示，不让 App 崩） */
     private var hongguoReady = false
-    /** 当前页签：hot 最热 / latest 最新 / search 搜索 */
+    /** 当前页签：Hongguo.CATEGORIES 里的 id（hot / latest / c:… / t:…）或 search */
     private var hgTab = "hot"
     private val hgItems = ArrayList<Hongguo.Card>()
     private var hgNext = 0
@@ -3784,13 +3784,14 @@ class MainActivity : Activity() {
             setPadding(dp(4), dp(14), 0, dp(8))
         })
         var activeRow: View? = null
-        listOf("hot" to "最热", "latest" to "最新", "search" to "搜索").forEach { (id, label) ->
+        // 分类页签：精选（最热 / 最新 / 收藏 / 完结 / 男频 / 女频）· 体裁（漫剧 / AI 短剧）· 题材（25 个）· 搜索
+        fun tabView(id: String, label: String): TextView {
             val active = id == hgTab
             val tv = TextView(this).apply {
                 text = label
-                setTextSize(17f)
+                setTextSize(if (phone) 15f else 16f)
                 isSingleLine = true
-                setPadding(dp(16), 0, dp(12), 0)
+                setPadding(dp(if (phone) 12 else 16), 0, dp(12), 0)
                 gravity = Gravity.CENTER_VERTICAL
                 isFocusable = true
                 isFocusableInTouchMode = true
@@ -3808,22 +3809,56 @@ class MainActivity : Activity() {
                 inset = 2,
                 focusedText = Ui.BG,
             )
-            left.addView(tv, if (phone) {
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(42)).apply { leftMargin = dp(4) }
-            } else {
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46))
-            })
             if (active) activeRow = tv
+            return tv
         }
-        if (!phone) left.addView(TextView(this).apply {
-            text = "看过的剧会出现在首页「继续观看」，详情页里可以收藏"
+        fun groupLabel(text: String): TextView = TextView(this).apply {
+            this.text = text
             setTextSize(12f)
             setTextColor(Ui.TEXT_FAINT)
-            setPadding(dp(4), dp(18), dp(4), 0)
-        })
+            setPadding(dp(if (phone) 8 else 16), dp(if (phone) 0 else 12), dp(4), dp(4))
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val groups = Hongguo.CATEGORIES.groupBy { it.group }
         if (phone) {
-            rowRoot.addView(hScroll(left))
+            // 手机：两行横向滑动 —— 第一行精选 + 体裁 + 搜索，第二行题材
+            val row1 = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            (groups["精选"].orEmpty() + groups["体裁"].orEmpty()).forEach { c ->
+                row1.addView(tabView(c.id, c.name), LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)).apply { leftMargin = dp(2) })
+            }
+            row1.addView(tabView("search", "搜索"), LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)).apply { leftMargin = dp(2) })
+            val row2 = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            row2.addView(groupLabel("题材"))
+            groups["题材"].orEmpty().forEach { c ->
+                row2.addView(tabView(c.id, c.name), LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)).apply { leftMargin = dp(2) })
+            }
+            left.orientation = LinearLayout.VERTICAL
+            left.addView(hScroll(row1))
+            left.addView(hScroll(row2))
+            rowRoot.addView(left)
         } else {
+            // 电视：左栏分组竖排，放不下就上下滚
+            val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            list.addView(tabView("search", "搜索"), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)))
+            for ((g, cats) in groups) {
+                list.addView(groupLabel(g))
+                cats.forEach { c ->
+                    list.addView(tabView(c.id, c.name), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42)))
+                }
+            }
+            left.addView(ScrollView(this).apply {
+                isVerticalScrollBarEnabled = false
+                addView(list)
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
             rowRoot.addView(left, LinearLayout.LayoutParams(dp(190), ViewGroup.LayoutParams.MATCH_PARENT))
         }
 
@@ -3955,9 +3990,10 @@ class MainActivity : Activity() {
     private fun updateHongguoStatus() {
         val st = hgStatus ?: return
         val label = when (hgTab) {
+            "hot" -> "最热短剧"
             "latest" -> "最新上架"
             "search" -> if (hgQuery.isBlank()) "搜索" else "搜索「$hgQuery」"
-            else -> "最热短剧"
+            else -> Hongguo.category(hgTab)?.let { c -> if (c.group == "题材") "题材 · ${c.name}" else c.name } ?: "短剧"
         }
         st.text = when {
             !hongguoReady -> "红果模块初始化失败：重新安装一次 ZYTV 试试"
@@ -3994,10 +4030,10 @@ class MainActivity : Activity() {
         hgJob = scope.launch {
             try {
                 val page = withContext(Dispatchers.IO) {
-                    when (tab) {
-                        "latest" -> Hongguo.latest(offset, seen)
-                        "search" -> Hongguo.search(query, offset)
-                        else -> Hongguo.hot(offset, seen)
+                    if (tab == "search") {
+                        Hongguo.search(query, offset)
+                    } else {
+                        Hongguo.browse(Hongguo.category(tab) ?: Hongguo.CATEGORIES.first(), offset, seen)
                     }
                 }
                 if (hgTab != tab || hgQuery != query) return@launch
@@ -6982,7 +7018,6 @@ class MainActivity : Activity() {
                     showLive()
                 })
                 "history" -> bar.addView(navTab("最近播放", false) { showHistoryCards() })
-                "sources" -> bar.addView(navTab("片源管理", false) { showSources() })
                 "setup" -> bar.addView(navTab("设置", false) { showSetup() })
             }
         }

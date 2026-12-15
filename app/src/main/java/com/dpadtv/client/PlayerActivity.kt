@@ -106,6 +106,14 @@ class PlayerActivity : Activity() {
     private lateinit var pickerOverlay: FrameLayout
     private lateinit var pickerGrid: GridView
     private lateinit var pickerTitle: TextView
+    /* ---- 选集面板里的「选季」（红果） ---- */
+    private var pickerSeasonRow: LinearLayout? = null
+    private var pickerSeasonScroll: View? = null
+    private var pickerSeasons: List<Hongguo.Season> = emptyList()
+    private var pickerSeasonsLoaded = false
+    /** 面板里正在显示哪一季（剧 ID）；默认就是正在播的这一季 */
+    private var pickerShownSeason = ""
+    private var pickerUrls: List<String> = emptyList()
     private lateinit var prefs: Prefs
 
     private var urls: List<String> = emptyList()
@@ -353,7 +361,7 @@ class PlayerActivity : Activity() {
             },
         )
 
-        // 手机：暂停时右上角出现「✕」关闭按钮（手机没有遥控器的返回键，暂停后要能一下退出）
+        // 手机：点一下呼出控件时，右上角跟着出现「✕」关闭按钮（手机没有遥控器的返回键）
         if (isPhone) {
             val close = TextView(this).apply {
                 text = "✕"
@@ -406,6 +414,18 @@ class PlayerActivity : Activity() {
         )
         progressRow.addView(seekBar)
         progressRow.addView(timeText)
+        if (isPhone) {
+            // 进度条右边：红果多一个「选集」（弹窗选季 + 选集），最右是「全屏 / 退出全屏」
+            if (hasHongguo) {
+                progressRow.addView(barButton("选集") { showEpisodePicker() })
+            }
+            val fs = barButton(rotateLabel()) {
+                toggleOrientation()
+                showProgress()
+            }
+            rotateActionBtn = fs
+            progressRow.addView(fs)
+        }
         root.addView(
             progressRow,
             FrameLayout.LayoutParams(
@@ -425,13 +445,6 @@ class PlayerActivity : Activity() {
             clipToPadding = false
         }
         if (isPhone) {
-            // 横竖屏切换放在最前面：手机上最常用
-            val rotateBtn = actionButton(rotateLabel()) {
-                toggleOrientation()
-                showActions()
-            }
-            rotateActionBtn = rotateBtn
-            actionBar.addView(rotateBtn)
             // 手机没有遥控器的 OK / 返回键：操作栏最前面放「暂停 / 播放」和「退出」
             actionBar.addView(actionButton("⏯ 播放/暂停") {
                 player?.let { if (it.isPlaying) it.pause() else it.play() }
@@ -471,6 +484,9 @@ class PlayerActivity : Activity() {
                     showActions()
                 })
             }
+        }
+        if (hasHongguo && urls.size <= 1) {
+            actionBar.addView(actionButton("选集") { showEpisodePicker() })
         }
         // 直播不生成倍速按钮：直播流倍速没有意义（有些台还会因此音画不同步/直接断）
         if (!isLive) {
@@ -851,8 +867,26 @@ class PlayerActivity : Activity() {
         }
         panel.addView(pickerTitle)
 
+        // 红果：选季一行（第一季 / 第二季 …），点了下面的格子就换成那一季的集数
+        if (hasHongguo) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, 0, 0, dp(12))
+            }
+            pickerSeasonRow = row
+            val sc = HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                isFocusable = false
+                addView(row)
+                visibility = View.GONE
+            }
+            pickerSeasonScroll = sc
+            panel.addView(sc)
+        }
+
         pickerGrid = GridView(this).apply {
-            numColumns = 8
+            numColumns = if (isPhone) 6 else 8
             horizontalSpacing = dp(6)
             verticalSpacing = dp(6)
             stretchMode = GridView.STRETCH_COLUMN_WIDTH
@@ -861,7 +895,7 @@ class PlayerActivity : Activity() {
             // 选中格：淡蓝填充 + 2dp 描边，和主界面列表同一套
             setSelector(Ui.bg(this@PlayerActivity, Ui.ACCENT_SOFT, Ui.R_BTN, 0, 2, Ui.FOCUS))
             adapter = object : BaseAdapter() {
-                override fun getCount() = urls.size
+                override fun getCount() = pickerUrls.size
                 override fun getItem(position: Int): Any = position
                 override fun getItemId(position: Int) = position.toLong()
                 override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
@@ -875,10 +909,11 @@ class PlayerActivity : Activity() {
                         }
                     tv.text = "${position + 1}"
                     // 正在播放的这一集常亮，方便一眼看到自己在哪
+                    val playingSeason = pickerShownSeason.isEmpty() || pickerShownSeason == vodId
                     tv.setTextColor(
                         when {
-                            position == currentIndex -> Ui.ACCENT
-                            prefs.isWatched(urls[position]) -> Ui.TEXT_FAINT
+                            playingSeason && position == currentIndex -> Ui.ACCENT
+                            prefs.isWatched(pickerUrls[position]) -> Ui.TEXT_FAINT
                             else -> Ui.TEXT_DIM
                         },
                     )
@@ -887,8 +922,15 @@ class PlayerActivity : Activity() {
             }
         }
         pickerGrid.setOnItemClickListener { _, _, position, _ ->
+            val other = pickerSeasons.firstOrNull { it.id == pickerShownSeason && it.id != vodId }
+            if (other != null) {
+                // 选的是别的季：换成那一季的整季列表重新开播放页
+                hideEpisodePicker()
+                openSeason(other.id, other.title, other.cover, pickerUrls, position, "切换到${other.label}")
+                return@setOnItemClickListener
+            }
             if (position != currentIndex) {
-                player?.seekTo(position, 0L)
+                player?.seekTo(position, startPositionOf(position))
                 player?.play()
             }
             hideEpisodePicker()
@@ -908,10 +950,13 @@ class PlayerActivity : Activity() {
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.CENTER,
             ).apply {
-                leftMargin = dp(120)
-                rightMargin = dp(120)
+                leftMargin = dp(if (isPhone) 12 else 120)
+                rightMargin = dp(if (isPhone) 12 else 120)
             },
         )
+        // 手机：点面板外面的空白处关闭
+        if (isPhone) pickerOverlay.setOnClickListener { hideEpisodePicker() }
+        panel.isClickable = true
         root.addView(
             pickerOverlay,
             FrameLayout.LayoutParams(
@@ -922,14 +967,15 @@ class PlayerActivity : Activity() {
     }
 
     private fun showEpisodePicker() {
-        if (urls.size <= 1) return
+        if (urls.size <= 1 && !hasHongguo) return
         setActionBarVisible(false)
-        pickerTitle.text = "${seriesTitle.ifEmpty { "选集" }}  ·  共 ${urls.size} 集  ·  返回键关闭"
-        // 高度跟着集数走：3 集就是一行，200 集就滚动，别让空面板占满屏幕
-        val rows = ((urls.size + 7) / 8).coerceIn(1, 5)
-        pickerGrid.layoutParams = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, rows * dp(46),
-        )
+        pickerShownSeason = vodId
+        pickerUrls = urls
+        refreshPickerGrid()
+        if (hasHongguo) {
+            renderSeasonRow()
+            if (!pickerSeasonsLoaded) loadPickerSeasons()
+        }
         pickerOverlay.visibility = View.VISIBLE
         pickerVisible = true
         progressRow.visibility = View.VISIBLE
@@ -937,6 +983,96 @@ class PlayerActivity : Activity() {
         pickerGrid.setSelection(currentIndex)
         pickerGrid.requestFocus()
         updateChrome()
+    }
+
+    /** 按当前显示的那一季刷新标题、网格高度和内容 */
+    private fun refreshPickerGrid() {
+        val shownOther = pickerSeasons.firstOrNull { it.id == pickerShownSeason && it.id != vodId }
+        val name = shownOther?.title ?: seriesTitle.ifEmpty { "选集" }
+        pickerTitle.text = "$name  ·  共 ${pickerUrls.size} 集" + if (isPhone) "" else "  ·  返回键关闭"
+        // 高度跟着集数走：3 集就是一行，200 集就滚动，别让空面板占满屏幕
+        val cols = if (isPhone) 6 else 8
+        val rows = ((pickerUrls.size + cols - 1) / cols).coerceIn(1, if (isPhone) 7 else 5)
+        pickerGrid.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, rows * dp(46),
+        )
+        (pickerGrid.adapter as? BaseAdapter)?.notifyDataSetChanged()
+    }
+
+    private fun loadPickerSeasons() {
+        if (vodId.isEmpty()) return
+        val sid = vodId
+        val title = seriesTitle
+        seasonExecutor.execute {
+            val list = runCatching { Hongguo.seasons(sid, title) }.getOrDefault(emptyList())
+            handler.post {
+                if (isFinishing || isDestroyed) return@post
+                pickerSeasons = list
+                pickerSeasonsLoaded = true
+                if (pickerVisible) renderSeasonRow()
+            }
+        }
+    }
+
+    /** 选季一行：只有一季时不显示 */
+    private fun renderSeasonRow() {
+        val row = pickerSeasonRow ?: return
+        val sc = pickerSeasonScroll ?: return
+        row.removeAllViews()
+        if (pickerSeasons.size <= 1) {
+            sc.visibility = if (!pickerSeasonsLoaded) View.VISIBLE else View.GONE
+            if (!pickerSeasonsLoaded) {
+                row.addView(TextView(this).apply {
+                    text = "正在查找其它季…"
+                    setTextColor(Ui.TEXT_FAINT)
+                    setTextSize(13f)
+                })
+            }
+            return
+        }
+        sc.visibility = View.VISIBLE
+        pickerSeasons.forEach { season ->
+            val active = season.id == pickerShownSeason
+            val playing = season.id == vodId
+            row.addView(actionButton(season.label + if (playing) " · 在看" else "") {
+                selectPickerSeason(season)
+            }.apply {
+                if (active) {
+                    background = Ui.bg(this@PlayerActivity, Ui.ACCENT, Ui.R_BTN)
+                    setTextColor(Ui.ON_ACCENT)
+                }
+            })
+        }
+    }
+
+    private fun selectPickerSeason(season: Hongguo.Season) {
+        if (season.id == pickerShownSeason) return
+        if (season.id == vodId) {
+            pickerShownSeason = vodId
+            pickerUrls = urls
+            renderSeasonRow()
+            refreshPickerGrid()
+            pickerGrid.setSelection(currentIndex)
+            return
+        }
+        pickerTitle.text = "正在打开${season.label}…"
+        seasonExecutor.execute {
+            val eps = runCatching { Hongguo.detail(season.toSearchItem()).episodes }.getOrDefault(emptyList())
+            handler.post {
+                if (isFinishing || isDestroyed || !pickerVisible) return@post
+                if (eps.isEmpty()) {
+                    toast("${season.label}暂时打不开，稍后再试")
+                    refreshPickerGrid()
+                    return@post
+                }
+                pickerShownSeason = season.id
+                pickerUrls = eps
+                renderSeasonRow()
+                refreshPickerGrid()
+                // 落在这一季第一集没看完的那集上
+                pickerGrid.setSelection(eps.indexOfFirst { !prefs.isWatched(it) }.coerceAtLeast(0))
+            }
+        }
     }
 
     private fun hideEpisodePicker() {
@@ -961,7 +1097,8 @@ class PlayerActivity : Activity() {
         val chromeVisible = (::progressRow.isInitialized && progressRow.visibility == View.VISIBLE) ||
             isActionBarVisible() || pickerVisible || titleHold > 0
         titleText.visibility = if (hasError || paused || chromeVisible) View.VISIBLE else View.GONE
-        closeBtn?.visibility = if (hasError || paused || chromeVisible) View.VISIBLE else View.GONE
+        // 关闭按钮跟着「点一下呼出的整套控件」走（操作栏 / 选集面板），不是暂停就出现
+        closeBtn?.visibility = if (isActionBarVisible() || pickerVisible) View.VISIBLE else View.GONE
         updateSpeedBadge()
     }
 
@@ -1076,6 +1213,7 @@ class PlayerActivity : Activity() {
         if (!visible) {
             actionBar.clearFocus()
         }
+        updateChrome()
     }
 
     /** 下键 / 菜单键：呼出操作栏，焦点落到第一个按钮 */
@@ -1919,23 +2057,29 @@ class PlayerActivity : Activity() {
     /** 换成下一季的整季列表开一个新的播放页（选集、历史、片头片尾都按新的一季来），本页关掉 */
     private fun startNextSeason(note: String) {
         val next = nextSeason ?: return
-        if (isFinishing) return
-        persistProgress()
+        // 本季最后一集算看完
         urls.getOrNull(currentIndex)?.let { prefs.markWatched(it) }
         // 下一季之前看过几集：从第一集没看完的开始
         val start = next.urls.indexOfFirst { !prefs.isWatched(it) }.coerceAtLeast(0)
-        // 「继续观看」里一部剧只留一条：看完的这一季让位给下一季
+        openSeason(next.id, next.title, next.cover, next.urls, start, note)
+    }
+
+    /** 打开红果的另一季（下一季 / 选集面板里选的季），从 [start] 集开始 */
+    private fun openSeason(id: String, title: String, cover: String, eps: List<String>, start: Int, note: String) {
+        if (isFinishing || eps.isEmpty()) return
+        persistProgress()
+        // 「继续观看」里一部剧只留一条：让位给新打开的这一季
         if (seriesKey.isNotEmpty()) prefs.removeHistory(seriesKey)
-        Toast.makeText(this, "$note：${next.title}", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "$note：$title", Toast.LENGTH_SHORT).show()
         startActivity(android.content.Intent(this, PlayerActivity::class.java).apply {
-            putStringArrayListExtra(EXTRA_URLS, ArrayList(next.urls))
-            putExtra(EXTRA_INDEX, start)
-            putExtra(EXTRA_TITLE, next.title)
-            putExtra(EXTRA_COVER, next.cover)
-            putExtra(EXTRA_SERIES_KEY, Hongguo.seriesKey(next.id))
+            putStringArrayListExtra(EXTRA_URLS, ArrayList(eps))
+            putExtra(EXTRA_INDEX, start.coerceIn(0, eps.lastIndex))
+            putExtra(EXTRA_TITLE, title)
+            putExtra(EXTRA_COVER, cover)
+            putExtra(EXTRA_SERIES_KEY, Hongguo.seriesKey(id))
             putExtra(EXTRA_SOURCE_NAME, Hongguo.SOURCE_NAME)
             putExtra(EXTRA_SOURCE_URL, Hongguo.SOURCE_URL)
-            putExtra(EXTRA_VOD_ID, next.id)
+            putExtra(EXTRA_VOD_ID, id)
         })
         finish()
     }
@@ -2159,7 +2303,22 @@ class PlayerActivity : Activity() {
     private fun isLandscapeNow(): Boolean =
         resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
 
-    private fun rotateLabel(): String = if (isLandscapeNow()) "⤓ 竖屏" else "⤢ 横屏"
+    private fun rotateLabel(): String = if (isLandscapeNow()) "⤓ 退出全屏" else "⛶ 全屏"
+
+    /** 进度条右侧的小按钮（手机）：半透明胶囊，点一下生效 */
+    private fun barButton(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
+        text = label
+        setTextColor(Ui.TEXT)
+        setTextSize(13f)
+        gravity = Gravity.CENTER
+        setPadding(dp(12), dp(6), dp(12), dp(6))
+        background = Ui.bg(this@PlayerActivity, 0x33FFFFFF, Ui.R_BTN)
+        isClickable = true
+        setOnClickListener { onClick() }
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply { leftMargin = dp(10) }
+    }
 
     /**
      * 点「横屏 / 竖屏」：先强制转过去；等手机真的被转到那个方向后，再交还给传感器 ——
