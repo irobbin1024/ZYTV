@@ -36,3 +36,6 @@ Thumbs.db
 
 # 助手发送文件时生成的副本
 Claude outputs/
+
+# tools/tv-crash.sh 从电视拉下来的闪退记录
+crash-logs/

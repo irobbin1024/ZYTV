@@ -240,6 +240,10 @@ class MainActivity : Activity() {
         hongguoReady = runCatching { Hongguo.init(this) }.isSuccess
         Quark.init(this)
         Bili.init(this)
+        // 闪退记录：装上未捕获异常处理；后台看看上次是不是闪退了（有就弹提示）
+        CrashLog.install(this)
+        CrashLog.setContext("页面", "主界面")
+        checkLastCrash()
         maybeCheckUpdate()
 
         // 电视横屏不变；手机竖屏用（清单里不再写死横屏）
@@ -2069,6 +2073,12 @@ class MainActivity : Activity() {
         server.addView(settingRow("清理缓存", cacheSummary()) { showClearCache() })
         col.addView(server)
 
+        col.addView(sectionLabel("诊断"))
+        col.addView(card().apply {
+            val n = CrashLog.reports(this@MainActivity).size
+            addView(settingRow("闪退记录", if (n == 0) "没有" else "$n 条") { showCrashReports() })
+        })
+
         col.addView(
             button("返回首页", primary = true) { showRecommend() },
             LinearLayout.LayoutParams(
@@ -2077,6 +2087,86 @@ class MainActivity : Activity() {
         )
         footerView = githubFooter().also { col.addView(it) }
         setScreen(ScrollView(this).apply { addView(col) })
+    }
+
+    /* --------------------------------------------------------- 闪退记录 */
+
+    /** 启动时：后台补写上次进程的闪退报告；有新的就提示一下 */
+    private fun checkLastCrash() {
+        scope.launch {
+            val fresh = withContext(Dispatchers.IO) { runCatching { CrashLog.collect(this@MainActivity) }.getOrDefault(emptyList()) }
+            val latest = fresh.firstOrNull() ?: return@launch
+            if (isFinishing || isDestroyed) return@launch
+            AlertDialog.Builder(this@MainActivity)
+                .setTitle("ZYTV 上次闪退了")
+                .setMessage(
+                    CrashLog.summary(latest) +
+                        (if (fresh.size > 1) "\n（另有 ${fresh.size - 1} 条）" else "") +
+                        "\n\n已自动记下当时在播什么、解码器、最近的操作和出错位置。" +
+                        "\n在 Mac 上运行 bash tools/tv-crash.sh 把记录拉到工程里，就能分析原因、修复。" +
+                        "\n以后也可以在 设置 → 诊断 → 闪退记录 里查看。",
+                )
+                .setPositiveButton("知道了", null)
+                .setNeutralButton("查看详情") { _, _ -> showCrashReport(latest) }
+                .show()
+        }
+    }
+
+    private fun showCrashReports() {
+        val files = CrashLog.reports(this)
+        if (files.isEmpty()) {
+            toast("还没有闪退记录")
+            return
+        }
+        val labels = files.map { CrashLog.summary(it) }.toMutableList()
+        labels += "清空全部闪退记录"
+        AlertDialog.Builder(this)
+            .setTitle("闪退记录（最近 ${files.size} 条）")
+            .setItems(labels.toTypedArray()) { _, which ->
+                if (which < files.size) {
+                    showCrashReport(files[which])
+                } else {
+                    AlertDialog.Builder(this)
+                        .setTitle("清空全部闪退记录？")
+                        .setPositiveButton("清空") { _, _ ->
+                            CrashLog.clear(this)
+                            toast("已清空")
+                            if (currentScreen == "setup") showSetup()
+                        }
+                        .setNegativeButton("取消", null)
+                        .show()
+                }
+            }
+            .setNegativeButton("关闭", null)
+            .show()
+    }
+
+    /** 一份报告的全文（长报告只显示前面，完整内容用 tools/tv-crash.sh 拉到 Mac 上看） */
+    private fun showCrashReport(file: java.io.File) {
+        val text = runCatching { file.readText() }.getOrDefault("读取失败")
+        val shown = if (text.length > 60_000) text.take(60_000) + "\n\n……（太长，完整内容用 tools/tv-crash.sh 拉到 Mac 上看）" else text
+        val tv = TextView(this).apply {
+            this.text = shown
+            setTextSize(12f)
+            setTextColor(TEXT_COLOR)
+            typeface = Typeface.MONOSPACE
+            setTextIsSelectable(false)
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+        }
+        val sc = ScrollView(this).apply {
+            isFocusable = true
+            addView(tv)
+        }
+        AlertDialog.Builder(this)
+            .setTitle(CrashLog.summary(file))
+            .setView(sc)
+            .setPositiveButton("关闭", null)
+            .setNegativeButton("删除这条") { _, _ ->
+                file.delete()
+                toast("已删除")
+                if (currentScreen == "setup") showSetup()
+            }
+            .show()
     }
 
     /** 设置页右侧的「当前值」摘要：一行字说清现在是什么状态，省得点进去才知道 */
@@ -6571,6 +6661,7 @@ class MainActivity : Activity() {
         vodId: String = "",
     ) {
         if (urls.isEmpty()) return
+        CrashLog.breadcrumb("打开播放：$title（${if (isLive) "直播" else sourceName.ifEmpty { "点播" }}，第 ${index + 1}/${urls.size} 项）")
         // 直播统一走服务端代理：地方台直连经常被地区限制或断流，网页版就是靠代理播的
         // B 站直播间（bililive://）不走代理：播放器现场取地址
         val finalUrls = if (isLive) urls.map { if (Bili.isLive(it)) it else api.proxyUrl(it) } else urls

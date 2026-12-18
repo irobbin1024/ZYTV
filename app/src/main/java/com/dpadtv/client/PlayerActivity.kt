@@ -182,6 +182,14 @@ class PlayerActivity : Activity() {
     private val saveTick = object : Runnable {
         override fun run() {
             persistProgress()
+            player?.let { p ->
+                CrashLog.setContext(
+                    "进度",
+                    formatTime(p.currentPosition.coerceAtLeast(0L)) + " / " + formatTime(p.duration.coerceAtLeast(0L)) +
+                        "  ·  缓冲到 " + formatTime(p.bufferedPosition.coerceAtLeast(0L)) +
+                        "  ·  倍速 " + p.playbackParameters.speed,
+                )
+            }
             handler.postDelayed(this, SAVE_INTERVAL_MS)
         }
     }
@@ -248,6 +256,8 @@ class PlayerActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 闪退记录（幂等；进程被回收后直接恢复到播放页时主界面那次不存在）
+        CrashLog.install(this)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         hideSystemUi()
         // 和主界面同一个口径：设置里的「设备模式」优先，其次自动识别
@@ -281,6 +291,14 @@ class PlayerActivity : Activity() {
         }
         if (!isLive && urls.any { Quark.isQuark(it) }) Quark.init(this)
         if (urls.any { Bili.isBili(it) || Bili.isLive(it) }) Bili.init(this)
+        CrashLog.clearContext("")
+        CrashLog.setContext("页面", "播放页")
+        CrashLog.setContext("片名", seriesTitle)
+        CrashLog.setContext("来源", listOf(sourceName, sourceUrl).filter { it.isNotEmpty() }.joinToString(" · "))
+        CrashLog.setContext("类型", (if (isLive) "直播" else "点播") + " · 共 ${urls.size} 项")
+        CrashLog.setContext("解码设置", when (prefs.decodeMode) { 1 -> "软解"; 2 -> "硬解"; else -> "自动" })
+        CrashLog.breadcrumb("打开播放页：$seriesTitle（${urls.size} 项，从第 ${currentIndex + 1} 项开始）")
+        crashContextEpisode()
         if (!isLive) {
             // 没带剧集标识但确实是一整季（老入口）：用片名 + 首集地址兜一个，照样能按剧记历史
             if (seriesKey.isEmpty() && urls.size > 1) {
@@ -687,6 +705,72 @@ class PlayerActivity : Activity() {
                 if (com.dpadtv.client.BuildConfig.DEBUG) {
                     exo.addAnalyticsListener(androidx.media3.exoplayer.util.EventLogger())
                 }
+                // 闪退现场：解码器名字、音视频格式（原生崩溃多半出在某个解码器 + 某种格式上）、掉帧和解码器报错
+                exo.addAnalyticsListener(object : androidx.media3.exoplayer.analytics.AnalyticsListener {
+                    override fun onVideoDecoderInitialized(
+                        eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
+                        decoderName: String,
+                        initializedTimestampMs: Long,
+                        initializationDurationMs: Long,
+                    ) {
+                        CrashLog.setContext("视频解码器", decoderName)
+                        CrashLog.breadcrumb("视频解码器：$decoderName")
+                    }
+
+                    override fun onAudioDecoderInitialized(
+                        eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
+                        decoderName: String,
+                        initializedTimestampMs: Long,
+                        initializationDurationMs: Long,
+                    ) {
+                        CrashLog.setContext("音频解码器", decoderName)
+                    }
+
+                    override fun onVideoInputFormatChanged(
+                        eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
+                        format: androidx.media3.common.Format,
+                        decoderReuseEvaluation: androidx.media3.exoplayer.DecoderReuseEvaluation?,
+                    ) {
+                        CrashLog.setContext(
+                            "视频格式",
+                            "${format.sampleMimeType} ${format.codecs.orEmpty()} ${format.width}x${format.height}" +
+                                " ${if (format.frameRate > 0) "%.2ffps".format(format.frameRate) else ""} ${format.bitrate / 1000}kbps",
+                        )
+                    }
+
+                    override fun onAudioInputFormatChanged(
+                        eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
+                        format: androidx.media3.common.Format,
+                        decoderReuseEvaluation: androidx.media3.exoplayer.DecoderReuseEvaluation?,
+                    ) {
+                        CrashLog.setContext(
+                            "音频格式",
+                            "${format.sampleMimeType} ${format.codecs.orEmpty()} ${format.sampleRate}Hz ${format.channelCount}ch",
+                        )
+                    }
+
+                    override fun onDroppedVideoFrames(
+                        eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
+                        droppedFrames: Int,
+                        elapsedMs: Long,
+                    ) {
+                        if (droppedFrames >= 10) CrashLog.breadcrumb("掉帧 $droppedFrames（$elapsedMs ms 内）")
+                    }
+
+                    override fun onVideoCodecError(
+                        eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
+                        videoCodecError: Exception,
+                    ) {
+                        CrashLog.breadcrumb("视频解码器报错：${videoCodecError.javaClass.simpleName}: ${videoCodecError.message.orEmpty().take(160)}")
+                    }
+
+                    override fun onAudioCodecError(
+                        eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
+                        audioCodecError: Exception,
+                    ) {
+                        CrashLog.breadcrumb("音频解码器报错：${audioCodecError.javaClass.simpleName}: ${audioCodecError.message.orEmpty().take(160)}")
+                    }
+                })
 
                 exo.addListener(object : Player.Listener {
                     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
@@ -699,6 +783,8 @@ class PlayerActivity : Activity() {
                         if (!isLive) exo.pauseAtEndOfMediaItems = !prefs.autoNext
                         hideUpNext()
                         currentIndex = exo.currentMediaItemIndex
+                        crashContextEpisode()
+                        CrashLog.breadcrumb("换到第 ${currentIndex + 1} 项（原因 $reason）")
                         hasError = false
                         baseText = labelFor(currentIndex)
                         if (!hasError) {
@@ -716,6 +802,14 @@ class PlayerActivity : Activity() {
                     }
 
                     override fun onPlaybackStateChanged(playbackState: Int) {
+                        CrashLog.breadcrumb(
+                            "播放状态：" + when (playbackState) {
+                                Player.STATE_BUFFERING -> "缓冲"
+                                Player.STATE_READY -> "就绪"
+                                Player.STATE_ENDED -> "结束"
+                                else -> "空闲"
+                            } + " @ " + formatTime(exo.currentPosition.coerceAtLeast(0L)),
+                        )
                         if (playbackState == Player.STATE_READY) liveRetry = 0
                         // 时长要等首帧格式出来才知道，弹幕的分段加载依赖它
                         if (playbackState == Player.STATE_READY) danmaku?.sync(exo, currentUrl())
@@ -757,6 +851,11 @@ class PlayerActivity : Activity() {
                     }
 
                     override fun onPlayerError(error: PlaybackException) {
+                        CrashLog.breadcrumb(
+                            "播放出错：${error.errorCodeName}" +
+                                generateSequence<Throwable>(error) { it.cause }.take(4)
+                                    .joinToString(" ← ") { " ${it.javaClass.simpleName}: ${it.message.orEmpty().take(120)}" },
+                        )
                         // B 站（视频 / 直播）：地址可能过期了，下次加载重新取（直播重连时也就拿到新地址）
                         if (Bili.isBili(currentUrl()) || Bili.isLive(currentUrl())) Bili.evict(currentUrl())
                         // 直播的错误基本都不是「台挂了」，而是分片层面的问题（短窗口滑走、
@@ -1426,6 +1525,14 @@ class PlayerActivity : Activity() {
     }
 
     private fun currentUrl(): String = urls.getOrNull(currentIndex).orEmpty()
+
+    /** 闪退现场：当前是第几项、地址（太长截断） */
+    private fun crashContextEpisode() {
+        CrashLog.setContext("当前项", "${currentIndex + 1}/${urls.size}  ${labelFor(currentIndex)}")
+        CrashLog.setContext("地址", currentUrl().take(300))
+        CrashLog.setContext("视频格式", null)
+        CrashLog.setContext("音频格式", null)
+    }
 
     private fun labelFor(index: Int): String {
         // 有逐项标题（直播的频道名 / 分集标题）时优先用它，切台后片名才会跟着变
@@ -2376,6 +2483,9 @@ class PlayerActivity : Activity() {
     }
 
     override fun onDestroy() {
+        CrashLog.breadcrumb("关闭播放页")
+        CrashLog.clearContext("")
+        CrashLog.setContext("页面", "主界面")
         orientationListener?.disable()
         orientationListener = null
         handler.removeCallbacks(saveTick)
