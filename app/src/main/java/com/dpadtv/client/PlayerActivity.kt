@@ -212,6 +212,36 @@ class PlayerActivity : Activity() {
 
     private val clearPendingSeek = Runnable { pendingSeek = -1L }
 
+    /** 真的卡住 250ms 以上才亮「缓冲中」：瞬间的缓冲（切集、拖动）不闪一下 */
+    private val showBuffering = Runnable {
+        val p = player ?: return@Runnable
+        if (p.playbackState == Player.STATE_BUFFERING && !p.isPlaying) {
+            bufferingBox.visibility = View.VISIBLE
+            speedText.visibility = View.VISIBLE
+            handler.removeCallbacks(speedTick)
+            handler.post(speedTick)
+        }
+    }
+
+    /**
+     * 「缓冲中」只跟播放器的实际状态走：正在缓冲才显示，一开始播放（就绪 / 播放中）立刻收起。
+     * 以前切集时直接把它设成可见，等「缓冲结束」回调去关；可下一集早已预加载好时播放器根本不进缓冲状态，
+     * 这个回调就不会来，于是一边播一边挂着「缓冲中」。
+     */
+    private fun syncBuffering() {
+        if (!::bufferingBox.isInitialized) return
+        val p = player
+        val buffering = p != null && p.playbackState == Player.STATE_BUFFERING && !p.isPlaying
+        handler.removeCallbacks(showBuffering)
+        if (buffering) {
+            if (bufferingBox.visibility != View.VISIBLE) handler.postDelayed(showBuffering, 250L)
+        } else {
+            bufferingBox.visibility = View.GONE
+            speedText.visibility = View.GONE
+            handler.removeCallbacks(speedTick)
+        }
+    }
+
     /** 片头片尾 / 下一集倒计时的巡检：和控制条刷新分开，控制条收起时也得一直跑 */
     private val skipTick = object : Runnable {
         override fun run() {
@@ -792,7 +822,7 @@ class PlayerActivity : Activity() {
                             titleText.text = baseText
                             titleText.setTextColor(Ui.TEXT)
                         }
-                        bufferingBox.visibility = View.VISIBLE
+                        syncBuffering()
                         updateChrome()
                         // 切集时把片名闪一下：不然自动连播时用户不知道放到第几集了
                         flashTitle()
@@ -814,13 +844,7 @@ class PlayerActivity : Activity() {
                         if (playbackState == Player.STATE_READY) liveRetry = 0
                         // 时长要等首帧格式出来才知道，弹幕的分段加载依赖它
                         if (playbackState == Player.STATE_READY) danmaku?.sync(exo, currentUrl())
-                        val buffering = playbackState == Player.STATE_BUFFERING
-                        bufferingBox.visibility = if (buffering) View.VISIBLE else View.GONE
-                        speedText.visibility = if (buffering) View.VISIBLE else View.GONE
-                        handler.removeCallbacks(speedTick)
-                        if (buffering) {
-                            handler.post(speedTick)
-                        }
+                        syncBuffering()
                         if (playbackState == Player.STATE_ENDED) {
                             if (!isLive) prefs.markWatched(currentUrl()) else prefs.clearProgress(currentUrl())
                             hideUpNext()
@@ -843,6 +867,8 @@ class PlayerActivity : Activity() {
                     }
 
                     override fun onIsPlayingChanged(isPlaying: Boolean) {
+                        // 开始播放的一刻一定收起「缓冲中」
+                        syncBuffering()
                         updatePlayPauseIcon()
                         updateChrome()
                         // 缓冲时 isPlaying 同样会变 false：那种时刻只要中央的转圈 + 网速，
@@ -1568,7 +1594,7 @@ class PlayerActivity : Activity() {
         // UnexpectedLoaderException: IllegalArgumentException（表面又是「流中断」）
         p.playWhenReady = true
         p.seekTo(target, 0L)
-        bufferingBox.visibility = View.VISIBLE
+        syncBuffering()
         toast(if (delta > 0) "下一个频道：${nameOf(target)}" else "上一个频道：${nameOf(target)}")
         showProgress()
     }
