@@ -400,8 +400,40 @@ class Prefs(ctx: Context) {
 
     fun clearSeriesSkip(title: String) {
         val h = title.trim().hashCode()
-        sp.edit().remove("skip:$h").putString("skipn:$h", title.trim()).putLong("skipt:$h", now()).apply()
+        sp.edit().remove("skip:$h").remove("skipoff:$h").putString("skipn:$h", title.trim()).putLong("skipt:$h", now()).apply()
     }
+
+    /**
+     * 这部剧是否自动跳过片头片尾。跳过只针对具体的剧：设置过片头 / 片尾的剧默认开，
+     * 在播放菜单里可以单独关掉（时长保留，再打开就恢复）；没设置过的剧什么都不跳。
+     */
+    fun seriesSkipEnabled(title: String): Boolean =
+        !sp.getBoolean("skipoff:" + title.trim().hashCode(), false)
+
+    fun setSeriesSkipEnabled(title: String, enabled: Boolean) {
+        val h = title.trim().hashCode()
+        sp.edit().putBoolean("skipoff:$h", !enabled).putString("skipn:$h", title.trim()).putLong("skipt:$h", now()).apply()
+    }
+
+    /** 设置过片头片尾的剧：(片名, 片头毫秒, 片尾毫秒, 是否开着)，最近设置的在前 */
+    fun skippedSeries(): List<SkipEntry> {
+        val all = sp.all
+        return all.keys.filter { it.startsWith("skip:") }.mapNotNull { key ->
+            val h = key.removePrefix("skip:")
+            val name = all["skipn:$h"] as? String ?: return@mapNotNull null
+            val parts = (all[key] as? String)?.split(',') ?: return@mapNotNull null
+            if (parts.size != 2) return@mapNotNull null
+            SkipEntry(
+                title = name,
+                introMs = parts[0].toLongOrNull() ?: 0L,
+                outroMs = parts[1].toLongOrNull() ?: 0L,
+                enabled = all["skipoff:$h"] != true,
+                updatedAt = all["skipt:$h"] as? Long ?: 0L,
+            )
+        }.sortedByDescending { it.updatedAt }
+    }
+
+    data class SkipEntry(val title: String, val introMs: Long, val outroMs: Long, val enabled: Boolean, val updatedAt: Long)
 
     /* ------------------------------------------------------------- 手机遥控 */
 

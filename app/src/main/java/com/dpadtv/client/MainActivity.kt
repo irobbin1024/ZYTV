@@ -1875,6 +1875,40 @@ class MainActivity : Activity() {
         }
     }
 
+    /** 设置过片头片尾的剧：开关 / 清除 */
+    private fun showSkippedSeries() {
+        val list = prefs.skippedSeries()
+        if (list.isEmpty()) {
+            AlertDialog.Builder(this)
+                .setTitle("按剧跳过片头片尾")
+                .setMessage("跳过片头片尾是针对具体某部剧的：播放时按遥控器 ↑（或操作栏「片头片尾」），" +
+                    "在片头结束 / 片尾开始的位置标记一下，这部剧以后每一集都会自动跳过。没标记过的剧不会跳。")
+                .setPositiveButton("知道了", null)
+                .show()
+            return
+        }
+        fun t(ms: Long) = if (ms <= 0) "不跳" else formatTime(ms)
+        val labels = list.map { e ->
+            "《${e.title}》  片头 ${t(e.introMs)} · 片尾 ${t(e.outroMs)}" + if (e.enabled) "" else "（已关闭）"
+        }
+        AlertDialog.Builder(this)
+            .setTitle("按剧跳过片头片尾（${list.size} 部）")
+            .setItems(labels.toTypedArray()) { _, which ->
+                val e = list[which]
+                AlertDialog.Builder(this)
+                    .setTitle("《${e.title}》")
+                    .setItems(arrayOf(if (e.enabled) "关闭自动跳过" else "开启自动跳过", "清除这部剧的设置")) { _, i ->
+                        if (i == 0) prefs.setSeriesSkipEnabled(e.title, !e.enabled) else prefs.clearSeriesSkip(e.title)
+                        showSkippedSeries()
+                        if (currentScreen == "playsettings") showPlaySettings()
+                    }
+                    .setNegativeButton("返回", null)
+                    .show()
+            }
+            .setNegativeButton("关闭", null)
+            .show()
+    }
+
     private fun chooseOption(title: String, options: List<String>, current: Int, onPick: (Int) -> Unit) {
         AlertDialog.Builder(this)
             .setTitle(title)
@@ -1925,36 +1959,12 @@ class MainActivity : Activity() {
             }
         })
         c.addView(divider())
-        c.addView(settingRow("自动跳过片头片尾", if (prefs.skipIntroOutro) "开" else "关") {
-            chooseOption("自动跳过片头片尾", listOf("开", "关"), if (prefs.skipIntroOutro) 0 else 1) { i ->
-                prefs.skipIntroOutro = (i == 0)
-                showPlaySettings()
-            }
-        })
-        c.addView(divider())
-        val skipSecs = listOf(0, 30, 60, 90, 120, 150, 180)
-        fun skipLabel(sec: Int) = if (sec == 0) "不跳" else if (sec % 60 == 0) "${sec / 60} 分钟" else "${sec / 60} 分 ${sec % 60} 秒"
-        c.addView(settingRow("默认片头时长", skipLabel(prefs.defaultIntroSec)) {
-            chooseOption(
-                "默认片头时长（播放时按 ↓ →「片头片尾」可按剧单独设置）",
-                skipSecs.map { skipLabel(it) },
-                skipSecs.indexOf(prefs.defaultIntroSec).coerceAtLeast(0),
-            ) { i ->
-                prefs.defaultIntroSec = skipSecs[i]
-                showPlaySettings()
-            }
-        })
-        c.addView(divider())
-        c.addView(settingRow("默认片尾时长", skipLabel(prefs.defaultOutroSec)) {
-            chooseOption(
-                "默认片尾时长（到点直接进下一集）",
-                skipSecs.map { skipLabel(it) },
-                skipSecs.indexOf(prefs.defaultOutroSec).coerceAtLeast(0),
-            ) { i ->
-                prefs.defaultOutroSec = skipSecs[i]
-                showPlaySettings()
-            }
-        })
+        // 跳过片头片尾只针对具体的剧：在播放页按 ↑（或操作栏「片头片尾」）给这部剧标记，这里只列出来管理
+        val skipped = prefs.skippedSeries()
+        c.addView(settingRow(
+            "按剧跳过片头片尾",
+            if (skipped.isEmpty()) "还没有" else "已设置 ${skipped.size} 部",
+        ) { showSkippedSeries() })
         c.addView(divider())
         c.addView(settingRow("记住播放进度", if (prefs.resumeEnabled) "开" else "关") {
             chooseOption("记住播放进度", listOf("开", "关"), if (prefs.resumeEnabled) 0 else 1) { i ->
@@ -2185,7 +2195,7 @@ class MainActivity : Activity() {
             else -> "自动解码"
         }
         return (if (prefs.autoNext) "连播" else "单集") +
-            (if (prefs.skipIntroOutro) " · 跳片头片尾" else "") + " · " + decode +
+            " · " + decode +
             " · " + prefs.seekStepSeconds + " 秒"
     }
 

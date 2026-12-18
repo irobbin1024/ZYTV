@@ -1611,18 +1611,16 @@ class PlayerActivity : Activity() {
 
     /* ------------------------------------------------------------ 跳过片头片尾 */
 
-    /** 本剧单独设置优先，没有就用全局默认；总开关关掉时两者都是 0 */
+    /**
+     * 跳过片头片尾只针对具体的剧：这部剧设置过才跳（并且没在菜单里单独关掉），
+     * 没设置过的剧什么都不跳 —— 不再有全局默认时长。
+     */
     private fun loadSkipSettings() {
-        if (!prefs.skipIntroOutro) {
-            introMs = 0L
-            outroMs = 0L
-            skipFromSeries = false
-            return
-        }
         val own = prefs.seriesSkip(seriesTitle)
         skipFromSeries = own != null
-        introMs = own?.first ?: prefs.defaultIntroSec * 1000L
-        outroMs = own?.second ?: prefs.defaultOutroSec * 1000L
+        val on = own != null && prefs.seriesSkipEnabled(seriesTitle)
+        introMs = if (on) own!!.first else 0L
+        outroMs = if (on) own!!.second else 0L
     }
 
     private fun buildSkipViews(root: FrameLayout) {
@@ -1817,19 +1815,23 @@ class PlayerActivity : Activity() {
         val dur = p.duration
         val remain = if (dur > 0) (dur - pos).coerceAtLeast(0L) else 0L
         val name = seriesTitle.trim()
-        val scope = if (skipFromSeries) "本剧" else "默认"
-        val title = (if (name.isNotEmpty()) "《$name》  " else "") +
-            "片头 " + (if (introMs > 0) formatTime(introMs) else "不跳") +
-            " · 片尾 " + (if (outroMs > 0) formatTime(outroMs) else "不跳") + "（$scope）"
+        val own = if (name.isNotEmpty()) prefs.seriesSkip(name) else null
+        val enabled = name.isNotEmpty() && prefs.seriesSkipEnabled(name)
+        val title = (if (name.isNotEmpty()) "《$name》  " else "") + when {
+            own == null -> "本剧还没设置片头片尾"
+            else -> "片头 " + (if (own.first > 0) formatTime(own.first) else "不跳") +
+                " · 片尾 " + (if (own.second > 0) formatTime(own.second) else "不跳") +
+                if (enabled) "" else "（已关闭）"
+        }
         val items = mutableListOf<Pair<String, () -> Unit>>()
         if (name.isNotEmpty()) {
             items += "⏮  设为片头：当前 ${formatTime(pos)} 之前都是片头" to {
                 if (dur > 0 && pos > dur / 2) {
                     toast("当前位置已经过了一半，不像片头，没有保存")
                 } else {
-                    val outro = prefs.seriesSkip(name)?.second ?: outroMs
+                    val outro = prefs.seriesSkip(name)?.second ?: 0L
                     prefs.saveSeriesSkip(name, pos, outro)
-                    if (!prefs.skipIntroOutro) prefs.skipIntroOutro = true
+                    prefs.setSeriesSkipEnabled(name, true)
                     loadSkipSettings()
                     introHandledFor = p.currentMediaItemIndex
                     toast("已保存：《$name》每集自动跳过前 ${formatTime(pos)}")
@@ -1840,9 +1842,9 @@ class PlayerActivity : Activity() {
                     if (remain > dur / 2) {
                         toast("离结尾还有一大半，不像片尾，没有保存")
                     } else {
-                        val intro = prefs.seriesSkip(name)?.first ?: introMs
+                        val intro = prefs.seriesSkip(name)?.first ?: 0L
                         prefs.saveSeriesSkip(name, intro, remain)
-                        if (!prefs.skipIntroOutro) prefs.skipIntroOutro = true
+                        prefs.setSeriesSkipEnabled(name, true)
                         loadSkipSettings()
                         // 刚标完就停在片尾点上：这一集不立刻弹走，从下一集开始生效
                         outroHandledFor = p.currentMediaItemIndex
@@ -1850,19 +1852,20 @@ class PlayerActivity : Activity() {
                     }
                 }
             }
-            if (skipFromSeries) {
+            if (own != null) {
+                // 开关只管这一部剧
+                items += ("本剧自动跳过：" + (if (enabled) "开" else "关")) to {
+                    prefs.setSeriesSkipEnabled(name, !enabled)
+                    loadSkipSettings()
+                    introHandledFor = p.currentMediaItemIndex
+                    toast(if (!enabled) "《$name》已开启自动跳过" else "《$name》已关闭自动跳过")
+                }
                 items += "↺  清除本剧的片头片尾" to {
                     prefs.clearSeriesSkip(name)
                     loadSkipSettings()
                     toast("已清除《$name》的片头片尾设置")
                 }
             }
-        }
-        items += ("自动跳过片头片尾：" + (if (prefs.skipIntroOutro) "开" else "关")) to {
-            prefs.skipIntroOutro = !prefs.skipIntroOutro
-            loadSkipSettings()
-            introHandledFor = p.currentMediaItemIndex
-            toast(if (prefs.skipIntroOutro) "已开启自动跳过" else "已关闭自动跳过")
         }
         items += ("倍速：" + speedLabel(p.playbackParameters.speed)) to { showSpeedMenu(resumeAfter = wasPlaying) }
         if (danmaku != null) {
