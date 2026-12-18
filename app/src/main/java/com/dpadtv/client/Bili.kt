@@ -62,6 +62,20 @@ object Bili {
         val live: Long = 0,
         /** 附加说明：历史记录的「看到 12:34」、直播的分区名 */
         val note: String = "",
+        /** UP 主 / 主播头像 */
+        val face: String = "",
+        /** 弹幕数 */
+        val danmaku: Long = 0,
+        /** 发布时间（秒） */
+        val pubdate: Long = 0,
+        /** 番剧 / 影视：season_id（> 0 表示这是一部剧，卡片用竖版海报） */
+        val season: Long = 0,
+        /** 番剧卡片的简介 / 影视类型地区 */
+        val desc: String = "",
+        /** 番剧：「全 13 话」「更新至第 5 话」 */
+        val total: String = "",
+        /** 角标：「会员专享」「独家」…… */
+        val badge: String = "",
     )
 
     data class Page(val items: List<Video>, val hasMore: Boolean, val next: Int)
@@ -78,6 +92,14 @@ object Bili {
         val views: Long,
         val pubdate: Long,
         val parts: List<Part>,
+        val duration: Int = 0,
+        val ownerMid: Long = 0,
+        val ownerFace: String = "",
+        val danmaku: Long = 0,
+        val likes: Long = 0,
+        val coins: Long = 0,
+        val favorites: Long = 0,
+        val replies: Long = 0,
     ) {
         val episodes: List<String> get() = parts.map { episodeUrl(bvid, it.cid) }
         val partTitles: List<String> get() = if (parts.size > 1) parts.map { it.title } else emptyList()
@@ -150,7 +172,7 @@ object Bili {
     }
 
     fun category(id: String): Category? =
-        tabs().firstOrNull { it.id == id } ?: (CATEGORIES + LIVE_CATEGORIES + MY_CATEGORIES).firstOrNull { it.id == id }
+        tabs().firstOrNull { it.id == id } ?: (CATEGORIES + LIVE_CATEGORIES + MY_CATEGORIES + PGC_CATEGORIES).firstOrNull { it.id == id }
 
     /* ------------------------------------------------------------ 伪地址 */
 
@@ -171,7 +193,7 @@ object Bili {
 
     /** bili://v/<bvid>/<cid> → (bvid, cid) */
     fun parseEpisode(url: String): Pair<String, Long>? {
-        if (!isBili(url)) return null
+        if (!url.startsWith("$SCHEME://v/")) return null
         val parts = url.removePrefix("$SCHEME://v/").split('/')
         val bvid = parts.getOrNull(0).orEmpty()
         val cid = parts.getOrNull(1)?.substringBefore('?')?.toLongOrNull() ?: return null
@@ -270,16 +292,146 @@ object Bili {
         if (sp == null) sp = ctx.applicationContext.getSharedPreferences("bili", Context.MODE_PRIVATE)
     }
 
-    private fun loginCookie(): String = sp?.getString("cookie", "").orEmpty()
+    /* ---- 设置 ---- */
+
+    /** 编码偏好：0 自动 / 1 AVC / 2 HEVC / 3 AV1 */
+    var settingCodec: Int
+        get() = sp?.getInt("set_codec", 0) ?: 0
+        set(v) { sp?.edit()?.putInt("set_codec", v)?.apply(); manifests.clear() }
+
+    /** 只加载最高清晰度 */
+    var settingTopOnly: Boolean
+        get() = sp?.getBoolean("set_top", false) ?: false
+        set(v) { sp?.edit()?.putBoolean("set_top", v)?.apply(); manifests.clear() }
+
+    /** 过滤超过 60 帧的视频 */
+    var settingNo60: Boolean
+        get() = sp?.getBoolean("set_no60", false) ?: false
+        set(v) { sp?.edit()?.putBoolean("set_no60", v)?.apply(); manifests.clear() }
+
+    /** 不用 PCDN / MCDN 节点（有主 CDN 时直接走主 CDN） */
+    var settingNoPcdn: Boolean
+        get() = sp?.getBoolean("set_nopcdn", false) ?: false
+        set(v) { sp?.edit()?.putBoolean("set_nopcdn", v)?.apply(); manifests.clear() }
+
+    /** 弹幕屏蔽等级 0~10：权重低于它的弹幕不显示（0 = 不屏蔽） */
+    var danmakuLevel: Int
+        get() = sp?.getInt("dm_level", 3) ?: 3
+        set(v) { sp?.edit()?.putInt("dm_level", v.coerceIn(0, 10))?.apply() }
+
+    /* ---- 多账号（最多 5 个）：accounts 存 JSON 数组，current 是当前账号的 mid ---- */
+
+    const val MAX_ACCOUNTS = 5
+
+    data class Account(
+        val mid: Long,
+        val name: String,
+        val face: String,
+        val cookie: String,
+        val refresh: String,
+        val vip: String,
+        val level: Int,
+        val coins: Double,
+    )
+
+    @Volatile
+    private var accountsCache: List<Account>? = null
+
+    fun accounts(): List<Account> {
+        accountsCache?.let { return it }
+        val prefs = sp ?: return emptyList()
+        val raw = prefs.getString("accounts", "").orEmpty()
+        val list = ArrayList<Account>()
+        if (raw.isNotEmpty()) {
+            runCatching {
+                val arr = JSONArray(raw)
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    list += Account(
+                        o.optLong("mid"), o.optString("name"), o.optString("face"), o.optString("cookie"),
+                        o.optString("refresh"), o.optString("vip"), o.optInt("level"), o.optDouble("coins", 0.0),
+                    )
+                }
+            }
+        } else {
+            // 老版本只存了一个账号：迁移过来
+            val old = prefs.getString("cookie", "").orEmpty()
+            if (old.contains("SESSDATA=")) {
+                val mid = prefs.getLong("mid", 0L).takeIf { it > 0 }
+                    ?: Regex("DedeUserID=(\\d+)").find(old)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                list += Account(mid, prefs.getString("name", "").orEmpty(), "", old, prefs.getString("refresh", "").orEmpty(), prefs.getString("vip", "").orEmpty(), 0, 0.0)
+                saveAccounts(list, mid)
+            }
+        }
+        accountsCache = list
+        return list
+    }
+
+    private fun saveAccounts(list: List<Account>, current: Long) {
+        val arr = JSONArray()
+        list.forEach { a ->
+            arr.put(
+                JSONObject().put("mid", a.mid).put("name", a.name).put("face", a.face).put("cookie", a.cookie)
+                    .put("refresh", a.refresh).put("vip", a.vip).put("level", a.level).put("coins", a.coins),
+            )
+        }
+        sp?.edit()?.putString("accounts", arr.toString())?.putLong("current", current)
+            ?.remove("cookie")?.remove("name")?.remove("mid")?.remove("vip")?.remove("refresh")?.apply()
+        accountsCache = list.toList()
+    }
+
+    fun currentAccount(): Account? {
+        val list = accounts()
+        val cur = sp?.getLong("current", 0L) ?: 0L
+        return list.firstOrNull { it.mid == cur } ?: list.firstOrNull()
+    }
+
+    fun switchAccount(mid: Long) {
+        if (accounts().none { it.mid == mid }) return
+        saveAccounts(accounts(), mid)
+        onAccountChanged()
+    }
+
+    fun removeAccount(mid: Long) {
+        val rest = accounts().filter { it.mid != mid }
+        val cur = currentAccount()?.mid ?: 0L
+        saveAccounts(rest, if (cur == mid) rest.firstOrNull()?.mid ?: 0L else cur)
+        onAccountChanged()
+    }
+
+    private fun upsertAccount(a: Account, makeCurrent: Boolean) {
+        val list = accounts().toMutableList()
+        val idx = list.indexOfFirst { it.mid == a.mid }
+        if (idx >= 0) list[idx] = a else {
+            if (list.size >= MAX_ACCOUNTS) throw IOException("最多保存 $MAX_ACCOUNTS 个账号，先在「切换账号」里删掉一个")
+            list += a
+        }
+        saveAccounts(list, if (makeCurrent) a.mid else (currentAccount()?.mid ?: a.mid))
+    }
+
+    private fun loginCookie(): String = currentAccount()?.cookie.orEmpty()
 
     val loggedIn: Boolean get() = loginCookie().contains("SESSDATA=")
 
-    val userName: String get() = sp?.getString("name", "").orEmpty()
+    val userName: String get() = currentAccount()?.name.orEmpty()
 
-    val userMid: Long get() = sp?.getLong("mid", 0L) ?: 0L
+    val userMid: Long get() = currentAccount()?.mid ?: 0L
+
+    val userFace: String get() = currentAccount()?.face.orEmpty()
+
+    val userLevel: Int get() = currentAccount()?.level ?: 0
+
+    val userCoins: Double get() = currentAccount()?.coins ?: 0.0
 
     /** 「年度大会员」之类；不是会员为空 */
-    val vipLabel: String get() = sp?.getString("vip", "").orEmpty()
+    val vipLabel: String get() = currentAccount()?.vip.orEmpty()
+
+    data class UserStat(val following: Long, val follower: Long, val dynamics: Long)
+
+    fun userStat(): UserStat {
+        val d = api("/x/web-interface/nav/stat", emptyMap()).optJSONObject("data")
+        return UserStat(d?.optLong("following") ?: 0L, d?.optLong("follower") ?: 0L, d?.optLong("dynamic_count") ?: 0L)
+    }
 
     private fun csrf(): String =
         Regex("bili_jct=([^;]+)").find(loginCookie())?.groupValues?.get(1).orEmpty()
@@ -417,7 +569,8 @@ object Bili {
             }
             if (!pairs.containsKey("SESSDATA")) throw IOException("登录成功但没拿到登录凭证，再扫一次试试")
             val ck = keep.mapNotNull { k -> pairs[k]?.let { "$k=$it" } }.joinToString("; ")
-            sp?.edit()?.putString("cookie", ck)?.putString("refresh", d.optString("refresh_token"))?.apply()
+            val mid = pairs["DedeUserID"]?.toLongOrNull() ?: 0L
+            upsertAccount(Account(mid, "", "", ck, d.optString("refresh_token"), "", 0, 0.0), makeCurrent = true)
             onAccountChanged()
             runCatching { refreshUser() }
             runCatching { loadFavFolders() }
@@ -436,11 +589,18 @@ object Bili {
         }
         val vip = d.optJSONObject("vip_label")?.optString("text").orEmpty()
             .ifEmpty { d.optJSONObject("vip")?.optJSONObject("label")?.optString("text").orEmpty() }
-        sp?.edit()
-            ?.putString("name", d.optString("uname"))
-            ?.putLong("mid", d.optLong("mid"))
-            ?.putString("vip", if (d.optInt("vipStatus") == 1) vip else "")
-            ?.apply()
+        val cur = currentAccount() ?: return false
+        val updated = cur.copy(
+            mid = d.optLong("mid").takeIf { it > 0 } ?: cur.mid,
+            name = d.optString("uname").ifEmpty { cur.name },
+            face = d.optString("face").ifEmpty { cur.face },
+            vip = if (d.optInt("vipStatus") == 1) vip.ifEmpty { "大会员" } else "",
+            level = d.optJSONObject("level_info")?.optInt("current_level") ?: cur.level,
+            coins = d.optDouble("money", cur.coins),
+        )
+        // mid 变了（老数据迁移时没存 mid）：换掉旧条目
+        val list = accounts().map { if (it.mid == cur.mid) updated else it }.distinctBy { it.mid }
+        saveAccounts(list, updated.mid)
         return true
     }
 
@@ -453,9 +613,10 @@ object Bili {
         clearLogin()
     }
 
+    /** 当前账号失效 / 登出：只删掉当前账号，有别的账号就切过去 */
     private fun clearLogin() {
-        sp?.edit()?.clear()?.apply()
-        onAccountChanged()
+        val cur = currentAccount()
+        if (cur != null) removeAccount(cur.mid) else onAccountChanged()
     }
 
     private fun onAccountChanged() {
@@ -474,6 +635,27 @@ object Bili {
     /** 播放器每次存进度时调用：同一个分 P 15 秒最多报一次，[force] 用于退出播放页 */
     fun reportProgress(url: String, positionMs: Long, force: Boolean = false) {
         if (!loggedIn) return
+        epMeta[url]?.let { meta ->
+            val now = SystemClock.elapsedRealtime()
+            if (!force && now - (lastReport[url] ?: 0L) < 15_000L) return
+            lastReport[url] = now
+            val token = csrf()
+            if (token.isEmpty()) return
+            val cid = parseEp(url)?.second ?: return
+            reporter.execute {
+                runCatching {
+                    post(
+                        "https://api.bilibili.com/x/v2/history/report",
+                        mapOf(
+                            "aid" to meta[0].toString(), "cid" to cid.toString(), "sid" to meta[1].toString(),
+                            "epid" to meta[2].toString(), "type" to "4", "progress" to (positionMs / 1000).toString(),
+                            "platform" to "android", "csrf" to token,
+                        ),
+                    )
+                }
+            }
+            return
+        }
         val (bvid, cid) = parseEpisode(url) ?: return
         val now = SystemClock.elapsedRealtime()
         if (!force && now - (lastReport[url] ?: 0L) < 15_000L) return
@@ -572,8 +754,11 @@ object Bili {
             cover = cover(o.optString("pic")),
             author = owner?.optString("name").orEmpty(),
             duration = o.optInt("duration"),
-            views = stat?.optLong("view") ?: 0L,
+            views = stat?.optLong("view") ?: stat?.optLong("vv") ?: 0L,
             parts = o.optInt("videos"),
+            face = owner?.optString("face").orEmpty(),
+            danmaku = stat?.optLong("danmaku") ?: 0L,
+            pubdate = o.optLong("pubdate"),
         )
     }
 
@@ -591,6 +776,9 @@ object Bili {
             cat.id == "dyn" -> dynamics(page)
             cat.id == "hist" -> history(page)
             cat.id == "toview" -> toView()
+            cat.id == "pgcf1" -> pgcFollow(1, page)
+            cat.id == "pgcf2" -> pgcFollow(2, page)
+            cat.id.startsWith("pgc") && cat.rid != null -> pgcIndex(cat.rid, page)
             cat.id.startsWith("fav:") -> favorites(cat.id.removePrefix("fav:").toLongOrNull() ?: 0L, page)
             cat.id == "live" -> liveRecommend(page)
             cat.id == "livefollow" -> liveFollowing(page)
@@ -639,7 +827,9 @@ object Bili {
                     author = modules.optJSONObject("module_author")?.optString("name").orEmpty(),
                     duration = parseClock(archive.optString("duration_text")),
                     views = parseCountText(archive.optJSONObject("stat")?.optString("play").orEmpty()),
-                    note = modules.optJSONObject("module_author")?.optString("pub_time").orEmpty(),
+                    face = modules.optJSONObject("module_author")?.optString("face").orEmpty(),
+                    danmaku = parseCountText(archive.optJSONObject("stat")?.optString("danmaku").orEmpty()),
+                    pubdate = modules.optJSONObject("module_author")?.optLong("pub_ts") ?: 0L,
                 )
             }
         }
@@ -673,6 +863,8 @@ object Bili {
                     author = o.optString("author_name"),
                     duration = o.optInt("duration"),
                     views = 0L,
+                    face = o.optString("author_face"),
+                    pubdate = o.optLong("view_at"),
                     parts = o.optInt("videos"),
                     note = when {
                         progress < 0 -> "已看完"
@@ -691,6 +883,10 @@ object Bili {
     fun toView(): Page {
         val json = api("/x/v2/history/toview", emptyMap())
         return Page(parseList(json.optJSONObject("data")?.optJSONArray("list")), false, 1)
+    }
+
+    fun invalidateFavFolders() {
+        favFolders = null
     }
 
     /** 自己建的收藏夹（阻塞） */
@@ -735,6 +931,9 @@ object Bili {
                     duration = o.optInt("duration"),
                     views = o.optJSONObject("cnt_info")?.optLong("play") ?: 0L,
                     parts = o.optInt("page"),
+                    face = o.optJSONObject("upper")?.optString("face").orEmpty(),
+                    danmaku = o.optJSONObject("cnt_info")?.optLong("danmaku") ?: 0L,
+                    pubdate = o.optLong("pubtime"),
                 )
             }
         }
@@ -757,6 +956,7 @@ object Bili {
             views = o.optLong("online"),
             live = room,
             note = str(o, "area_v2_name", "area_name_v2", "area_name"),
+            face = str(o, "face", "uface"),
         )
     }
 
@@ -815,6 +1015,88 @@ object Bili {
             more = (arr?.length() ?: 0) > 0 && p < total
         }
         return Page(items, more, p)
+    }
+
+    /* ---- 弹幕 ---- */
+
+    /**
+     * 视频弹幕（阻塞）：list.so 的 XML，原始 deflate 压缩。只要滚动 / 顶部 / 底部弹幕（模式 1~5），
+     * 权重（第 9 个字段，0~10）低于 [minWeight] 的屏蔽掉（B 站自己的「弹幕屏蔽等级」）。
+     */
+    fun videoDanmaku(cid: Long, minWeight: Int): List<com.hongguo.android.danmaku.Danmaku> {
+        val req = Request.Builder().url("https://api.bilibili.com/x/v1/dm/list.so?oid=$cid")
+            .header("User-Agent", UA)
+            .header("Referer", REFERER)
+            .header("Cookie", cookie())
+            .build()
+        val raw = http.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw BiliException(resp.code, "HTTP ${resp.code}")
+            resp.body?.bytes() ?: ByteArray(0)
+        }
+        val xml = inflateAny(raw)
+        val out = ArrayList<com.hongguo.android.danmaku.Danmaku>()
+        val re = Regex("<d p=\"([^\"]*)\">([^<]*)</d>")
+        for (m in re.findAll(xml)) {
+            val p = m.groupValues[1].split(',')
+            val mode = p.getOrNull(1)?.toIntOrNull() ?: 1
+            if (mode !in 1..5) continue
+            val weight = p.getOrNull(8)?.toIntOrNull() ?: 10
+            if (minWeight > 0 && weight < minWeight) continue
+            val sec = p.getOrNull(0)?.toDoubleOrNull() ?: continue
+            val text = unescapeXml(m.groupValues[2]).trim()
+            if (text.isEmpty()) continue
+            out += com.hongguo.android.danmaku.Danmaku(p.getOrNull(7).orEmpty(), (sec * 1000).toLong(), text, 0)
+        }
+        out.sortBy { it.offsetMs }
+        return out
+    }
+
+    private fun inflateAny(raw: ByteArray): String {
+        for (nowrap in listOf(true, false)) {
+            val text = runCatching {
+                val inf = java.util.zip.Inflater(nowrap)
+                inf.setInput(raw)
+                val bos = java.io.ByteArrayOutputStream(raw.size * 4)
+                val buf = ByteArray(16384)
+                while (!inf.finished()) {
+                    val n = inf.inflate(buf)
+                    if (n == 0 && (inf.needsInput() || inf.needsDictionary())) break
+                    bos.write(buf, 0, n)
+                }
+                inf.end()
+                String(bos.toByteArray())
+            }.getOrNull()
+            if (!text.isNullOrEmpty() && text.contains("<d ")) return text
+        }
+        return String(raw)
+    }
+
+    private fun unescapeXml(s: String): String =
+        s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+
+    data class DanmuInfo(val roomId: Long, val token: String, val url: String, val uid: Long, val buvid: String, val cookie: String)
+
+    /** 直播弹幕服务器地址和令牌（阻塞） */
+    fun liveDanmuInfo(room: Long): DanmuInfo {
+        val real = runCatching {
+            api("/room/v1/Room/room_init", mapOf("id" to room.toString()), host = LIVE_HOST).optJSONObject("data")?.optLong("room_id")
+        }.getOrNull()?.takeIf { it > 0 } ?: room
+        val json = api(
+            "/xlive/web-room/v1/index/getDanmuInfo",
+            mapOf("id" to real.toString(), "type" to "0", "web_location" to "444.8"),
+            wbi = true, host = LIVE_HOST,
+        )
+        val d = json.optJSONObject("data") ?: throw IOException("拿不到直播弹幕服务器")
+        val hosts = d.optJSONArray("host_list")
+        val h = hosts?.optJSONObject(0)
+        val url = if (h != null && h.optString("host").isNotEmpty()) {
+            "wss://${h.optString("host")}:${h.optInt("wss_port", 443)}/sub"
+        } else {
+            "wss://broadcastlv.chat.bilibili.com/sub"
+        }
+        val ck = cookie()
+        val buvid = Regex("buvid3=([^;]+)").find(ck)?.groupValues?.get(1).orEmpty()
+        return DanmuInfo(real, d.optString("token"), url, userMid, buvid, ck)
     }
 
     /* ---- 直播播放地址 ---- */
@@ -941,12 +1223,258 @@ object Bili {
                     author = o.optString("author"),
                     duration = parseClock(o.optString("duration")),
                     views = o.optLong("play"),
+                    face = o.optString("upic"),
+                    danmaku = o.optLong("video_review"),
+                    pubdate = o.optLong("pubdate"),
                 )
             }
         }
         val pages = data?.optInt("numPages") ?: 0
         return Page(items, items.isNotEmpty() && page + 1 < pages, page + 1)
     }
+
+    private fun plain(html: String): String =
+        android.text.Html.fromHtml(html, android.text.Html.FROM_HTML_MODE_LEGACY).toString()
+
+    /** 搜番剧 / 影视（kind = media_bangumi / media_ft） */
+    fun searchMedia(keyword: String, page: Int, kind: String): Page {
+        val json = api(
+            "/x/web-interface/wbi/search/type",
+            mapOf("search_type" to kind, "keyword" to keyword, "page" to (page + 1).toString()),
+            wbi = true,
+        )
+        val data = json.optJSONObject("data")
+        val arr = data?.optJSONArray("result")
+        val items = ArrayList<Video>()
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val sid = o.optLong("season_id")
+                if (sid <= 0) continue
+                items += Video(
+                    bvid = "ss$sid",
+                    title = plain(o.optString("title")),
+                    cover = cover(o.optString("cover"), wide = false),
+                    author = o.optString("season_type_name"),
+                    duration = 0,
+                    views = 0L,
+                    season = sid,
+                    desc = o.optString("desc"),
+                    total = o.optString("index_show"),
+                    note = listOf(o.optString("season_type_name"), o.optString("areas"), o.optString("styles"))
+                        .filter { it.isNotBlank() }.joinToString(" | "),
+                    badge = o.optJSONArray("badges")?.optJSONObject(0)?.optString("text").orEmpty(),
+                )
+            }
+        }
+        val pages = data?.optInt("numPages") ?: 0
+        return Page(items, items.isNotEmpty() && page + 1 < pages, page + 1)
+    }
+
+    fun searchLive(keyword: String, page: Int): Page {
+        val json = api(
+            "/x/web-interface/wbi/search/type",
+            mapOf("search_type" to "live_room", "keyword" to keyword, "page" to (page + 1).toString()),
+            wbi = true,
+        )
+        val data = json.optJSONObject("data")
+        val arr = data?.optJSONArray("result")
+        val items = ArrayList<Video>()
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val v = roomOf(o) ?: continue
+                items += v.copy(title = plain(v.title), author = plain(v.author))
+            }
+        }
+        val pages = data?.optInt("numPages") ?: 0
+        return Page(items, items.isNotEmpty() && page + 1 < pages, page + 1)
+    }
+
+    /** 热搜词 */
+    fun hotWords(): List<String> {
+        val json = api("/x/web-interface/wbi/search/square", mapOf("limit" to "12"), wbi = true)
+        val arr = json.optJSONObject("data")?.optJSONObject("trending")?.optJSONArray("list") ?: return emptyList()
+        return (0 until arr.length()).mapNotNull { i ->
+            arr.optJSONObject(i)?.let { o -> o.optString("show_name").ifEmpty { o.optString("keyword") } }?.takeIf { it.isNotBlank() }
+        }
+    }
+
+    /** 本机搜索历史（最近 12 条） */
+    fun searchHistory(): List<String> =
+        sp?.getString("search_hist", "").orEmpty().split('\n').filter { it.isNotBlank() }
+
+    fun addSearchHistory(q: String) {
+        val list = (listOf(q) + searchHistory().filter { it != q }).take(12)
+        sp?.edit()?.putString("search_hist", list.joinToString("\n"))?.apply()
+    }
+
+    fun clearSearchHistory() {
+        sp?.edit()?.remove("search_hist")?.apply()
+    }
+
+    /* ------------------------------------------------------------ 番剧 / 影视 */
+
+    /** 番剧页签：f1/f2 = 我的追番 / 追剧（登录），其它是各类型热门 */
+    val PGC_CATEGORIES = listOf(
+        Category("pgcf1", "我的追番", "番剧"),
+        Category("pgcf2", "我的追剧", "番剧"),
+        Category("pgc1", "番剧", "番剧", 1),
+        Category("pgc4", "国创", "番剧", 4),
+        Category("pgc5", "电视剧", "番剧", 5),
+        Category("pgc2", "电影", "番剧", 2),
+        Category("pgc3", "纪录片", "番剧", 3),
+        Category("pgc7", "综艺", "番剧", 7),
+    )
+
+    private fun seasonOf(o: JSONObject): Video? {
+        val sid = o.optLong("season_id")
+        if (sid <= 0) return null
+        val areas = o.optJSONArray("areas")
+        val area = if (areas == null) "" else (0 until areas.length()).mapNotNull { areas.optJSONObject(it)?.optString("name") }.joinToString("/")
+        val type = o.optString("season_type_name")
+        val progress = o.optString("progress")
+        val newEp = o.optJSONObject("new_ep")
+        return Video(
+            bvid = "ss$sid",
+            title = o.optString("title"),
+            cover = cover(o.optString("cover"), wide = false),
+            author = type,
+            duration = 0,
+            views = 0L,
+            season = sid,
+            desc = o.optString("evaluate").ifEmpty { o.optString("subTitle") },
+            total = newEp?.optString("index_show").orEmpty().ifEmpty { o.optString("index_show") },
+            note = listOf(type, area).filter { it.isNotBlank() }.joinToString(" | ").let { meta ->
+                listOf(if (progress.isNotBlank()) progress else "", meta).filter { it.isNotBlank() }.joinToString("  ·  ")
+            }.ifEmpty { o.optString("order") },
+            badge = o.optString("badge").ifEmpty { o.optJSONObject("badge_info")?.optString("text").orEmpty() },
+        )
+    }
+
+    fun pgcFollow(type: Int, page: Int): Page {
+        val mid = userMid.takeIf { it > 0 } ?: throw BiliException(-101, "先登录 B 站")
+        val json = api(
+            "/x/space/bangumi/follow/list",
+            mapOf("type" to type.toString(), "follow_status" to "0", "pn" to (page + 1).toString(), "ps" to "30", "vmid" to mid.toString()),
+        )
+        val d = json.optJSONObject("data")
+        val arr = d?.optJSONArray("list")
+        val items = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(::seasonOf) }
+        val total = d?.optInt("total") ?: 0
+        return Page(items, items.isNotEmpty() && (page + 1) * 30 < total, page + 1)
+    }
+
+    fun pgcIndex(seasonType: Int, page: Int): Page {
+        val json = api(
+            "/pgc/season/index/result",
+            mapOf(
+                "season_type" to seasonType.toString(), "st" to seasonType.toString(), "type" to "1",
+                "order" to "3", "sort" to "0", "page" to (page + 1).toString(), "pagesize" to "30",
+            ),
+        )
+        val d = json.optJSONObject("data")
+        val arr = d?.optJSONArray("list")
+        val items = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(::seasonOf) }
+        return Page(items, items.isNotEmpty() && d?.optInt("has_next", 0) == 1, page + 1)
+    }
+
+    data class Ep(val id: Long, val cid: Long, val aid: Long, val bvid: String, val title: String, val longTitle: String, val badge: String) {
+        val label: String get() = (if (title.toIntOrNull() != null) "第${title}话" else title) + if (longTitle.isNotBlank()) " $longTitle" else ""
+    }
+
+    data class SeasonInfo(
+        val id: Long,
+        val title: String,
+        val cover: String,
+        val desc: String,
+        val meta: String,
+        val score: String,
+        val total: String,
+        val views: Long,
+        val follows: Long,
+        val danmaku: Long,
+        val episodes: List<Ep>,
+        val following: Boolean,
+        /** 上次看到的那一集（ep_id），没看过为 0 */
+        val lastEp: Long,
+        val lastTimeSec: Long,
+        val isDrama: Boolean,
+    )
+
+    /** 番剧详情（阻塞） */
+    fun season(seasonId: Long): SeasonInfo {
+        val json = api("/pgc/view/web/season", mapOf("season_id" to seasonId.toString()))
+        val r = json.optJSONObject("result") ?: throw IOException("番剧信息为空")
+        val eps = ArrayList<Ep>()
+        val arr = r.optJSONArray("episodes")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val ep = Ep(
+                    id = o.optLong("id").takeIf { it > 0 } ?: o.optLong("ep_id"),
+                    cid = o.optLong("cid"),
+                    aid = o.optLong("aid"),
+                    bvid = o.optString("bvid"),
+                    title = o.optString("title"),
+                    longTitle = o.optString("long_title"),
+                    badge = o.optString("badge"),
+                )
+                if (ep.id > 0 && ep.cid > 0) {
+                    eps += ep
+                    epMeta[epUrl(ep.id, ep.cid)] = longArrayOf(ep.aid, r.optLong("season_id"), ep.id)
+                }
+            }
+        }
+        val areas = r.optJSONArray("areas")
+        val area = if (areas == null) "" else (0 until areas.length()).mapNotNull { areas.optJSONObject(it)?.optString("name") }.joinToString("/")
+        val styles = r.optJSONArray("styles")
+        val style = if (styles == null) "" else (0 until styles.length()).mapNotNull { styles.optString(it).takeIf { s -> s.isNotBlank() } }.joinToString("/")
+        val st = r.optJSONObject("stat")
+        val us = r.optJSONObject("user_status")
+        val progress = us?.optJSONObject("progress")
+        val type = r.optInt("type", 1)
+        return SeasonInfo(
+            id = r.optLong("season_id").takeIf { it > 0 } ?: seasonId,
+            title = r.optString("title").ifEmpty { r.optString("season_title") },
+            cover = cover(r.optString("cover"), wide = false),
+            desc = r.optString("evaluate"),
+            meta = listOf(
+                r.optJSONObject("publish")?.optString("pub_time")?.take(4).orEmpty(),
+                area, style,
+            ).filter { it.isNotBlank() }.joinToString(" · "),
+            score = r.optJSONObject("rating")?.optString("score").orEmpty(),
+            total = r.optJSONObject("new_ep")?.optString("desc").orEmpty(),
+            views = st?.optLong("views") ?: 0L,
+            follows = st?.optLong("favorites") ?: 0L,
+            danmaku = st?.optLong("danmakus") ?: 0L,
+            episodes = eps,
+            following = us?.optInt("follow") == 1,
+            lastEp = progress?.optLong("last_ep_id") ?: 0L,
+            lastTimeSec = progress?.optLong("last_time") ?: 0L,
+            isDrama = type != 1 && type != 4,
+        )
+    }
+
+    fun followSeason(seasonId: Long, follow: Boolean) {
+        postApi(if (follow) "/pgc/web/follow/add" else "/pgc/web/follow/del", mapOf("season_id" to seasonId.toString()))
+    }
+
+    /** 番剧分集地址：bili://ep/<ep_id>/<cid> */
+    fun epUrl(epId: Long, cid: Long): String = "$SCHEME://ep/$epId/$cid"
+
+    fun parseEp(url: String): Pair<Long, Long>? {
+        if (!url.startsWith("$SCHEME://ep/")) return null
+        val parts = url.removePrefix("$SCHEME://ep/").split('/')
+        val ep = parts.getOrNull(0)?.toLongOrNull() ?: return null
+        val cid = parts.getOrNull(1)?.substringBefore('?')?.toLongOrNull() ?: return null
+        return ep to cid
+    }
+
+    /** 番剧分集 → (aid, season_id, ep_id)，上报进度用 */
+    private val epMeta = ConcurrentHashMap<String, LongArray>()
+
+    fun seasonSeriesKey(seasonId: Long): String = seriesKey("ss$seasonId")
 
     /** "12:34" / "1:02:03" → 秒 */
     private fun parseClock(s: String): Int =
@@ -982,13 +1510,162 @@ object Bili {
             views = d.optJSONObject("stat")?.optLong("view") ?: 0L,
             pubdate = d.optLong("pubdate"),
             parts = parts,
-        )
+        ).let { withStats(it, d) }
         views[bvid] = v
         return v
     }
 
+    private fun withStats(v: ViewInfo, d: JSONObject): ViewInfo {
+        val st = d.optJSONObject("stat")
+        val owner = d.optJSONObject("owner")
+        return v.copy(
+            duration = d.optInt("duration"),
+            ownerMid = owner?.optLong("mid") ?: 0L,
+            ownerFace = owner?.optString("face").orEmpty(),
+            danmaku = st?.optLong("danmaku") ?: 0L,
+            likes = st?.optLong("like") ?: 0L,
+            coins = st?.optLong("coin") ?: 0L,
+            favorites = st?.optLong("favorite") ?: 0L,
+            replies = st?.optLong("reply") ?: 0L,
+        )
+    }
+
+    /* ---- 视频详情页：信息 + UP 主卡片 + 标签 + 相关推荐 + 我和它的关系 ---- */
+
+    data class UpCard(val mid: Long, val name: String, val face: String, val fans: Long, val following: Boolean)
+
+    data class VideoDetail(
+        val view: ViewInfo,
+        val up: UpCard,
+        val tags: List<String>,
+        val related: List<Video>,
+    )
+
+    /** 详情页一次拿全（阻塞） */
+    fun videoDetail(bvid: String): VideoDetail {
+        val json = runCatching { api("/x/web-interface/wbi/view/detail", mapOf("bvid" to bvid), wbi = true) }.getOrNull()
+        val data = json?.optJSONObject("data")
+        val viewObj = data?.optJSONObject("View")
+        if (data == null || viewObj == null) {
+            // detail 接口偶尔风控：退回普通 view，只是没有标签和推荐
+            val v = view(bvid)
+            return VideoDetail(v, UpCard(v.ownerMid, v.author, v.ownerFace, 0L, false), emptyList(), emptyList())
+        }
+        val pagesArr = viewObj.optJSONArray("pages")
+        val parts = ArrayList<Part>()
+        if (pagesArr != null) {
+            for (i in 0 until pagesArr.length()) {
+                val p = pagesArr.optJSONObject(i) ?: continue
+                val cid = p.optLong("cid")
+                if (cid > 0) parts += Part(cid, p.optString("part").ifEmpty { "P${i + 1}" }, p.optInt("duration"))
+            }
+        }
+        if (parts.isEmpty() && viewObj.optLong("cid") > 0) parts += Part(viewObj.optLong("cid"), viewObj.optString("title"), viewObj.optInt("duration"))
+        val v = withStats(
+            ViewInfo(
+                bvid = viewObj.optString("bvid").ifEmpty { bvid },
+                aid = viewObj.optLong("aid"),
+                title = viewObj.optString("title"),
+                cover = cover(viewObj.optString("pic")),
+                desc = viewObj.optString("desc"),
+                author = viewObj.optJSONObject("owner")?.optString("name").orEmpty(),
+                views = viewObj.optJSONObject("stat")?.optLong("view") ?: 0L,
+                pubdate = viewObj.optLong("pubdate"),
+                parts = parts,
+            ),
+            viewObj,
+        )
+        views[bvid] = v
+        val card = data.optJSONObject("Card")
+        val c = card?.optJSONObject("card")
+        val up = UpCard(
+            mid = c?.optString("mid")?.toLongOrNull() ?: v.ownerMid,
+            name = c?.optString("name").orEmpty().ifEmpty { v.author },
+            face = c?.optString("face").orEmpty().ifEmpty { v.ownerFace },
+            fans = card?.optLong("follower") ?: c?.optLong("fans") ?: 0L,
+            following = card?.optBoolean("following") == true,
+        )
+        val tagsArr = data.optJSONArray("Tags")
+        val tags = if (tagsArr == null) emptyList() else (0 until tagsArr.length()).mapNotNull { tagsArr.optJSONObject(it)?.optString("tag_name")?.takeIf { t -> t.isNotBlank() } }
+        val related = parseList(data.optJSONArray("Related"))
+        return VideoDetail(v, up, tags, related)
+    }
+
+    data class Relation(val like: Boolean, val coins: Int, val favorite: Boolean, val following: Boolean)
+
+    /** 我对这个视频点过赞 / 投过几个币 / 收藏没有（登录后） */
+    fun relation(aid: Long): Relation {
+        if (!loggedIn) return Relation(false, 0, false, false)
+        val d = api("/x/web-interface/archive/relation", mapOf("aid" to aid.toString())).optJSONObject("data")
+        return Relation(
+            like = d?.optBoolean("like") == true,
+            coins = d?.optInt("coin") ?: 0,
+            favorite = d?.optBoolean("favorite") == true,
+            following = d?.optBoolean("attention") == true,
+        )
+    }
+
+    private fun postApi(path: String, form: Map<String, String>, host: String = "https://api.bilibili.com"): JSONObject {
+        val token = csrf()
+        if (token.isEmpty()) throw BiliException(-101, "先登录 B 站")
+        val json = post(host + path, form + mapOf("csrf" to token))
+        val code = json.optInt("code", 0)
+        if (code != 0) throw BiliException(code, json.optString("message").ifEmpty { "错误码 $code" })
+        return json
+    }
+
+    fun like(aid: Long, like: Boolean) {
+        postApi("/x/web-interface/archive/like", mapOf("aid" to aid.toString(), "like" to if (like) "1" else "2"))
+    }
+
+    /** 投币（1 或 2 枚），[alsoLike] 顺手点赞 */
+    fun coin(aid: Long, count: Int, alsoLike: Boolean) {
+        postApi(
+            "/x/web-interface/coin/add",
+            mapOf("aid" to aid.toString(), "multiply" to count.coerceIn(1, 2).toString(), "select_like" to if (alsoLike) "1" else "0"),
+        )
+    }
+
+    data class FavState(val folder: FavFolder, val contains: Boolean)
+
+    /** 各收藏夹里有没有这个视频 */
+    fun favStates(aid: Long): List<FavState> {
+        val mid = userMid.takeIf { it > 0 } ?: return emptyList()
+        val json = api("/x/v3/fav/folder/created/list-all", mapOf("up_mid" to mid.toString(), "rid" to aid.toString(), "type" to "2"))
+        val arr = json.optJSONObject("data")?.optJSONArray("list") ?: return emptyList()
+        return (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            FavState(FavFolder(o.optLong("id"), o.optString("title").ifEmpty { "收藏夹" }, o.optInt("media_count")), o.optInt("fav_state") == 1)
+        }
+    }
+
+    fun setFavorite(aid: Long, add: List<Long>, remove: List<Long>) {
+        postApi(
+            "/x/v3/fav/resource/deal",
+            mapOf(
+                "rid" to aid.toString(), "type" to "2",
+                "add_media_ids" to add.joinToString(","), "del_media_ids" to remove.joinToString(","),
+            ),
+        )
+    }
+
+    fun follow(mid: Long, follow: Boolean) {
+        postApi("/x/relation/modify", mapOf("fid" to mid.toString(), "act" to if (follow) "1" else "2", "re_src" to "11"))
+    }
+
+    fun addToView(aid: Long) {
+        postApi("/x/v2/history/toview/add", mapOf("aid" to aid.toString()))
+    }
+
     /** 详情页用（openDetail） */
     fun detail(item: SearchItem): Detail {
+        if (item.vodId.startsWith("ss")) {
+            val s = season(item.vodId.removePrefix("ss").toLongOrNull() ?: 0L)
+            return Detail(
+                episodes = s.episodes.map { epUrl(it.id, it.cid) },
+                info = VideoInfo(s.title, s.cover, s.desc, s.total, s.meta.take(4), s.meta, ""),
+            )
+        }
         val v = view(item.vodId)
         val year = if (v.pubdate > 0) {
             java.text.SimpleDateFormat("yyyy", java.util.Locale.CHINA).format(java.util.Date(v.pubdate * 1000))
@@ -1028,16 +1705,29 @@ object Bili {
     fun manifest(url: String): ByteArray {
         val now = System.currentTimeMillis()
         manifests[url]?.takeIf { now - it.at < MANIFEST_TTL_MS }?.let { return it.mpd }
-        val (bvid, cid) = parseEpisode(url) ?: throw IOException("B 站分 P 地址无效")
-        val json = api(
-            "/x/player/wbi/playurl",
-            mapOf(
-                "bvid" to bvid, "cid" to cid.toString(), "qn" to "127", "fnval" to "4048",
-                "fnver" to "0", "fourk" to "1",
-            ) + if (loggedIn) emptyMap() else mapOf("try_look" to "1"),
-            wbi = true,
-        )
-        val data = json.optJSONObject("data") ?: throw IOException("播放地址为空")
+        val ep = parseEp(url)
+        val data = if (ep != null) {
+            // 番剧 / 影视分集
+            val json = api(
+                "/pgc/player/web/playurl",
+                mapOf(
+                    "ep_id" to ep.first.toString(), "cid" to ep.second.toString(), "qn" to "127",
+                    "fnval" to "4048", "fnver" to "0", "fourk" to "1",
+                ),
+            )
+            json.optJSONObject("result") ?: json.optJSONObject("data") ?: throw IOException("播放地址为空")
+        } else {
+            val (bvid, cid) = parseEpisode(url) ?: throw IOException("B 站分 P 地址无效")
+            val json = api(
+                "/x/player/wbi/playurl",
+                mapOf(
+                    "bvid" to bvid, "cid" to cid.toString(), "qn" to "127", "fnval" to "4048",
+                    "fnver" to "0", "fourk" to "1",
+                ) + if (loggedIn) emptyMap() else mapOf("try_look" to "1"),
+                wbi = true,
+            )
+            json.optJSONObject("data") ?: throw IOException("播放地址为空")
+        }
         val dash = data.optJSONObject("dash")
             ?: throw IOException("这个视频没有 DASH 片源（可能是付费或互动视频）")
         val mpd = buildMpd(dash, data.optLong("timelength")).toByteArray()
@@ -1082,11 +1772,13 @@ object Bili {
                 backups.optString(i).takeIf { it.isNotEmpty() }?.let { out += it }
             }
         }
-        // PCDN / mcdn 节点经常连不上：放到最后
-        return out.distinct().sortedBy { u ->
+        // PCDN / mcdn 节点经常连不上：放到最后；设置里打开「不用 PCDN」时有主 CDN 就直接丢掉
+        fun isPcdn(u: String): Boolean {
             val host = Uri.parse(u).host.orEmpty()
-            if (host.contains("mcdn") || host.contains("szbdyd") || host.firstOrNull()?.isDigit() == true) 1 else 0
+            return host.contains("mcdn") || host.contains("szbdyd") || host.firstOrNull()?.isDigit() == true
         }
+        val sorted = out.distinct().sortedBy { if (isPcdn(it)) 1 else 0 }
+        return if (settingNoPcdn) sorted.filterNot(::isPcdn).ifEmpty { sorted } else sorted
     }
 
     private fun xml(s: String): String {
@@ -1130,13 +1822,24 @@ object Bili {
         val all = (0 until videos.length()).mapNotNull { videos.optJSONObject(it) }
         if (all.isEmpty()) throw IOException("没有可用的视频流")
         // 一个清单里只放一种编码（混编码不能无缝切清晰度）：选本机能解、清晰度最高的那种，同档优先 AVC
-        val byCodec = all.groupBy { it.optInt("codecid", 7) }
+        // 设置：过滤超过 60 帧的视频（老电视解高帧率容易掉帧、音画不同步）
+        val frameOk = { o: JSONObject -> !settingNo60 || (str(o, "frameRate", "frame_rate").toDoubleOrNull() ?: 0.0) <= 61.0 }
+        val byCodec = all.filter(frameOk).ifEmpty { all }.groupBy { it.optInt("codecid", 7) }
         val usable = byCodec.filterKeys { c -> c == 7 || decodable.contains(mimeOfCodec(c)) }.ifEmpty { byCodec }
-        val codec = usable.keys.maxWithOrNull(
+        // 设置：编码偏好（有这种编码就用它）
+        val preferred = when (settingCodec) {
+            1 -> 7
+            2 -> 12
+            3 -> 13
+            else -> 0
+        }
+        val codec = if (preferred != 0 && usable.containsKey(preferred)) preferred else usable.keys.maxWithOrNull(
             compareBy<Int> { c -> usable[c].orEmpty().maxOf { it.optInt("id") } }
                 .thenBy { c -> when (c) { 7 -> 3; 12 -> 2; else -> 1 } },
         ) ?: 7
-        val chosen = usable[codec].orEmpty().sortedByDescending { it.optInt("id") }
+        var chosen = usable[codec].orEmpty().sortedByDescending { it.optInt("id") }
+        // 设置：只加载最高清晰度（不让播放器按网速自动降档）
+        if (settingTopOnly && chosen.isNotEmpty()) chosen = chosen.take(1)
 
         val durSec = dash.optLong("duration").takeIf { it > 0 } ?: (timelengthMs / 1000)
         val sb = StringBuilder()

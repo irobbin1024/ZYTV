@@ -326,7 +326,8 @@ class PlayerActivity : Activity() {
             ),
         )
         // 弹幕层：盖在画面上、压在控制条下面（后加的控件在上层）
-        if (hasHongguo) danmaku = DanmakuLayer(this, root, prefs)
+        // 弹幕：红果短剧、B 站视频（XML 弹幕）、B 站直播（实时弹幕 + 醒目留言）
+        if (hasHongguo || urls.any { Bili.isBili(it) || Bili.isLive(it) }) danmaku = DanmakuLayer(this, root, prefs)
         // 手机触摸层：在画面和弹幕之上、控制条之下，控制条上的按钮照样能点
         if (isPhone) root.addView(buildTouchLayer(), FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
@@ -515,7 +516,7 @@ class PlayerActivity : Activity() {
         if (!isLive) {
             actionBar.addView(actionButton("片头片尾") { showSkipMenu() })
         }
-        if (hasHongguo) {
+        if (danmaku != null) {
             danmakuActionBtn = actionButton(danmakuLabel()) {
                 toggleDanmaku()
                 showActions()
@@ -1864,7 +1865,7 @@ class PlayerActivity : Activity() {
             toast(if (prefs.skipIntroOutro) "已开启自动跳过" else "已关闭自动跳过")
         }
         items += ("倍速：" + speedLabel(p.playbackParameters.speed)) to { showSpeedMenu(resumeAfter = wasPlaying) }
-        if (Hongguo.isHongguo(currentUrl())) {
+        if (danmaku != null) {
             items += danmakuLabel().replace("弹幕 ", "弹幕：") to { toggleDanmaku() }
             items += "弹幕设置（占屏 / 字号 / 透明度 / 速度 / 密度）" to { showDanmakuSettings(resumeAfter = wasPlaying) }
         }

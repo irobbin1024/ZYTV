@@ -69,7 +69,7 @@ internal class DanmakuView(
     }
 
     private val active = ArrayList<Active>()
-    var loader: DanmakuLoader? = null
+    var loader: DanmakuSource? = null
         private set
     private var positionProvider: () -> Long = { 0L }
     private var playingProvider: () -> Boolean = { true }
@@ -520,7 +520,7 @@ internal class DanmakuView(
      * UI thread about once a second while playback advances.
      */
     fun bind(
-        loader: DanmakuLoader,
+        loader: DanmakuSource,
         position: () -> Long,
         needMore: (Long) -> Unit = {},
         isPlaying: () -> Boolean = { true },

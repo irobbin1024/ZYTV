@@ -365,6 +365,9 @@ class MainActivity : Activity() {
             "hongguo" -> showRecommend()
             "quark" -> showRecommend()
             "bili" -> showRecommend()
+            "bilivideo" -> backFromBiliVideo()
+            "biliseason" -> backFromBiliSeason()
+            "biliaccounts" -> showBili()
             "remote" -> showRecommend()
             "live", "setup", "history" -> showRecommend()
             "sources" -> if (sourcesOrigin == "setup") showSetup() else showRecommend()
@@ -4197,201 +4200,239 @@ class MainActivity : Activity() {
     }
 
     /* --------------------------------------------------------------- 哔哩哔哩 */
+    //
+    // 样式和功能参考 Apple TV 上的 Miao Project：
+    //   · 顶部居中一条胶囊页签：推荐 / 热门 / 番剧 / 排行榜 / 动态 / 直播 / 我的 / 搜索
+    //   · 视频卡：16:9 封面，封面底部压暗写时长 · 观看 · 弹幕；下面 UP 主头像 + 标题 + 「UP 主 · 日期」
+    //   · 点视频进详情页（标题 / UP 主 + 关注 / 数据 / 简介 / 播放 点赞 投币 收藏 / 分 P / 标签 / 推荐视频）
+    //   · 番剧：竖版海报 + 简介 + 「看到第几话」；点进去选集播放、追番
+    //   · 动态：顶部一排正在直播的关注主播（头像 + LIVE），下面是关注的人发的视频
+    //   · 我的：头像 / 等级 / 大会员 / 硬币 动态 关注 粉丝，历史 / 稍后再看 / 收藏 / 追番 / 设置 / 切换账号 / 登出
+    //   · 多账号（最多 5 个）：进 B 站时有多个账号就先问「谁在观看？」
 
+    /** 顶部页签 */
     private var blTab = "rcmd"
+    /** 有子页签的页签（番剧 / 排行榜 / 直播 / 我的）当前选的那个 */
+    private val blSub = HashMap<String, String>()
     private val blItems = ArrayList<Bili.Video>()
     private var blNext = 0
     private var blHasMore = true
     private var blLoading = false
     private var blError = ""
     private var blQuery = ""
+    /** 搜索类型：video / media_bangumi / media_ft / live */
+    private var blSearchKind = "video"
     private var blSelection = 0
     private var blToken = 0
     private var blJob: Job? = null
-    private var blPlayJob: Job? = null
     private var blRows: LinearLayout? = null
     private var blCards = ArrayList<View>()
     private var blColumns = 4
     private var blCardW = 200
     private var blStatus: TextView? = null
+    /** 已加载的列表是哪一个（页签 + 子页签 + 搜索词）；变了就重新加载 */
+    private var blLoadedKey = ""
     private var blLoginJob: Job? = null
     /** 本次启动是否已经核对过 B 站登录态（过期了要提示重新扫码） */
     private var blUserChecked = false
     private var blFavLoading = false
+    /** 本次启动是否已经问过「谁在观看？」 */
+    private var blPickerShown = false
+    /** 「我的」里正在添加新账号（已登录也显示扫码） */
+    private var blAdding = false
+    private var blStat: Bili.UserStat? = null
+    private var blHot: List<String>? = null
+    private var blLiveUps: List<Bili.Video>? = null
+    private var blPlayJob: Job? = null
+    /** 详情页栈：从详情页点推荐视频会一层层往里进，返回时一层层退 */
+    private val blVideoStack = ArrayList<String>()
+    private var blVideoJob: Job? = null
+    /** 详情页 / 番剧页退回到哪个页面（从「最近播放」进来的回最近播放） */
+    private var blBackTo = "bili"
 
-    /**
-     * 哔哩哔哩页：和红果短剧页同一套布局。左栏（手机是顶部一行）页签：推荐 / 热门 / 排行榜 / 各分区排行 / 搜索；
-     * 右栏是 16:9 横版封面网格，滚到底自动续页。点封面直接播（多 P 的从上次看到的那 P 接着放），
-     * 长按进详情页选 P。看过的和其它片源一样进「最近播放」。
-     */
+    private val BL_PINK = 0xFFFB7299.toInt()
+
+    private fun blSubOf(tab: String): String = blSub[tab] ?: when (tab) {
+        "pgc" -> if (Bili.loggedIn) "pgcf1" else "pgc1"
+        "rank" -> "rank"
+        "live" -> "live"
+        "me" -> "hist"
+        else -> ""
+    }
+
+    /** 当前列表的接口 id */
+    private fun blListId(): String = when (blTab) {
+        "pgc", "rank", "live", "me" -> blSubOf(blTab)
+        else -> blTab
+    }
+
+    private fun blListKey(): String = blTab + "|" + blListId() + "|" + blQuery + "|" + blSearchKind + "|" + Bili.userMid
+
+    private fun blResetList() {
+        blJob?.cancel()
+        blItems.clear()
+        blNext = 0
+        blHasMore = true
+        blLoading = false
+        blError = ""
+        blSelection = 0
+        blLoadedKey = ""
+    }
+
+    /** B 站主页 */
     private fun showBili() {
+        Bili.init(this)
+        // 有多个账号：本次启动第一次进来先问「谁在观看？」
+        if (!blPickerShown && Bili.accounts().size > 1) {
+            blPickerShown = true
+            showBiliAccounts()
+            return
+        }
+        blPickerShown = true
         currentScreen = "bili"
+        blVideoStack.clear()
         val phone = isPhone
-        val rowRoot = LinearLayout(this).apply {
-            orientation = if (phone) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
-            setPadding(dp(if (phone) 12 else 40), dp(if (phone) 12 else 22), dp(if (phone) 12 else 40), dp(16))
-            setBackgroundColor(Ui.BG)
-        }
-        val left = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        if (!phone) left.addView(button("返回") { showRecommend() }, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)))
-        if (!phone) left.addView(TextView(this).apply {
-            text = "哔哩哔哩"
-            setTextSize(24f)
-            setTextColor(TEXT_COLOR)
-            setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
-            setPadding(dp(4), dp(14), 0, dp(8))
-        })
-        var activeRow: View? = null
-        fun tabView(id: String, label: String): TextView {
-            val active = id == blTab
-            val tv = TextView(this).apply {
-                text = label
-                setTextSize(if (phone) 15f else 16f)
-                isSingleLine = true
-                setPadding(dp(if (phone) 12 else 16), 0, dp(12), 0)
-                gravity = Gravity.CENTER_VERTICAL
-                isFocusable = true
-                isFocusableInTouchMode = true
-                setTextColor(if (active) TEXT_COLOR else Ui.TEXT_DIM)
-                if (active) setTypeface(typeface, Typeface.BOLD)
-                setOnClickListener { selectBiliTab(id) }
-            }
-            applyFocusStyle(
-                tv,
-                if (active) Ui.SURFACE_HI else Color.TRANSPARENT,
-                tv,
-                if (active) TEXT_COLOR else Ui.TEXT_DIM,
-                Ui.FOCUS,
-                focusScale = 1.03f,
-                inset = 2,
-                focusedText = Ui.BG,
-            )
-            if (active) activeRow = tv
-            return tv
-        }
-        fun groupLabel(text: String): TextView = TextView(this).apply {
-            this.text = text
-            setTextSize(12f)
-            setTextColor(Ui.TEXT_FAINT)
-            setPadding(dp(if (phone) 8 else 16), dp(if (phone) 0 else 12), dp(4), dp(4))
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val groups = Bili.tabs().groupBy { it.group }
-        val accountLabel = if (Bili.loggedIn) "👤 " + Bili.userName.ifEmpty { "我的账号" } else "登录 B 站"
-        if (phone) {
-            // 手机：两行横向滑动 —— 第一行 账号 + 精选 + 搜索 + 我的，第二行 收藏 / 直播 / 分区
-            val row1 = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            fun add1(id: String, label: String) = row1.addView(tabView(id, label), LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)).apply { leftMargin = dp(2) })
-            add1("account", accountLabel)
-            groups["精选"].orEmpty().forEach { c -> add1(c.id, c.name) }
-            add1("search", "搜索")
-            groups["我的"].orEmpty().forEach { c -> add1(c.id, c.name) }
-            val row2 = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            for (g in listOf("收藏", "直播", "分区")) {
-                val cats = groups[g].orEmpty()
-                if (cats.isEmpty()) continue
-                row2.addView(groupLabel(g))
-                cats.forEach { c ->
-                    row2.addView(tabView(c.id, c.name), LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)).apply { leftMargin = dp(2) })
-                }
-            }
-            left.addView(hScroll(row1))
-            left.addView(hScroll(row2))
-            rowRoot.addView(left)
-        } else {
-            val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-            list.addView(tabView("account", accountLabel), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)))
-            list.addView(tabView("search", "搜索"), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)))
-            for ((g, cats) in groups) {
-                list.addView(groupLabel(g))
-                cats.forEach { c ->
-                    list.addView(tabView(c.id, c.name), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42)))
-                }
-            }
-            left.addView(ScrollView(this).apply {
-                isVerticalScrollBarEnabled = false
-                addView(list)
-            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-            rowRoot.addView(left, LinearLayout.LayoutParams(dp(170), ViewGroup.LayoutParams.MATCH_PARENT))
-        }
-
-        // 登录了但还没核对过（凭证可能过期）/ 收藏夹还没加载：后台补上，完成后重建页面
         checkBiliAccount()
 
-        if (blTab == "account") {
-            rowRoot.addView(biliAccountPanel(), if (phone) {
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-            } else {
-                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
-            })
-            setScreen(rowRoot, focusFirst = false)
-            activeRow?.requestFocus()
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(if (phone) 10 else 48), dp(if (phone) 10 else 20), dp(if (phone) 10 else 48), 0)
+            setBackgroundColor(Ui.BG)
+        }
+
+        /* ---- 顶部胶囊页签 ---- */
+        val tabs = listOf(
+            "rcmd" to "推荐", "popular" to "热门", "pgc" to "番剧", "rank" to "排行榜",
+            "dyn" to "动态", "live" to "直播", "me" to (if (Bili.loggedIn) "我的" else "登录"), "search" to "🔍",
+        )
+        val pill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = Ui.bg(this@MainActivity, 0xFF1C1C22.toInt(), 24)
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+        }
+        var activeTab: View? = null
+        tabs.forEach { (id, label) ->
+            val tv = blPillTab(label, id == blTab, big = true) { selectBiliTab(id) }
+            if (id == blTab) activeTab = tv
+            pill.addView(tv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(if (phone) 36 else 40)))
+        }
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = if (phone) Gravity.START else Gravity.CENTER_HORIZONTAL
+        }
+        topRow.addView(if (phone) hScroll(pill) else pill)
+        root.addView(topRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        /* ---- 「我的」没登录 / 正在添加账号：扫码页 ---- */
+        if (blTab == "me" && (!Bili.loggedIn || blAdding)) {
+            root.addView(biliLoginPanel(), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+            setScreen(root, focusFirst = false)
+            activeTab?.requestFocus()
             return
         }
 
-        val right = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(if (phone) 0 else 28), dp(if (phone) 8 else 0), 0, 0)
+        val dm = resources.displayMetrics
+        val screenDp = dm.widthPixels / dm.density
+        var contentDp = screenDp - (if (phone) 20f else 96f)
+
+        val body = LinearLayout(this).apply {
+            orientation = if (blTab == "me" && !phone) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
         }
-        var searchBtn: View? = null
-        var searchField: EditText? = null
-        if (blTab == "search") {
-            val kw = field("按 OK 输入关键词", blQuery, autoIme = false)
-            (kw as? NoScrollEditText)?.kbSuggest = false
-            kw.imeOptions = EditorInfo.IME_ACTION_SEARCH or
-                EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
-            kw.setOnEditorActionListener { _, actionId, _ ->
-                if (actionId == EditorInfo.IME_ACTION_SEARCH) {
-                    submitBiliSearch(kw.text.toString())
-                    true
-                } else {
-                    false
-                }
+        val right = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        /* ---- 「我的」：左边个人信息 + 菜单 ---- */
+        if (blTab == "me") {
+            if (phone) {
+                body.addView(biliProfileHeader(compact = true))
+            } else {
+                val side = biliProfileHeader(compact = false)
+                body.addView(ScrollView(this).apply {
+                    isVerticalScrollBarEnabled = false
+                    addView(side)
+                }, LinearLayout.LayoutParams(dp(280), ViewGroup.LayoutParams.MATCH_PARENT))
+                contentDp -= 280f + 32f
+                right.setPadding(dp(32), 0, 0, 0)
             }
+        }
+
+        /* ---- 子页签（番剧 / 排行榜 / 直播 / 收藏夹）---- */
+        val subs: List<Pair<String, String>> = when (blTab) {
+            "pgc" -> Bili.PGC_CATEGORIES.filter { Bili.loggedIn || !it.id.startsWith("pgcf") }.map { it.id to it.name }
+            "rank" -> listOf("rank" to "全站") + Bili.CATEGORIES.filter { it.group == "分区" }.map { it.id to it.name }
+            "live" -> Bili.LIVE_CATEGORIES.filter { Bili.loggedIn || it.id != "livefollow" }.map { it.id to it.name }
+            "me" -> if (phone) blMeMenu().filter { it.first.isNotEmpty() } else emptyList()
+            else -> emptyList()
+        }
+        var activeSub: View? = null
+        if (subs.isNotEmpty()) {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
-            row.addView(kw, LinearLayout.LayoutParams(0, dp(56), 1f))
-            val btn = button("搜索", primary = true) { submitBiliSearch(kw.text.toString()) }
-            row.addView(btn, LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(56)).apply { leftMargin = dp(10) })
-            right.addView(row)
-            searchBtn = btn
-            searchField = kw
+            val cur = blSubOf(blTab)
+            subs.forEach { (id, label) ->
+                val active = id == cur || (id == "fav" && cur.startsWith("fav:"))
+                val chip = blPillTab(label, active, big = false) { selectBiliSub(id) }
+                if (active) activeSub = chip
+                row.addView(chip, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)).apply { rightMargin = dp(6) })
+            }
+            right.addView(hScroll(row), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(12)
+            })
         }
+        // 收藏夹：再一行列出各个收藏夹
+        if (blTab == "me" && blSubOf("me").startsWith("fav")) {
+            val folders = Bili.favFolders.orEmpty()
+            if (folders.isNotEmpty()) {
+                if (blSubOf("me") == "fav") blSub["me"] = "fav:${folders.first().id}"
+                val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                folders.forEach { f ->
+                    val id = "fav:${f.id}"
+                    val chip = blPillTab("${f.title} ${f.count}", id == blSubOf("me"), big = false) {
+                        blSub["me"] = id
+                        blResetList()
+                        showBili()
+                    }
+                    row.addView(chip, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)).apply { rightMargin = dp(6) })
+                }
+                right.addView(hScroll(row), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(8)
+                })
+            }
+        }
+
+        /* ---- 搜索栏 ---- */
+        var searchField: EditText? = null
+        if (blTab == "search") right.addView(biliSearchBar { searchField = it })
+
         val status = TextView(this).apply {
             setTextSize(13f)
             setTextColor(Ui.TEXT_FAINT)
-            setPadding(dp(4), dp(6), 0, dp(4))
+            setPadding(dp(4), dp(10), 0, dp(2))
         }
         blStatus = status
         right.addView(status)
-        // 横版封面：按右栏宽度排满（卡片右边距 22dp，网格左右内边距各 8dp）
-        val dm = resources.displayMetrics
-        val rightDp = dm.widthPixels / dm.density - (if (phone) 24f else 80f + 170f + 28f) - 16f
-        blColumns = if (phone) 2 else ((rightDp + 22f) / 232f).toInt().coerceIn(2, 8)
-        blCardW = ((rightDp + 22f) / blColumns - 22f).toInt().coerceAtLeast(120)
+
+        /* ---- 网格 ---- */
+        val seasons = blIsSeasonList()
+        if (seasons) {
+            blColumns = if (phone) 1 else ((contentDp + 24f) / 330f).toInt().coerceIn(1, 4)
+        } else {
+            blColumns = if (phone) 2 else ((contentDp + 28f) / 228f).toInt().coerceIn(2, 6)
+        }
+        val gap = if (seasons) 24f else 28f
+        blCardW = ((contentDp - 16f + gap) / blColumns - gap).toInt().coerceAtLeast(120)
         val rowsBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             clipChildren = false
             clipToPadding = false
-            setPadding(dp(8), dp(8), dp(8), dp(40))
+            setPadding(dp(8), dp(4), dp(8), dp(48))
         }
         val sc = ScrollView(this).apply {
             isVerticalScrollBarEnabled = false
             isFocusable = false
+            clipChildren = false
             descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
             addView(rowsBox)
         }
@@ -4400,17 +4441,32 @@ class MainActivity : Activity() {
         }
         blRows = rowsBox
         blCards = ArrayList()
+        // 搜索还没输入：热搜 + 搜索历史
+        if (blTab == "search" && blQuery.isBlank()) rowsBox.addView(biliSearchHome())
+        // 动态：顶部一排正在直播的关注主播
+        if (blTab == "dyn" && Bili.loggedIn) rowsBox.addView(biliLiveUpsRow())
         right.addView(sc, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-        rowRoot.addView(right, if (phone) {
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-        } else {
+        body.addView(right, if (blTab == "me" && !phone) {
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+        } else {
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         })
+        root.addView(body, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
-        setScreen(rowRoot, focusFirst = false)
-        updateBiliStatus()
+        setScreen(root, focusFirst = false)
+
+        val needLogin = (blTab == "dyn" || blListId().startsWith("pgcf") || blListId() == "livefollow") && !Bili.loggedIn
         when {
-            blItems.isNotEmpty() -> {
+            needLogin -> {
+                blStatus?.text = "这里需要先登录 B 站：点上面的「登录」扫码"
+                activeTab?.requestFocus()
+            }
+            blTab == "search" && blQuery.isBlank() -> {
+                blStatus?.text = ""
+                root.post { (searchField ?: activeTab)?.requestFocus() }
+            }
+            blItems.isNotEmpty() && blLoadedKey == blListKey() -> {
+                updateBiliStatus()
                 appendBiliCards()
                 sc.post {
                     val card = blCards.getOrNull(blSelection.coerceIn(0, blCards.lastIndex))
@@ -4418,74 +4474,81 @@ class MainActivity : Activity() {
                     (card?.parent as? View)?.let { row -> sc.scrollTo(0, (row.top - dp(40)).coerceAtLeast(0)) }
                 }
             }
-            blTab == "search" -> {
-                if (blQuery.isNotBlank() && !blLoading) loadBili(more = false)
-                (if (blQuery.isBlank()) searchField else searchBtn)?.let { v -> rowRoot.post { v.requestFocus() } }
-            }
             else -> {
+                blResetList()
                 loadBili(more = false)
-                activeRow?.requestFocus()
+                (activeSub ?: activeTab)?.requestFocus()
             }
         }
+    }
+
+    /** 胶囊页签：选中的白底黑字，焦点橙色反白 */
+    private fun blPillTab(label: String, active: Boolean, big: Boolean, bg: Int? = null, onClick: () -> Unit): TextView {
+        val tv = TextView(this).apply {
+            text = label
+            setTextSize(if (big) 16f else 14f)
+            isSingleLine = true
+            gravity = Gravity.CENTER
+            setPadding(dp(if (big) 18 else 14), 0, dp(if (big) 18 else 14), 0)
+            isFocusable = true
+            isFocusableInTouchMode = true
+            if (active) setTypeface(typeface, Typeface.BOLD)
+            setOnClickListener { onClick() }
+        }
+        applyFocusStyle(
+            tv,
+            if (active) 0xFFE8E8EC.toInt() else bg ?: Color.TRANSPARENT,
+            tv,
+            if (active) 0xFF111114.toInt() else Ui.TEXT_DIM,
+            ACCENT,
+            focusScale = 1.06f,
+            inset = 0,
+            radiusDp = 20,
+            focusedText = INK,
+        )
+        return tv
     }
 
     private fun selectBiliTab(id: String) {
-        if (id == blTab) {
-            if (blItems.isNotEmpty()) blCards.getOrNull(0)?.requestFocus()
-            else if (blError.isNotEmpty()) loadBili(more = false)
+        if (id == blTab && blLoadedKey == blListKey() && blItems.isNotEmpty()) {
+            blCards.getOrNull(0)?.requestFocus()
             return
         }
-        blJob?.cancel()
         blTab = id
-        blItems.clear()
-        blNext = 0
-        blHasMore = true
-        blLoading = false
-        blError = ""
-        blSelection = 0
+        blAdding = false
+        blResetList()
         showBili()
     }
 
-    private fun submitBiliSearch(raw: String) {
-        val q = raw.trim()
-        if (q.isEmpty()) {
-            toast("先输入关键词")
-            return
+    private fun selectBiliSub(id: String) {
+        when (id) {
+            "accounts" -> { showBiliAccounts(); return }
+            "settings" -> { showBiliSettings(); return }
+            "logout" -> { confirmBiliLogout(); return }
         }
-        (getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager)
-            ?.hideSoftInputFromWindow(root.windowToken, 0)
-        blQuery = q
-        blItems.clear()
-        blSelection = 0
-        blRows?.removeAllViews()
-        blCards.clear()
-        loadBili(more = false)
+        blSub[blTab] = id
+        blResetList()
+        showBili()
     }
+
+    private fun blIsSeasonList(): Boolean = blListId().startsWith("pgc") ||
+        (blTab == "search" && (blSearchKind == "media_bangumi" || blSearchKind == "media_ft"))
+
+    /* ---- 列表加载 ---- */
 
     private fun updateBiliStatus() {
         val st = blStatus ?: return
-        val label = when (blTab) {
-            "search" -> if (blQuery.isBlank()) "搜索" else "搜索「$blQuery」"
-            else -> Bili.category(blTab)?.let { c ->
-                when (c.group) {
-                    "分区" -> "${c.name}区排行"
-                    "直播" -> if (c.id.startsWith("la")) "${c.name}直播" else c.name
-                    "收藏" -> "收藏夹 · ${c.name}"
-                    else -> c.name
-                }
-            } ?: "视频"
-        }
-        val isLiveTab = blTab == "live" || blTab == "livefollow" || blTab.startsWith("la")
+        val isLive = blListId().let { it == "live" || it == "livefollow" || it.startsWith("la") } || (blTab == "search" && blSearchKind == "live")
         st.text = when {
-            blTab == "search" && blQuery.isBlank() -> "输入关键词后按「搜索」"
-            blError.isNotEmpty() && blItems.isEmpty() -> "加载失败：$blError（按左栏页签重试）"
-            blLoading && blItems.isEmpty() -> "正在加载$label…"
+            blError.isNotEmpty() && blItems.isEmpty() -> "加载失败：$blError（按上面的页签重试）"
+            blLoading && blItems.isEmpty() -> "正在加载…"
             blItems.isEmpty() -> when {
-                blTab == "search" -> "没有搜到相关视频"
-                blTab == "livefollow" -> "关注的主播现在都没在直播"
+                blTab == "search" -> "没有搜到相关内容"
+                blListId() == "livefollow" -> "关注的主播现在都没在直播"
+                blListId().startsWith("fav") -> "这个收藏夹是空的"
                 else -> "暂时没有内容"
             }
-            else -> "$label  ·  " + (if (isLiveTab) "${blItems.size} 个直播间  ·  播放时左右键换台" else "${blItems.size} 个视频  ·  长按看详情 / 选 P") + when {
+            else -> "${blItems.size} " + (if (isLive) "个直播间  ·  播放时左右键换台" else if (blIsSeasonList()) "部" else "个视频  ·  长按直接播放") + when {
                 blLoading -> "  ·  加载中…"
                 !blHasMore -> "  ·  到底了"
                 else -> ""
@@ -4495,16 +4558,20 @@ class MainActivity : Activity() {
     }
 
     private fun loadBili(more: Boolean) {
-        if (blTab == "account") return
+        if (blTab == "me" && (!Bili.loggedIn || blAdding)) return
         if (blTab == "search" && blQuery.isBlank()) return
+        if (blTab == "me" && blListId() == "fav") return
         if (more && (blLoading || !blHasMore || blItems.isEmpty())) return
         if (!more) {
             blJob?.cancel()
             blNext = 0
             blHasMore = true
         }
+        val key = blListKey()
+        val listId = blListId()
         val tab = blTab
         val query = blQuery
+        val kind = blSearchKind
         val page = blNext
         val token = ++blToken
         blLoading = true
@@ -4513,19 +4580,30 @@ class MainActivity : Activity() {
         blJob = scope.launch {
             try {
                 val result = withContext(Dispatchers.IO) {
-                    if (tab == "search") Bili.search(query, page)
-                    else Bili.browse(Bili.category(tab) ?: Bili.CATEGORIES.first(), page)
+                    if (tab == "search") {
+                        when (kind) {
+                            "media_bangumi", "media_ft" -> Bili.searchMedia(query, page, kind)
+                            "live" -> Bili.searchLive(query, page)
+                            else -> Bili.search(query, page)
+                        }
+                    } else {
+                        Bili.browse(Bili.category(listId) ?: Bili.Category(listId, listId, ""), page)
+                    }
                 }
-                if (blTab != tab || blQuery != query) return@launch
+                if (blListKey() != key) return@launch
                 if (!more) {
                     blItems.clear()
-                    blRows?.removeAllViews()
+                    blRows?.let { rows ->
+                        // 搜索首页 / 直播头像行之外的卡片行清掉
+                        for (i in rows.childCount - 1 downTo 0) if (rows.getChildAt(i).tag == "cards") rows.removeViewAt(i)
+                    }
                     blCards.clear()
                 }
                 val known = blItems.map { it.bvid }.toHashSet()
                 blItems.addAll(result.items.filter { known.add(it.bvid) })
                 blNext = result.next
                 blHasMore = result.hasMore
+                blLoadedKey = key
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -4533,7 +4611,7 @@ class MainActivity : Activity() {
             } finally {
                 if (token == blToken) blLoading = false
             }
-            if (currentScreen == "bili") {
+            if (currentScreen == "bili" && blListKey() == key) {
                 val firstLoad = blCards.isEmpty()
                 appendBiliCards()
                 updateBiliStatus()
@@ -4546,39 +4624,34 @@ class MainActivity : Activity() {
         val rows = blRows ?: return
         val cols = blColumns
         val w = blCardW
-        val h = w * 9 / 16
         for (i in blCards.size until blItems.size) {
             val v = blItems[i]
-            var row = if (i % cols == 0) null else rows.getChildAt(rows.childCount - 1) as? LinearLayout
+            val last = rows.getChildAt(rows.childCount - 1)
+            var row = if (i % cols == 0 || last?.tag != "cards") null else last as? LinearLayout
             if (row == null) {
                 row = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     clipChildren = false
                     clipToPadding = false
-                    setPadding(0, dp(14), 0, dp(10))
+                    tag = "cards"
+                    setPadding(0, dp(16), 0, dp(6))
                 }
                 rows.addView(row)
             }
             val index = i
-            val card = posterCard(
-                cover = v.cover,
-                title = v.title,
-                sub = Bili.subtitle(v),
-                wDp = w,
-                hDp = h,
-                onFocus = {
+            val card = when {
+                v.season > 0 -> biliSeasonCard(v, w, onFocus = { blOnCardFocus(index) }) { blSelection = index; showBiliSeason(v.season, v) }
+                v.live > 0 -> biliVideoCard(v, w, onFocus = { blOnCardFocus(index) }) { blSelection = index; playBiliLive(index) }
+                else -> biliVideoCard(v, w, onFocus = { blOnCardFocus(index) }) {
                     blSelection = index
-                    if (index >= blItems.size - cols * 2) loadBili(more = true)
-                },
-                onClick = {
-                    blSelection = index
-                    if (v.live > 0) playBiliLive(index) else playBili(v)
-                },
-            )
-            if (v.live == 0L) {
+                    blBackTo = "bili"
+                    showBiliVideo(v.bvid, v)
+                }
+            }
+            if (v.live == 0L && v.season == 0L) {
                 card.setOnLongClickListener {
                     blSelection = index
-                    openDetail(Bili.toSearchItem(v), from = "bili")
+                    playBili(v)
                     true
                 }
             }
@@ -4587,25 +4660,1279 @@ class MainActivity : Activity() {
         }
     }
 
-    /** 点封面直接播：多 P 的整组交给播放器，从上次看到的那 P 接着放 */
+    private fun blOnCardFocus(index: Int) {
+        blSelection = index
+        if (index >= blItems.size - blColumns * 2) loadBili(more = true)
+    }
+
+    /* ---- 卡片 ---- */
+
+    /** 「11-01」/ 跨年时「2021-11-16」 */
+    private fun blDate(sec: Long): String {
+        if (sec <= 0) return ""
+        val d = java.util.Date(sec * 1000)
+        val thisYear = java.util.Calendar.getInstance().get(java.util.Calendar.YEAR)
+        val y = java.util.Calendar.getInstance().apply { time = d }.get(java.util.Calendar.YEAR)
+        return java.text.SimpleDateFormat(if (y == thisYear) "MM-dd" else "yyyy-MM-dd", java.util.Locale.CHINA).format(d)
+    }
+
+    /** 圆形头像 */
+    private fun blAvatar(url: String, sizeDp: Int): ImageView {
+        val px = dp(sizeDp)
+        val iv = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = Ui.bg(this@MainActivity, Ui.SURFACE_HI, sizeDp / 2)
+        }
+        roundClip(iv, sizeDp / 2)
+        val face = Bili.cover(url, wide = false).let { if (it.contains("hdslb.com") && it.endsWith("@400w.jpg")) it.replace("@400w.jpg", "@${px}w_${px}h_1c.jpg") else it }
+        if (face.isNotEmpty()) {
+            iv.tag = face
+            imageLoader.load(face, px, px) { bmp -> if (iv.tag == face && bmp != null) iv.setImageBitmap(bmp) }
+        }
+        return iv
+    }
+
+    /** 视频 / 直播卡（Miao 样式） */
+    private fun biliVideoCard(v: Bili.Video, wDp: Int, onFocus: () -> Unit, onClick: () -> Unit): LinearLayout {
+        val w = dp(wDp)
+        val h = w * 9 / 16
+        val cell = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            isFocusable = true
+            isFocusableInTouchMode = true
+            clipChildren = false
+            clipToPadding = false
+        }
+        val frame = FrameLayout(this).apply {
+            background = Ui.bg(this@MainActivity, Ui.SURFACE_HI, Ui.R_CARD)
+            pivotX = w / 2f
+            pivotY = h * 0.6f
+        }
+        val img = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
+        roundClip(img)
+        frame.addView(img, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        // 底部压暗 + 时长 · 观看 · 弹幕
+        val shade = View(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.BOTTOM_TOP,
+                intArrayOf(0xCC000000.toInt(), 0x00000000),
+            ).apply { cornerRadii = floatArrayOf(0f, 0f, 0f, 0f, dp(Ui.R_CARD).toFloat(), dp(Ui.R_CARD).toFloat(), dp(Ui.R_CARD).toFloat(), dp(Ui.R_CARD).toFloat()) }
+        }
+        frame.addView(shade, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, h / 3, Gravity.BOTTOM))
+        val statParts: List<String> = if (v.live > 0) {
+            listOf(if (v.views > 0) "👤 " + Bili.formatCount(v.views) else "", v.note)
+        } else {
+            listOf(
+                if (v.duration > 0) Bili.formatDuration(v.duration) else "",
+                if (v.views > 0) Bili.formatCount(v.views) + "观看" else "",
+                if (v.danmaku > 0) Bili.formatCount(v.danmaku) + "弹幕" else "",
+                if (v.note.isNotEmpty()) v.note else "",
+            )
+        }
+        val stats = statParts.filter { it.isNotEmpty() }.joinToString("  ")
+        frame.addView(TextView(this).apply {
+            text = stats
+            setTextSize(11f)
+            setTextColor(0xFFEDEDED.toInt())
+            isSingleLine = true
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setShadowLayer(4f, 0f, 1f, 0xAA000000.toInt())
+        }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM).apply {
+            leftMargin = dp(8)
+            rightMargin = dp(8)
+            bottomMargin = dp(6)
+        })
+        val badge = if (v.live > 0) "直播中" else if (v.parts > 1) "${v.parts}P" else ""
+        if (badge.isNotEmpty()) {
+            frame.addView(TextView(this).apply {
+                text = badge
+                setTextSize(11f)
+                setTextColor(Color.WHITE)
+                setPadding(dp(6), dp(1), dp(6), dp(2))
+                background = Ui.bg(this@MainActivity, if (v.live > 0) BL_PINK else 0xB3000000.toInt(), 6)
+            }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.END).apply {
+                topMargin = dp(6)
+                rightMargin = dp(6)
+            })
+        }
+        cell.addView(frame, LinearLayout.LayoutParams(w, h))
+        // 头像 + 标题 / UP 主 · 日期
+        val info = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.TOP
+            setPadding(0, dp(10), 0, 0)
+        }
+        val avatar = blAvatar(v.face, 26)
+        info.addView(avatar, LinearLayout.LayoutParams(dp(26), dp(26)).apply { rightMargin = dp(8); topMargin = dp(1) })
+        val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val t = TextView(this).apply {
+            text = v.title
+            setTextSize(14f)
+            setTextColor(Ui.TEXT_DIM)
+            isSingleLine = true
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        texts.addView(t)
+        val meta = listOf(v.author, if (v.live > 0) "" else blDate(v.pubdate)).filter { it.isNotEmpty() }.joinToString(" · ")
+        texts.addView(TextView(this).apply {
+            text = meta
+            setTextSize(12f)
+            setTextColor(Ui.TEXT_FAINT)
+            isSingleLine = true
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setPadding(0, dp(2), 0, 0)
+        })
+        info.addView(texts, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        cell.addView(info, LinearLayout.LayoutParams(w, ViewGroup.LayoutParams.WRAP_CONTENT))
+        cell.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(28) }
+        val ring = focusRing()
+        cell.setOnFocusChangeListener { _, has ->
+            frame.foreground = if (has) ring else null
+            frame.animate().scaleX(if (has) 1.08f else 1f).scaleY(if (has) 1.08f else 1f)
+                .translationZ(if (has) dp(14).toFloat() else 0f).setDuration(180)
+                .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+            info.animate().translationY(if (has) dp(8).toFloat() else 0f).setDuration(180).start()
+            t.setTextColor(if (has) TEXT_COLOR else Ui.TEXT_DIM)
+            if (has) {
+                revealInRow(cell)
+                onFocus()
+            }
+        }
+        cell.setOnClickListener { onClick() }
+        img.tag = v.cover
+        imageLoader.load(v.cover, w, h) { bmp -> if (img.tag == v.cover && bmp != null) img.setImageBitmap(bmp) }
+        return cell
+    }
+
+    /** 番剧卡：竖版海报 + 标题 / 简介 / 类型地区 / 看到第几话（Miao「我的订阅」样式） */
+    private fun biliSeasonCard(v: Bili.Video, wDp: Int, onFocus: () -> Unit, onClick: () -> Unit): LinearLayout {
+        val posterW = dp(if (isPhone) 90 else 110)
+        val posterH = posterW * 4 / 3
+        val cell = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            isFocusable = true
+            isFocusableInTouchMode = true
+            clipChildren = false
+            clipToPadding = false
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+        }
+        val frame = FrameLayout(this).apply {
+            background = Ui.bg(this@MainActivity, Ui.SURFACE_HI, 8)
+            pivotX = posterW / 2f
+            pivotY = posterH / 2f
+        }
+        val img = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
+        roundClip(img, 8)
+        frame.addView(img, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        if (v.badge.isNotEmpty()) {
+            frame.addView(TextView(this).apply {
+                text = v.badge
+                setTextSize(10f)
+                setTextColor(Color.WHITE)
+                setPadding(dp(5), dp(1), dp(5), dp(2))
+                background = Ui.bg(this@MainActivity, BL_PINK, 4)
+            }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.END).apply {
+                topMargin = dp(4)
+                rightMargin = dp(4)
+            })
+        }
+        cell.addView(frame, LinearLayout.LayoutParams(posterW, posterH))
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), 0, 0, 0)
+        }
+        val t = TextView(this).apply {
+            text = v.title
+            setTextSize(17f)
+            setTextColor(Ui.TEXT_DIM)
+            setTypeface(typeface, Typeface.BOLD)
+            isSingleLine = true
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        col.addView(t)
+        if (v.desc.isNotEmpty()) col.addView(TextView(this).apply {
+            text = v.desc
+            setTextSize(12f)
+            setTextColor(Ui.TEXT_FAINT)
+            maxLines = 4
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setPadding(0, dp(6), 0, 0)
+        })
+        listOf(v.note, v.total).filter { it.isNotEmpty() }.forEach { line ->
+            col.addView(TextView(this).apply {
+                text = line
+                setTextSize(11f)
+                setTextColor(Ui.TEXT_FAINT)
+                isSingleLine = true
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                setPadding(0, dp(4), 0, 0)
+            })
+        }
+        cell.addView(col, LinearLayout.LayoutParams(dp(wDp) - posterW - dp(12), ViewGroup.LayoutParams.WRAP_CONTENT))
+        cell.layoutParams = LinearLayout.LayoutParams(dp(wDp), ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(24) }
+        val ring = focusRing(8)
+        cell.setOnFocusChangeListener { _, has ->
+            frame.foreground = if (has) ring else null
+            frame.animate().scaleX(if (has) 1.06f else 1f).scaleY(if (has) 1.06f else 1f)
+                .translationZ(if (has) dp(10).toFloat() else 0f).setDuration(180).start()
+            t.setTextColor(if (has) TEXT_COLOR else Ui.TEXT_DIM)
+            cell.background = if (has) Ui.bg(this@MainActivity, 0x14FFFFFF, Ui.R_CARD) else null
+            if (has) {
+                revealInRow(cell)
+                onFocus()
+            }
+        }
+        cell.setOnClickListener { onClick() }
+        img.tag = v.cover
+        imageLoader.load(v.cover, posterW, posterH) { bmp -> if (img.tag == v.cover && bmp != null) img.setImageBitmap(bmp) }
+        return cell
+    }
+
+    /* ---- 搜索 ---- */
+
+    private fun biliSearchBar(onField: (EditText) -> Unit): View {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(14), 0, 0)
+        }
+        val kw = field("按 OK 输入关键词（视频 / 番剧 / 直播间）", blQuery, autoIme = false)
+        (kw as? NoScrollEditText)?.kbSuggest = false
+        kw.imeOptions = EditorInfo.IME_ACTION_SEARCH or EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
+        kw.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_SEARCH) {
+                submitBiliSearch(kw.text.toString())
+                true
+            } else {
+                false
+            }
+        }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        row.addView(kw, LinearLayout.LayoutParams(0, dp(52), 1f))
+        row.addView(button("搜索", primary = true) { submitBiliSearch(kw.text.toString()) },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(52)).apply { leftMargin = dp(10) })
+        col.addView(row)
+        val kinds = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(10), 0, 0)
+        }
+        listOf("video" to "视频", "media_bangumi" to "番剧", "media_ft" to "影视", "live" to "直播间").forEach { (k, label) ->
+            kinds.addView(blPillTab(label, k == blSearchKind, big = false) {
+                if (k != blSearchKind) {
+                    blSearchKind = k
+                    blResetList()
+                    showBili()
+                }
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)).apply { rightMargin = dp(6) })
+        }
+        col.addView(kinds)
+        onField(kw)
+        return col
+    }
+
+    private fun submitBiliSearch(raw: String) {
+        val q = raw.trim()
+        if (q.isEmpty()) {
+            toast("先输入关键词")
+            return
+        }
+        (getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager)?.hideSoftInputFromWindow(root.windowToken, 0)
+        Bili.addSearchHistory(q)
+        blTab = "search"
+        blQuery = q
+        blResetList()
+        showBili()
+    }
+
+    /** 搜索首页：热搜 + 搜索历史 */
+    private fun biliSearchHome(): View {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        fun section(title: String) = TextView(this).apply {
+            text = title
+            setTextSize(16f)
+            setTextColor(TEXT_COLOR)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dp(2), dp(14), 0, dp(8))
+        }
+        fun chips(words: List<String>): FlowRow = FlowRow(this).apply {
+            rowSpacing = dp(8)
+            words.forEach { w ->
+                addView(blPillTab(w, false, big = false, bg = Ui.SURFACE_HI) { submitBiliSearch(w) }, ViewGroup.MarginLayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)).apply { rightMargin = dp(8) })
+            }
+        }
+        val history = Bili.searchHistory()
+        if (history.isNotEmpty()) {
+            col.addView(section("搜索历史"))
+            col.addView(chips(history + listOf("清空历史")).also { fr ->
+                (fr.getChildAt(fr.childCount - 1) as? TextView)?.setOnClickListener {
+                    Bili.clearSearchHistory()
+                    showBili()
+                }
+            })
+        }
+        col.addView(section("热搜"))
+        val hotBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        col.addView(hotBox)
+        val cached = blHot
+        if (cached != null) {
+            hotBox.addView(chips(cached))
+        } else {
+            hotBox.addView(TextView(this).apply {
+                text = "正在加载热搜…"
+                setTextColor(Ui.TEXT_FAINT)
+                setTextSize(13f)
+            })
+            scope.launch {
+                val words = withContext(Dispatchers.IO) { runCatching { Bili.hotWords() }.getOrDefault(emptyList()) }
+                blHot = words
+                hotBox.removeAllViews()
+                hotBox.addView(if (words.isEmpty()) TextView(this@MainActivity).apply {
+                    text = "热搜加载失败"
+                    setTextColor(Ui.TEXT_FAINT)
+                } else chips(words))
+            }
+        }
+        return col
+    }
+
+    /* ---- 动态：正在直播的关注主播 ---- */
+
+    private fun biliLiveUpsRow(): View {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, dp(4))
+            clipChildren = false
+            clipToPadding = false
+        }
+        fun fill(list: List<Bili.Video>) {
+            box.removeAllViews()
+            list.forEachIndexed { i, r ->
+                val cell = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    isFocusable = true
+                    isFocusableInTouchMode = true
+                    setPadding(dp(8), dp(6), dp(8), dp(6))
+                }
+                val ringBox = FrameLayout(this).apply {
+                    background = Ui.bg(this@MainActivity, Color.TRANSPARENT, 36, strokeDp = 3, strokeColor = BL_PINK)
+                    setPadding(dp(4), dp(4), dp(4), dp(4))
+                }
+                ringBox.addView(blAvatar(r.face.ifEmpty { r.cover }, 56), FrameLayout.LayoutParams(dp(56), dp(56)))
+                cell.addView(ringBox, LinearLayout.LayoutParams(dp(64), dp(64)))
+                cell.addView(TextView(this).apply {
+                    text = "LIVE"
+                    setTextSize(10f)
+                    setTextColor(Color.WHITE)
+                    setTypeface(typeface, Typeface.BOLD)
+                    setPadding(dp(6), 0, dp(6), dp(1))
+                    background = Ui.bg(this@MainActivity, BL_PINK, 8)
+                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = -dp(10) })
+                cell.addView(TextView(this).apply {
+                    text = r.author
+                    setTextSize(12f)
+                    setTextColor(Ui.TEXT_DIM)
+                    isSingleLine = true
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    gravity = Gravity.CENTER
+                }, LinearLayout.LayoutParams(dp(80), ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(4) })
+                applyFocusStyle(cell, Color.TRANSPARENT, null, focusScale = 1.08f, inset = 0, radiusDp = Ui.R_CARD)
+                cell.setOnClickListener {
+                    playFromList(
+                        urls = list.map { Bili.liveUrl(it.live) },
+                        index = i,
+                        title = r.title,
+                        cover = r.cover,
+                        isLive = true,
+                        itemTitles = list.map { x -> "${x.author} · ${x.title}" },
+                    )
+                }
+                box.addView(cell)
+            }
+        }
+        val cached = blLiveUps
+        if (cached != null) {
+            fill(cached)
+        } else {
+            scope.launch {
+                val list = withContext(Dispatchers.IO) { runCatching { Bili.liveFollowing(0).items }.getOrDefault(emptyList()) }
+                blLiveUps = list
+                if (list.isNotEmpty()) fill(list)
+            }
+        }
+        return hScroll(box)
+    }
+
+    /* ---- 我的 ---- */
+
+    /** 菜单项：(子页签 id, 名字)；id 为 accounts / settings / logout 的是动作 */
+    private fun blMeMenu(): List<Pair<String, String>> = listOf(
+        "hist" to "历史记录",
+        "toview" to "稍后再看",
+        "fav" to "我的收藏",
+        "pgcf1" to "我的追番",
+        "pgcf2" to "我的追剧",
+        "accounts" to "切换账号",
+        "settings" to "设置",
+        "logout" to "登出",
+    )
+
+    private fun biliProfileHeader(compact: Boolean): View {
+        val col = LinearLayout(this).apply {
+            orientation = if (compact) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+            gravity = if (compact) Gravity.CENTER_VERTICAL else Gravity.CENTER_HORIZONTAL
+            setPadding(0, dp(if (compact) 12 else 24), 0, dp(8))
+        }
+        col.addView(blAvatar(Bili.userFace, if (compact) 56 else 88), LinearLayout.LayoutParams(dp(if (compact) 56 else 88), dp(if (compact) 56 else 88)))
+        val infoCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = if (compact) Gravity.START else Gravity.CENTER_HORIZONTAL
+            setPadding(if (compact) dp(12) else 0, if (compact) 0 else dp(10), 0, 0)
+        }
+        infoCol.addView(TextView(this).apply {
+            text = Bili.userName.ifEmpty { "B 站用户" }
+            setTextSize(if (compact) 18f else 20f)
+            setTextColor(TEXT_COLOR)
+            setTypeface(typeface, Typeface.BOLD)
+        })
+        val badges = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(0, dp(4), 0, 0)
+        }
+        if (Bili.userLevel > 0) badges.addView(TextView(this).apply {
+            text = "LV${Bili.userLevel}"
+            setTextSize(10f)
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dp(5), 0, dp(5), dp(1))
+            background = Ui.bg(this@MainActivity, 0xFFE5484D.toInt(), 3)
+        })
+        if (Bili.vipLabel.isNotEmpty()) badges.addView(TextView(this).apply {
+            text = Bili.vipLabel
+            setTextSize(10f)
+            setTextColor(Color.WHITE)
+            setPadding(dp(5), 0, dp(5), dp(1))
+            background = Ui.bg(this@MainActivity, BL_PINK, 3)
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(6) })
+        infoCol.addView(badges)
+        // 硬币 / 动态 / 关注 / 粉丝
+        val stats = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(0, dp(if (compact) 6 else 16), 0, dp(if (compact) 0 else 12))
+        }
+        fun stat(value: String, label: String) = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(10), 0, dp(10), 0)
+            addView(TextView(this@MainActivity).apply {
+                text = value
+                setTextSize(if (compact) 15f else 18f)
+                setTextColor(TEXT_COLOR)
+                gravity = Gravity.CENTER
+            })
+            addView(TextView(this@MainActivity).apply {
+                text = label
+                setTextSize(11f)
+                setTextColor(Ui.TEXT_FAINT)
+                gravity = Gravity.CENTER
+            })
+        }
+        fun fillStats() {
+            stats.removeAllViews()
+            val s = blStat
+            stats.addView(stat(Bili.userCoins.let { if (it % 1.0 == 0.0) it.toLong().toString() else String.format("%.1f", it) }, "硬币"))
+            stats.addView(stat(s?.dynamics?.let { Bili.formatCount(it) } ?: "-", "动态"))
+            stats.addView(stat(s?.following?.let { Bili.formatCount(it) } ?: "-", "关注"))
+            stats.addView(stat(s?.follower?.let { Bili.formatCount(it) } ?: "-", "粉丝"))
+        }
+        fillStats()
+        if (blStat == null) {
+            scope.launch {
+                val s = withContext(Dispatchers.IO) { runCatching { Bili.userStat() }.getOrNull() }
+                if (s != null) {
+                    blStat = s
+                    fillStats()
+                }
+            }
+        }
+        infoCol.addView(stats)
+        col.addView(infoCol)
+        if (compact) return col
+        // 电视：竖排菜单
+        val cur = blSubOf("me")
+        blMeMenu().forEach { (id, label) ->
+            val active = id == cur || (id == "fav" && cur.startsWith("fav"))
+            val item = TextView(this).apply {
+                text = label
+                setTextSize(16f)
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(16), 0, dp(16), 0)
+                isFocusable = true
+                isFocusableInTouchMode = true
+                setOnClickListener { selectBiliSub(id) }
+            }
+            applyFocusStyle(
+                item,
+                if (active) 0x33FFFFFF else 0x14FFFFFF,
+                item,
+                if (active) TEXT_COLOR else Ui.TEXT_DIM,
+                ACCENT,
+                focusScale = 1.03f,
+                inset = 0,
+                radiusDp = 8,
+                focusedText = INK,
+            )
+            col.addView(item, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42)).apply { topMargin = dp(6) })
+        }
+        return col
+    }
+
+    /** 登录态核对（每次启动一次）+ 收藏夹加载；有变化就重建 B 站页 */
+    private fun checkBiliAccount() {
+        if (!Bili.loggedIn) return
+        if (!blUserChecked) {
+            blUserChecked = true
+            scope.launch {
+                val ok = withContext(Dispatchers.IO) { runCatching { Bili.refreshUser() }.getOrDefault(true) }
+                if (!ok) toast("B 站登录已过期，请重新扫码登录")
+                if (currentScreen == "bili" && (!ok || blTab == "me")) showBili()
+            }
+        }
+        if (Bili.favFolders == null && !blFavLoading) {
+            blFavLoading = true
+            scope.launch {
+                val got = withContext(Dispatchers.IO) { runCatching { Bili.loadFavFolders() }.getOrNull() }
+                blFavLoading = false
+                if (!got.isNullOrEmpty() && currentScreen == "bili" && blTab == "me" && blSubOf("me").startsWith("fav")) showBili()
+            }
+        }
+    }
+
+    private fun confirmBiliLogout() {
+        AlertDialog.Builder(this)
+            .setTitle("登出「${Bili.userName}」？")
+            .setMessage(
+                if (Bili.accounts().size > 1) "登出后切到下一个账号。本机「最近播放」不受影响。"
+                else "登出后回到游客模式（一般最高 1080P）。本机「最近播放」不受影响。",
+            )
+            .setPositiveButton("登出") { _, _ ->
+                scope.launch {
+                    withContext(Dispatchers.IO) { runCatching { Bili.logout() } }
+                    blUserChecked = false
+                    blStat = null
+                    blLiveUps = null
+                    blResetList()
+                    toast("已登出")
+                    if (currentScreen == "bili") showBili()
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    /** B 站设置 */
+    private fun showBiliSettings() {
+        fun onOff(b: Boolean) = if (b) "开" else "关"
+        val codecs = listOf("自动", "AVC（兼容最好）", "HEVC（省流量）", "AV1（新电视）")
+        val rows = listOf(
+            "编码偏好：" + codecs[Bili.settingCodec.coerceIn(0, 3)],
+            "只加载最高清晰度：" + onOff(Bili.settingTopOnly),
+            "过滤超过 60 帧的视频：" + onOff(Bili.settingNo60) + "（掉帧、音画不同步时打开）",
+            "不用 PCDN 节点：" + onOff(Bili.settingNoPcdn) + "（经常卡在加载时打开）",
+            "弹幕屏蔽等级：" + Bili.danmakuLevel + "（0 不屏蔽，越高屏蔽越多低质量弹幕）",
+            "清空搜索历史",
+        )
+        AlertDialog.Builder(this)
+            .setTitle("B 站设置")
+            .setItems(rows.toTypedArray()) { _, which ->
+                when (which) {
+                    0 -> AlertDialog.Builder(this).setTitle("编码偏好")
+                        .setSingleChoiceItems(codecs.toTypedArray(), Bili.settingCodec) { d, i ->
+                            Bili.settingCodec = i
+                            d.dismiss()
+                            showBiliSettings()
+                        }.show()
+                    1 -> { Bili.settingTopOnly = !Bili.settingTopOnly; showBiliSettings() }
+                    2 -> { Bili.settingNo60 = !Bili.settingNo60; showBiliSettings() }
+                    3 -> { Bili.settingNoPcdn = !Bili.settingNoPcdn; showBiliSettings() }
+                    4 -> AlertDialog.Builder(this).setTitle("弹幕屏蔽等级")
+                        .setSingleChoiceItems((0..10).map { if (it == 0) "0（不屏蔽）" else it.toString() }.toTypedArray(), Bili.danmakuLevel) { d, i ->
+                            Bili.danmakuLevel = i
+                            d.dismiss()
+                            showBiliSettings()
+                        }.show()
+                    else -> { Bili.clearSearchHistory(); toast("已清空搜索历史") }
+                }
+            }
+            .setNegativeButton("关闭", null)
+            .show()
+    }
+
+    /* ---- 多账号：谁在观看？ ---- */
+
+    private fun showBiliAccounts() {
+        currentScreen = "biliaccounts"
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Ui.BG)
+        }
+        col.addView(TextView(this).apply {
+            text = "谁在观看？"
+            setTextSize(30f)
+            setTextColor(TEXT_COLOR)
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+        })
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(0, dp(40), 0, dp(20))
+        }
+        val cur = Bili.currentAccount()?.mid
+        var first: View? = null
+        fun cell(avatar: View, name: String, highlight: Boolean, onClick: () -> Unit): LinearLayout {
+            val c = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                isFocusable = true
+                isFocusableInTouchMode = true
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                setOnClickListener { onClick() }
+            }
+            c.addView(avatar, LinearLayout.LayoutParams(dp(96), dp(96)))
+            c.addView(TextView(this).apply {
+                text = name
+                setTextSize(15f)
+                setTextColor(if (highlight) BL_PINK else Ui.TEXT_DIM)
+                gravity = Gravity.CENTER
+                isSingleLine = true
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                setPadding(0, dp(10), 0, 0)
+            }, LinearLayout.LayoutParams(dp(120), ViewGroup.LayoutParams.WRAP_CONTENT))
+            applyFocusStyle(c, Color.TRANSPARENT, null, focusScale = 1.1f, inset = 0, radiusDp = Ui.R_CARD)
+            return c
+        }
+        Bili.accounts().forEach { a ->
+            val c = cell(blAvatar(a.face, 96), a.name.ifEmpty { "UID ${a.mid}" }, a.mid == cur) {
+                Bili.switchAccount(a.mid)
+                blUserChecked = false
+                blStat = null
+                blLiveUps = null
+                blResetList()
+                blTab = "rcmd"
+                showBili()
+            }
+            c.setOnLongClickListener {
+                AlertDialog.Builder(this)
+                    .setTitle("删除账号「${a.name}」？")
+                    .setMessage("只是从这台设备上移除，下次要用重新扫码。")
+                    .setPositiveButton("删除") { _, _ ->
+                        Bili.removeAccount(a.mid)
+                        blResetList()
+                        if (Bili.accounts().isEmpty()) { blTab = "me"; showBili() } else showBiliAccounts()
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+                true
+            }
+            if (a.mid == cur) first = c
+            row.addView(c)
+        }
+        if (Bili.accounts().size < Bili.MAX_ACCOUNTS) {
+            val plus = TextView(this).apply {
+                text = "+"
+                setTextSize(40f)
+                setTextColor(Ui.TEXT_DIM)
+                gravity = Gravity.CENTER
+                background = Ui.bg(this@MainActivity, Ui.SURFACE_HI, 48)
+            }
+            row.addView(cell(plus, "添加账户", false) {
+                blAdding = true
+                blTab = "me"
+                showBili()
+            })
+        }
+        col.addView(hScroll(row), LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        col.addView(TextView(this).apply {
+            text = "长按头像可以删除账号  ·  最多 ${Bili.MAX_ACCOUNTS} 个"
+            setTextSize(13f)
+            setTextColor(Ui.TEXT_FAINT)
+            gravity = Gravity.CENTER
+        })
+        setScreen(col, focusFirst = false)
+        (first ?: row.getChildAt(0))?.requestFocus()
+    }
+
+    /* ---- 扫码登录 ---- */
+
+    private fun biliLoginPanel(): View {
+        val phone = isPhone
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(8), dp(24), dp(8), dp(8))
+        }
+        fun line(text: String, size: Float, color: Int, bold: Boolean = false) = TextView(this).apply {
+            this.text = text
+            setTextSize(size)
+            setTextColor(color)
+            if (bold) setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, dp(4), 0, dp(4))
+        }
+        panel.addView(line(if (blAdding) "添加 B 站账号" else "扫码登录哔哩哔哩", 24f, TEXT_COLOR, bold = true))
+        val body = LinearLayout(this).apply {
+            orientation = if (phone) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+            gravity = if (phone) Gravity.CENTER_HORIZONTAL else Gravity.CENTER_VERTICAL
+            setPadding(0, dp(16), 0, 0)
+        }
+        val qrSize = dp(if (phone) 200 else 240)
+        val qrBox = FrameLayout(this).apply {
+            background = Ui.bg(this@MainActivity, 0xFFFFFFFF.toInt(), Ui.R_CARD)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+        }
+        val qrImg = ImageView(this)
+        qrBox.addView(qrImg, FrameLayout.LayoutParams(qrSize, qrSize))
+        body.addView(qrBox)
+        val side = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(if (phone) 0 else 32), dp(if (phone) 14 else 0), 0, 0)
+        }
+        val state = line("正在获取二维码…", 17f, TEXT_COLOR, bold = true)
+        side.addView(state)
+        side.addView(line("1. 打开手机上的哔哩哔哩 App\n2. 点右上角「扫一扫」扫这个二维码\n3. 在手机上点「确认登录」", 15f, Ui.TEXT_DIM))
+        side.addView(line(
+            "登录后：个性化推荐、按账号清晰度播放（大会员可到 4K）、进度同步回 B 站、点赞投币收藏、关注动态、追番。" +
+                "最多保存 ${Bili.MAX_ACCOUNTS} 个账号，凭证只存在本机。",
+            13f, Ui.TEXT_FAINT,
+        ).apply { setPadding(0, dp(10), 0, dp(14)) })
+        val btns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        btns.addView(button("刷新二维码") { startBiliLogin(qrImg, state, qrSize) },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(46)))
+        if (blAdding) btns.addView(button("取消") {
+            blAdding = false
+            blLoginJob?.cancel()
+            showBili()
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(46)).apply { leftMargin = dp(10) })
+        side.addView(btns)
+        body.addView(side, LinearLayout.LayoutParams(if (phone) ViewGroup.LayoutParams.MATCH_PARENT else dp(420), ViewGroup.LayoutParams.WRAP_CONTENT))
+        panel.addView(body)
+        startBiliLogin(qrImg, state, qrSize)
+        return ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            addView(panel)
+        }
+    }
+
+    /** 取二维码并每 2 秒问一次扫码状态；离开登录页就停 */
+    private fun startBiliLogin(qrImg: ImageView, state: TextView, qrSize: Int) {
+        blLoginJob?.cancel()
+        blLoginJob = scope.launch {
+            try {
+                state.text = "正在获取二维码…"
+                state.setTextColor(TEXT_COLOR)
+                val qr = withContext(Dispatchers.IO) { Bili.loginQr() }
+                val bmp = withContext(Dispatchers.Default) { qrBitmap(qr.url, qrSize) }
+                qrImg.setImageBitmap(bmp)
+                qrImg.alpha = 1f
+                state.text = "等待扫码…"
+                while (currentScreen == "bili" && blTab == "me") {
+                    kotlinx.coroutines.delay(2_000L)
+                    if (currentScreen != "bili" || blTab != "me") break
+                    val code = withContext(Dispatchers.IO) {
+                        try {
+                            Bili.pollLogin(qr.key)
+                        } catch (e: java.io.IOException) {
+                            if (e.message?.contains("最多保存") == true) throw e
+                            -1
+                        }
+                    }
+                    when (code) {
+                        0 -> {
+                            toast("B 站登录成功" + Bili.userName.let { if (it.isNotEmpty()) "：$it" else "" })
+                            blUserChecked = true
+                            blAdding = false
+                            blStat = null
+                            blLiveUps = null
+                            blTab = "rcmd"
+                            blResetList()
+                            showBili()
+                            return@launch
+                        }
+                        Bili.QR_SCANNED -> {
+                            state.text = "已扫码，请在手机上点「确认登录」"
+                            state.setTextColor(ACCENT)
+                        }
+                        Bili.QR_EXPIRED -> {
+                            state.text = "二维码已过期，按「刷新二维码」重新获取"
+                            state.setTextColor(Ui.DANGER)
+                            qrImg.alpha = 0.25f
+                            return@launch
+                        }
+                    }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                state.text = Bili.readableFailure(e, "登录")
+                state.setTextColor(Ui.DANGER)
+            }
+        }
+    }
+
+    /* ---- 视频详情页 ---- */
+
+    private fun showBiliVideo(bvid: String, preview: Bili.Video? = null, push: Boolean = true) {
+        if (push) {
+            if (blVideoStack.lastOrNull() != bvid) blVideoStack.add(bvid)
+        }
+        currentScreen = "bilivideo"
+        renderBiliVideo(bvid, null, null, preview)
+        blVideoJob?.cancel()
+        blVideoJob = scope.launch {
+            try {
+                val d = withContext(Dispatchers.IO) { Bili.videoDetail(bvid) }
+                if (currentScreen != "bilivideo" || blVideoStack.lastOrNull() != bvid) return@launch
+                renderBiliVideo(bvid, d, null, preview)
+                if (Bili.loggedIn && d.view.aid > 0) {
+                    val rel = withContext(Dispatchers.IO) { runCatching { Bili.relation(d.view.aid) }.getOrNull() }
+                    if (rel != null && currentScreen == "bilivideo" && blVideoStack.lastOrNull() == bvid) {
+                        renderBiliVideo(bvid, d, rel, preview, keepFocus = true)
+                    }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (currentScreen == "bilivideo" && blVideoStack.lastOrNull() == bvid) {
+                    toast(Bili.readableFailure(e, "打开视频"))
+                }
+            }
+        }
+    }
+
+    private fun backFromBiliVideo() {
+        blVideoJob?.cancel()
+        if (blVideoStack.isNotEmpty()) blVideoStack.removeAt(blVideoStack.lastIndex)
+        val prev = blVideoStack.lastOrNull()
+        if (prev != null) {
+            showBiliVideo(prev, push = false)
+            return
+        }
+        blBackToPrevious()
+    }
+
+    private fun blBackToPrevious() {
+        when (blBackTo) {
+            "bili" -> showBili()
+            else -> {
+                detailFrom = blBackTo
+                backFromDetail()
+            }
+        }
+    }
+
+    /** 渲染详情页；[detail] 为空时先用卡片上的信息出骨架 */
+    private fun renderBiliVideo(
+        bvid: String,
+        detail: Bili.VideoDetail?,
+        rel: Bili.Relation?,
+        preview: Bili.Video?,
+        keepFocus: Boolean = false,
+    ) {
+        val focusedTag = if (keepFocus) root.findFocus()?.tag else null
+        val phone = isPhone
+        val v = detail?.view
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(if (phone) 14 else 56), dp(if (phone) 14 else 32), dp(if (phone) 14 else 56), dp(40))
+            clipChildren = false
+            clipToPadding = false
+        }
+        val top = LinearLayout(this).apply {
+            orientation = if (phone) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+            clipChildren = false
+            clipToPadding = false
+        }
+        val left = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            clipChildren = false
+            clipToPadding = false
+        }
+        val coverUrl = v?.cover ?: preview?.cover.orEmpty()
+        val coverView = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = Ui.bg(this@MainActivity, Ui.SURFACE_HI, Ui.R_CARD)
+        }
+        roundClip(coverView)
+        val coverW = if (phone) resources.displayMetrics.widthPixels - dp(28) else dp(340)
+        val coverH = coverW * 9 / 16
+        if (coverUrl.isNotEmpty()) {
+            coverView.tag = coverUrl
+            imageLoader.load(coverUrl, coverW, coverH) { bmp -> if (coverView.tag == coverUrl && bmp != null) coverView.setImageBitmap(bmp) }
+        }
+        if (phone) top.addView(coverView, LinearLayout.LayoutParams(coverW, coverH).apply { bottomMargin = dp(12) })
+
+        left.addView(TextView(this).apply {
+            text = v?.title ?: preview?.title.orEmpty()
+            setTextSize(if (phone) 20f else 26f)
+            setTextColor(TEXT_COLOR)
+            setTypeface(typeface, Typeface.BOLD)
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        })
+        // UP 主行：头像 + 名字 + 关注 + 粉丝数 + 时长
+        val up = detail?.up
+        val upRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(12), 0, 0)
+        }
+        upRow.addView(blAvatar(up?.face ?: preview?.face.orEmpty(), 34), LinearLayout.LayoutParams(dp(34), dp(34)).apply { rightMargin = dp(10) })
+        val upName = up?.name ?: preview?.author.orEmpty()
+        upRow.addView(TextView(this).apply {
+            text = upName
+            setTextSize(14f)
+            setTextColor(TEXT_COLOR)
+            setPadding(dp(12), dp(4), dp(12), dp(5))
+            background = Ui.bg(this@MainActivity, 0x33FFFFFF, 6)
+            isFocusable = true
+            isFocusableInTouchMode = true
+            tag = "up"
+            // 点 UP 主名字：搜他的视频
+            setOnClickListener { if (upName.isNotEmpty()) submitBiliSearch(upName) }
+        }.also { applyFocusStyle(it, 0x33FFFFFF, it, TEXT_COLOR, ACCENT, focusScale = 1.05f, inset = 0, radiusDp = 6, focusedText = INK) })
+        if (up != null && up.mid > 0) {
+            val following = rel?.following ?: up.following
+            upRow.addView(TextView(this).apply {
+                text = if (following) "✓ 已关注" else "♡ 关注"
+                setTextSize(14f)
+                gravity = Gravity.CENTER
+                setPadding(dp(12), dp(4), dp(12), dp(5))
+                isFocusable = true
+                isFocusableInTouchMode = true
+                tag = "follow"
+                setOnClickListener {
+                    blRequireLogin {
+                        blAct("关注") { Bili.follow(up.mid, !following) }.invoke {
+                            toast(if (following) "已取消关注" else "已关注 ${up.name}")
+                            renderBiliVideo(bvid, detail!!.copy(up = up.copy(following = !following)), rel?.copy(following = !following), preview, keepFocus = true)
+                        }
+                    }
+                }
+            }.also {
+                applyFocusStyle(it, if (following) 0x33FFFFFF else BL_PINK, it, TEXT_COLOR, ACCENT, focusScale = 1.05f, inset = 0, radiusDp = 6, focusedText = INK)
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(8) })
+        }
+        val upMeta = listOf(
+            if ((up?.fans ?: 0L) > 0) Bili.formatCount(up!!.fans) + "粉丝" else "",
+            (v?.duration ?: preview?.duration ?: 0).let { if (it > 0) Bili.formatDuration(it) else "" },
+        ).filter { it.isNotEmpty() }.joinToString("   ")
+        upRow.addView(TextView(this).apply {
+            text = upMeta
+            setTextSize(13f)
+            setTextColor(Ui.TEXT_DIM)
+            setPadding(dp(12), 0, 0, 0)
+        })
+        left.addView(hScroll(upRow))
+        // 数据行：播放 / 弹幕 / 日期 / av / BV
+        if (v != null) {
+            left.addView(TextView(this).apply {
+                text = listOf(
+                    "▶ " + Bili.formatCount(v.views),
+                    "💬 " + Bili.formatCount(v.danmaku),
+                    if (v.pubdate > 0) java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.CHINA).format(java.util.Date(v.pubdate * 1000)) else "",
+                    if (v.aid > 0) "av${v.aid}" else "",
+                    v.bvid,
+                ).filter { it.isNotEmpty() }.joinToString("    ")
+                setTextSize(13f)
+                setTextColor(Ui.TEXT_FAINT)
+                setPadding(0, dp(10), 0, 0)
+            })
+            if (v.desc.isNotBlank()) left.addView(TextView(this).apply {
+                text = v.desc.trim()
+                setTextSize(14f)
+                setTextColor(Ui.TEXT_DIM)
+                maxLines = 4
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                setPadding(0, dp(12), 0, 0)
+                setLineSpacing(0f, 1.15f)
+            })
+        } else {
+            left.addView(TextView(this).apply {
+                text = "正在加载详情…"
+                setTextSize(13f)
+                setTextColor(Ui.TEXT_FAINT)
+                setPadding(0, dp(10), 0, 0)
+            })
+        }
+        // 操作按钮：播放 / 点赞 / 投币 / 收藏 / 稍后再看
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.TOP
+            setPadding(0, dp(18), 0, 0)
+            clipChildren = false
+            clipToPadding = false
+        }
+        fun actionBtn(icon: String, label: String, active: Boolean, primary: Boolean, key: String, onClick: () -> Unit): LinearLayout {
+            val box = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                clipChildren = false
+            }
+            val b = TextView(this).apply {
+                text = icon
+                setTextSize(if (primary) 22f else 20f)
+                gravity = Gravity.CENTER
+                isFocusable = true
+                isFocusableInTouchMode = true
+                tag = key
+                setOnClickListener { onClick() }
+            }
+            applyFocusStyle(
+                b,
+                when {
+                    primary -> 0xFFE8E8EC.toInt()
+                    active -> BL_PINK
+                    else -> 0x33FFFFFF
+                },
+                b,
+                if (primary) 0xFF111114.toInt() else TEXT_COLOR,
+                ACCENT,
+                focusScale = 1.08f,
+                inset = 0,
+                radiusDp = 10,
+                focusedText = INK,
+            )
+            box.addView(b, LinearLayout.LayoutParams(dp(if (primary) 92 else 72), dp(52)))
+            box.addView(TextView(this).apply {
+                text = label
+                setTextSize(12f)
+                setTextColor(Ui.TEXT_DIM)
+                gravity = Gravity.CENTER
+                setPadding(0, dp(6), 0, 0)
+            })
+            box.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(14) }
+            return box
+        }
+        val eps = v?.episodes.orEmpty()
+        val resumeIdx = if (eps.isNotEmpty()) resumeIndexOf(eps) else -1
+        val resumePos = if (resumeIdx >= 0) prefs.progressOf(eps[resumeIdx]) else 0L
+        val playLabel = when {
+            resumeIdx >= 0 && eps.size > 1 -> "继续 P${resumeIdx + 1}" + if (resumePos > 0) " ${formatTime(resumePos)}" else ""
+            resumeIdx >= 0 && resumePos > 0 -> "继续 ${formatTime(resumePos)}"
+            else -> "播放"
+        }
+        btnRow.addView(actionBtn("▶", playLabel, false, primary = true, key = "play") {
+            if (v != null) blPlayView(v, resumeIdx.coerceAtLeast(0)) else preview?.let { playBili(it) }
+        })
+        if (v != null) {
+            val liked = rel?.like == true
+            btnRow.addView(actionBtn("👍", Bili.formatCount(v.likes), liked, false, "like") {
+                blRequireLogin {
+                    blAct("点赞") { Bili.like(v.aid, !liked) }.invoke {
+                        val nv = v.copy(likes = (v.likes + if (liked) -1 else 1).coerceAtLeast(0))
+                        renderBiliVideo(bvid, detail!!.copy(view = nv), (rel ?: Bili.Relation(false, 0, false, false)).copy(like = !liked), preview, keepFocus = true)
+                    }
+                }
+            })
+            val coins = rel?.coins ?: 0
+            btnRow.addView(actionBtn("Ⓑ", Bili.formatCount(v.coins), coins > 0, false, "coin") {
+                blRequireLogin { blCoin(bvid, detail!!, rel, preview) }
+            })
+            btnRow.addView(actionBtn("★", Bili.formatCount(v.favorites), rel?.favorite == true, false, "fav") {
+                blRequireLogin { blFavorite(bvid, detail!!, rel, preview) }
+            })
+            btnRow.addView(actionBtn("🕒", "稍后再看", false, false, "toview") {
+                blRequireLogin { blAct("加入稍后再看") { Bili.addToView(v.aid) }.invoke { toast("已加入稍后再看") } }
+            })
+        }
+        left.addView(hScroll(btnRow))
+        if (phone) {
+            top.addView(left)
+        } else {
+            top.addView(left, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            top.addView(coverView, LinearLayout.LayoutParams(coverW, coverH).apply { leftMargin = dp(32); topMargin = dp(40) })
+        }
+        col.addView(top)
+
+        fun sectionTitle(text: String) = TextView(this).apply {
+            this.text = text
+            setTextSize(20f)
+            setTextColor(TEXT_COLOR)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, dp(28), 0, dp(12))
+        }
+        // 分 P
+        if (v != null && v.parts.size > 1) {
+            col.addView(sectionTitle("选集（${v.parts.size}P）"))
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            v.parts.forEachIndexed { i, p ->
+                val watched = prefs.isWatched(eps[i])
+                val chip = TextView(this).apply {
+                    text = "P${i + 1}  ${p.title}"
+                    setTextSize(14f)
+                    isSingleLine = true
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(14), 0, dp(14), 0)
+                    isFocusable = true
+                    isFocusableInTouchMode = true
+                    tag = "p$i"
+                    setOnClickListener { blPlayView(v, i) }
+                }
+                applyFocusStyle(chip, if (i == resumeIdx) 0x33FB7299 else 0x22FFFFFF, chip, if (watched) Ui.TEXT_FAINT else TEXT_COLOR, ACCENT, focusScale = 1.04f, inset = 0, radiusDp = 8, focusedText = INK)
+                row.addView(chip, LinearLayout.LayoutParams(dp(200), dp(48)).apply { rightMargin = dp(12) })
+            }
+            col.addView(hScroll(row))
+        }
+        // 标签
+        val tags = detail?.tags.orEmpty()
+        if (tags.isNotEmpty()) {
+            col.addView(sectionTitle("标签"))
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            tags.forEach { tg ->
+                val chip = TextView(this).apply {
+                    text = tg
+                    setTextSize(14f)
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(14), 0, dp(14), 0)
+                    isFocusable = true
+                    isFocusableInTouchMode = true
+                    setOnClickListener { submitBiliSearch(tg) }
+                }
+                applyFocusStyle(chip, 0x22FFFFFF, chip, TEXT_COLOR, ACCENT, focusScale = 1.04f, inset = 0, radiusDp = 8, focusedText = INK)
+                row.addView(chip, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)).apply { rightMargin = dp(12) })
+            }
+            col.addView(hScroll(row))
+        }
+        // 推荐视频
+        val related = detail?.related.orEmpty()
+        if (related.isNotEmpty()) {
+            col.addView(sectionTitle("推荐视频"))
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                clipChildren = false
+                clipToPadding = false
+                setPadding(dp(4), dp(8), dp(4), dp(16))
+            }
+            related.forEach { r ->
+                row.addView(biliVideoCard(r, if (phone) 160 else 210, onFocus = {}) { showBiliVideo(r.bvid, r) })
+            }
+            col.addView(hScroll(row).apply { clipChildren = false })
+        }
+        val sc = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            clipChildren = false
+            setBackgroundColor(Ui.BG)
+            addView(col)
+        }
+        setScreen(sc, focusFirst = false)
+        val target = focusedTag?.let { t -> sc.findViewWithTag<View>(t) } ?: sc.findViewWithTag<View>("play")
+        target?.requestFocus()
+    }
+
+    /** 需要登录的操作：没登录就提示并带去「我的」 */
+    private fun blRequireLogin(action: () -> Unit) {
+        if (Bili.loggedIn) {
+            action()
+        } else {
+            toast("先登录 B 站")
+            blTab = "me"
+            blResetList()
+            showBili()
+        }
+    }
+
+    /** 后台做一个写操作，成功回调在主线程；失败弹提示 */
+    private fun blAct(name: String, work: () -> Unit): (() -> Unit) -> Unit = { onOk ->
+        scope.launch {
+            val err = withContext(Dispatchers.IO) { runCatching { work() }.exceptionOrNull() }
+            if (err == null) onOk() else toast(Bili.readableFailure(err, name))
+        }
+    }
+
+    private fun blCoin(bvid: String, detail: Bili.VideoDetail, rel: Bili.Relation?, preview: Bili.Video?) {
+        val v = detail.view
+        val already = rel?.coins ?: 0
+        if (already >= 2) {
+            toast("这个视频已经投满 2 枚硬币了")
+            return
+        }
+        val options = if (already == 1) listOf(1 to true, 1 to false) else listOf(1 to true, 2 to true, 1 to false, 2 to false)
+        AlertDialog.Builder(this)
+            .setTitle("投币（剩余 ${Bili.userCoins.toInt()} 枚）")
+            .setItems(options.map { (n, like) -> "投 $n 枚" + if (like) "，同时点赞" else "" }.toTypedArray()) { _, which ->
+                val (n, like) = options[which]
+                blAct("投币") { Bili.coin(v.aid, n, like) }.invoke {
+                    toast("投币成功 +$n")
+                    val nr = (rel ?: Bili.Relation(false, 0, false, false)).let { it.copy(coins = it.coins + n, like = it.like || like) }
+                    val nv = v.copy(coins = v.coins + n, likes = v.likes + if (like && rel?.like != true) 1 else 0)
+                    renderBiliVideo(bvid, detail.copy(view = nv), nr, preview, keepFocus = true)
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun blFavorite(bvid: String, detail: Bili.VideoDetail, rel: Bili.Relation?, preview: Bili.Video?) {
+        val v = detail.view
+        scope.launch {
+            val states = withContext(Dispatchers.IO) { runCatching { Bili.favStates(v.aid) }.getOrDefault(emptyList()) }
+            if (states.isEmpty()) {
+                toast("拿不到收藏夹列表")
+                return@launch
+            }
+            val checked = states.map { it.contains }.toBooleanArray()
+            AlertDialog.Builder(this@MainActivity)
+                .setTitle("收藏到")
+                .setMultiChoiceItems(states.map { "${it.folder.title}（${it.folder.count}）" }.toTypedArray(), checked) { _, i, on -> checked[i] = on }
+                .setPositiveButton("确定") { _, _ ->
+                    val add = states.indices.filter { checked[it] && !states[it].contains }.map { states[it].folder.id }
+                    val del = states.indices.filter { !checked[it] && states[it].contains }.map { states[it].folder.id }
+                    if (add.isEmpty() && del.isEmpty()) return@setPositiveButton
+                    blAct("收藏") { Bili.setFavorite(v.aid, add, del) }.invoke {
+                        val fav = checked.any { it }
+                        toast(if (fav) "已收藏" else "已取消收藏")
+                        Bili.invalidateFavFolders()
+                        val nv = v.copy(favorites = (v.favorites + (if (fav && rel?.favorite != true) 1 else if (!fav && rel?.favorite == true) -1 else 0)).coerceAtLeast(0))
+                        renderBiliVideo(bvid, detail.copy(view = nv), (rel ?: Bili.Relation(false, 0, false, false)).copy(favorite = fav), preview, keepFocus = true)
+                    }
+                }
+                .setNegativeButton("取消", null)
+                .show()
+        }
+    }
+
+    /** 从详情页播：整组分 P 交给播放器 */
+    private fun blPlayView(v: Bili.ViewInfo, index: Int) {
+        playFromList(
+            urls = v.episodes,
+            index = index.coerceIn(0, (v.parts.size - 1).coerceAtLeast(0)),
+            title = v.title,
+            cover = v.cover,
+            itemTitles = v.partTitles,
+            seriesKey = Bili.seriesKey(v.bvid),
+            sourceName = Bili.SOURCE_NAME,
+            sourceUrl = Bili.SOURCE_URL,
+            vodId = v.bvid,
+        )
+    }
+
+    /** 长按卡片 / 没有详情时：直接播（多 P 的从上次看到的那 P 接着放） */
     private fun playBili(v: Bili.Video) {
         blPlayJob?.cancel()
         toast("正在打开「${v.title.take(20)}」…")
         blPlayJob = scope.launch {
             try {
                 val info = withContext(Dispatchers.IO) { Bili.view(v.bvid) }
-                val eps = info.episodes
-                playFromList(
-                    urls = eps,
-                    index = resumeIndexOf(eps).coerceAtLeast(0),
-                    title = info.title.ifEmpty { v.title },
-                    cover = info.cover.ifEmpty { v.cover },
-                    itemTitles = info.partTitles,
-                    seriesKey = Bili.seriesKey(info.bvid),
-                    sourceName = Bili.SOURCE_NAME,
-                    sourceUrl = Bili.SOURCE_URL,
-                    vodId = info.bvid,
-                )
+                blPlayView(info, resumeIndexOf(info.episodes).coerceAtLeast(0))
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -4614,7 +5941,7 @@ class MainActivity : Activity() {
         }
     }
 
-    /** 直播：把这一页的直播间整组交给播放器（左右键 / 上一下一频道换台），地址在播放器里现场取 */
+    /** 直播：把这一页的直播间整组交给播放器（左右键换台），地址在播放器里现场取 */
     private fun playBiliLive(index: Int) {
         val rooms = blItems.filter { it.live > 0 }
         val target = blItems.getOrNull(index) ?: return
@@ -4630,168 +5957,172 @@ class MainActivity : Activity() {
         )
     }
 
-    /** 登录态核对（每次启动一次）+ 收藏夹加载；有变化就重建 B 站页 */
-    private fun checkBiliAccount() {
-        if (!Bili.loggedIn) return
-        if (!blUserChecked) {
-            blUserChecked = true
-            scope.launch {
-                val ok = withContext(Dispatchers.IO) { runCatching { Bili.refreshUser() }.getOrDefault(true) }
-                if (!ok) {
-                    toast("B 站登录已过期，请重新扫码登录")
-                    if (currentScreen == "bili") {
-                        if (Bili.category(blTab) == null && blTab != "search") blTab = "account"
-                        showBili()
-                    }
-                }
-            }
-        }
-        if (Bili.favFolders == null && !blFavLoading) {
-            blFavLoading = true
-            scope.launch {
-                val got = withContext(Dispatchers.IO) { runCatching { Bili.loadFavFolders() }.getOrNull() }
-                blFavLoading = false
-                if (!got.isNullOrEmpty() && currentScreen == "bili" && blTab != "search") showBili()
-            }
-        }
-    }
+    /* ---- 番剧详情 ---- */
 
-    /** 账号页签：未登录显示扫码二维码；已登录显示账号信息和「退出登录」 */
-    private fun biliAccountPanel(): View {
-        val phone = isPhone
-        val panel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(if (phone) 4 else 36), dp(if (phone) 16 else 8), dp(8), dp(8))
-        }
-        fun line(text: String, size: Float, color: Int, bold: Boolean = false) = TextView(this).apply {
-            this.text = text
-            setTextSize(size)
-            setTextColor(color)
-            if (bold) setTypeface(typeface, Typeface.BOLD)
-            setPadding(0, dp(4), 0, dp(4))
-        }
-        if (Bili.loggedIn) {
-            blLoginJob?.cancel()
-            panel.addView(line(Bili.userName.ifEmpty { "已登录" }, 26f, TEXT_COLOR, bold = true))
-            val meta = listOf(
-                if (Bili.userMid > 0) "UID ${Bili.userMid}" else "",
-                Bili.vipLabel,
-            ).filter { it.isNotEmpty() }.joinToString("  ·  ")
-            if (meta.isNotEmpty()) panel.addView(line(meta, 15f, Ui.ACCENT))
-            panel.addView(line(
-                "已登录哔哩哔哩：推荐按你的账号个性化，清晰度按账号权限（大会员可到 4K），" +
-                    "看过的进度会同步回 B 站，手机上能接着看。左边多了「关注动态 / 历史记录 / 稍后再看 / 收藏夹 / 关注的直播」。",
-                15f, Ui.TEXT_DIM,
-            ).apply { setPadding(0, dp(12), 0, dp(20)) })
-            val btn = button("退出登录") {
-                AlertDialog.Builder(this)
-                    .setTitle("退出 B 站登录？")
-                    .setMessage("退出后回到游客模式（一般最高 1080P），本机「最近播放」不受影响。")
-                    .setPositiveButton("退出") { _, _ ->
-                        scope.launch {
-                            withContext(Dispatchers.IO) { runCatching { Bili.logout() } }
-                            blUserChecked = false
-                            blItems.clear()
-                            toast("已退出 B 站登录")
-                            if (currentScreen == "bili") showBili()
-                        }
-                    }
-                    .setNegativeButton("取消", null)
-                    .show()
-            }
-            panel.addView(btn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(52)))
-            return panel
-        }
+    private var blSeasonJob: Job? = null
 
-        panel.addView(line("扫码登录哔哩哔哩", 24f, TEXT_COLOR, bold = true))
-        val body = LinearLayout(this).apply {
-            orientation = if (phone) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
-            gravity = if (phone) Gravity.CENTER_HORIZONTAL else Gravity.CENTER_VERTICAL
-            setPadding(0, dp(12), 0, 0)
-        }
-        val qrSize = dp(if (phone) 200 else 240)
-        val qrBox = FrameLayout(this).apply {
-            background = Ui.bg(this@MainActivity, 0xFFFFFFFF.toInt(), Ui.R_CARD)
-            setPadding(dp(10), dp(10), dp(10), dp(10))
-        }
-        val qrImg = ImageView(this)
-        qrBox.addView(qrImg, FrameLayout.LayoutParams(qrSize, qrSize))
-        body.addView(qrBox)
-        val side = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(if (phone) 0 else 28), dp(if (phone) 14 else 0), 0, 0)
-        }
-        val state = line("正在获取二维码…", 17f, TEXT_COLOR, bold = true)
-        side.addView(state)
-        side.addView(line(
-            "1. 打开手机上的哔哩哔哩 App\n2. 点右上角「扫一扫」扫左边的二维码\n3. 在手机上点「确认登录」" +
-                if (phone) "\n\n（手机上登录：用另一台手机扫这个码，或者在电视上登录后用「设置 → 同步」带过来）" else "",
-            15f, Ui.TEXT_DIM,
-        ))
-        side.addView(line("登录后：个性化推荐、按账号清晰度播放、进度同步回 B 站、关注动态、收藏夹、关注的直播。凭证只存在本机。", 13f, Ui.TEXT_FAINT)
-            .apply { setPadding(0, dp(10), 0, dp(14)) })
-        val refresh = button("刷新二维码") { startBiliLogin(qrImg, state, qrSize) }
-        side.addView(refresh, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)))
-        body.addView(side, LinearLayout.LayoutParams(
-            if (phone) ViewGroup.LayoutParams.MATCH_PARENT else 0, ViewGroup.LayoutParams.WRAP_CONTENT,
-            if (phone) 0f else 1f,
-        ))
-        panel.addView(body)
-        startBiliLogin(qrImg, state, qrSize)
-        return ScrollView(this).apply {
-            isVerticalScrollBarEnabled = false
-            addView(panel)
-        }
-    }
-
-    /** 取二维码并每 2 秒问一次扫码状态；离开账号页签就停 */
-    private fun startBiliLogin(qrImg: ImageView, state: TextView, qrSize: Int) {
-        blLoginJob?.cancel()
-        blLoginJob = scope.launch {
+    private fun showBiliSeason(seasonId: Long, preview: Bili.Video? = null) {
+        currentScreen = "biliseason"
+        renderBiliSeason(null, preview)
+        blSeasonJob?.cancel()
+        blSeasonJob = scope.launch {
             try {
-                state.text = "正在获取二维码…"
-                state.setTextColor(TEXT_COLOR)
-                val qr = withContext(Dispatchers.IO) { Bili.loginQr() }
-                val bmp = withContext(Dispatchers.Default) { qrBitmap(qr.url, qrSize) }
-                qrImg.setImageBitmap(bmp)
-                qrImg.alpha = 1f
-                state.text = "等待扫码…"
-                while (currentScreen == "bili" && blTab == "account") {
-                    kotlinx.coroutines.delay(2_000L)
-                    if (currentScreen != "bili" || blTab != "account") break
-                    val code = withContext(Dispatchers.IO) { runCatching { Bili.pollLogin(qr.key) }.getOrDefault(-1) }
-                    when (code) {
-                        0 -> {
-                            toast("B 站登录成功" + Bili.userName.let { if (it.isNotEmpty()) "：$it" else "" })
-                            blUserChecked = true
-                            blTab = "rcmd"
-                            blItems.clear()
-                            blNext = 0
-                            blHasMore = true
-                            blError = ""
-                            blSelection = 0
-                            showBili()
-                            return@launch
-                        }
-                        Bili.QR_SCANNED -> {
-                            state.text = "已扫码，请在手机上点「确认登录」"
-                            state.setTextColor(Ui.ACCENT)
-                        }
-                        Bili.QR_EXPIRED -> {
-                            state.text = "二维码已过期，按「刷新二维码」重新获取"
-                            state.setTextColor(Ui.DANGER)
-                            qrImg.alpha = 0.25f
-                            return@launch
-                        }
-                    }
-                }
+                val s = withContext(Dispatchers.IO) { Bili.season(seasonId) }
+                if (currentScreen == "biliseason") renderBiliSeason(s, preview)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
-                state.text = Bili.readableFailure(e, "获取二维码")
-                state.setTextColor(Ui.DANGER)
+                if (currentScreen == "biliseason") toast(Bili.readableFailure(e, "打开番剧"))
             }
         }
+    }
+
+    private fun renderBiliSeason(s: Bili.SeasonInfo?, preview: Bili.Video?, keepFocus: Boolean = false) {
+        val focusedTag = if (keepFocus) root.findFocus()?.tag else null
+        val phone = isPhone
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(if (phone) 14 else 56), dp(if (phone) 14 else 32), dp(if (phone) 14 else 56), dp(40))
+        }
+        val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val posterW = dp(if (phone) 110 else 170)
+        val posterH = posterW * 4 / 3
+        val poster = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = Ui.bg(this@MainActivity, Ui.SURFACE_HI, Ui.R_CARD)
+        }
+        roundClip(poster)
+        val coverUrl = s?.cover ?: preview?.cover.orEmpty()
+        if (coverUrl.isNotEmpty()) {
+            poster.tag = coverUrl
+            imageLoader.load(coverUrl, posterW, posterH) { bmp -> if (poster.tag == coverUrl && bmp != null) poster.setImageBitmap(bmp) }
+        }
+        top.addView(poster, LinearLayout.LayoutParams(posterW, posterH))
+        val info = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(if (phone) 14 else 28), 0, 0, 0)
+        }
+        info.addView(TextView(this).apply {
+            text = s?.title ?: preview?.title.orEmpty()
+            setTextSize(if (phone) 20f else 28f)
+            setTextColor(TEXT_COLOR)
+            setTypeface(typeface, Typeface.BOLD)
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        })
+        if (s != null) {
+            info.addView(TextView(this).apply {
+                text = listOf(s.meta, if (s.score.isNotEmpty()) "★ ${s.score}" else "").filter { it.isNotEmpty() }.joinToString("    ")
+                setTextSize(14f)
+                setTextColor(Ui.TEXT_DIM)
+                setPadding(0, dp(8), 0, 0)
+            })
+            info.addView(TextView(this).apply {
+                text = listOf(
+                    s.total,
+                    if (s.views > 0) Bili.formatCount(s.views) + "播放" else "",
+                    if (s.follows > 0) Bili.formatCount(s.follows) + (if (s.isDrama) "追剧" else "追番") else "",
+                    if (s.danmaku > 0) Bili.formatCount(s.danmaku) + "弹幕" else "",
+                ).filter { it.isNotEmpty() }.joinToString("  ·  ")
+                setTextSize(13f)
+                setTextColor(Ui.TEXT_FAINT)
+                setPadding(0, dp(6), 0, 0)
+            })
+            if (s.desc.isNotBlank()) info.addView(TextView(this).apply {
+                text = s.desc.trim()
+                setTextSize(14f)
+                setTextColor(Ui.TEXT_DIM)
+                maxLines = if (phone) 3 else 4
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                setPadding(0, dp(12), 0, 0)
+                setLineSpacing(0f, 1.15f)
+            })
+        } else {
+            info.addView(TextView(this).apply {
+                text = "正在加载…"
+                setTextColor(Ui.TEXT_FAINT)
+                setPadding(0, dp(10), 0, 0)
+            })
+        }
+        top.addView(info, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        col.addView(top)
+
+        if (s != null) {
+            val urls = s.episodes.map { Bili.epUrl(it.id, it.cid) }
+            var resume = if (urls.isNotEmpty()) resumeIndexOf(urls) else -1
+            if (resume < 0 && s.lastEp > 0) resume = s.episodes.indexOfFirst { it.id == s.lastEp }
+            fun play(i: Int) {
+                if (urls.isEmpty()) return
+                playFromList(
+                    urls = urls,
+                    index = i.coerceIn(0, urls.lastIndex),
+                    title = s.title,
+                    cover = s.cover,
+                    itemTitles = s.episodes.map { it.label },
+                    seriesKey = Bili.seasonSeriesKey(s.id),
+                    sourceName = Bili.SOURCE_NAME,
+                    sourceUrl = Bili.SOURCE_URL,
+                    vodId = "ss${s.id}",
+                )
+            }
+            val btns = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(20), 0, 0)
+            }
+            val playLabel = if (resume >= 0) "▶  继续 " + s.episodes[resume].label.take(16) else "▶  播放"
+            btns.addView(button(playLabel, primary = true) { play(resume.coerceAtLeast(0)) }.apply { tag = "play" },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(50)))
+            val followWord = if (s.isDrama) "追剧" else "追番"
+            btns.addView(button(if (s.following) "✓ 已$followWord" else "♡ $followWord") {
+                blRequireLogin {
+                    blAct(followWord) { Bili.followSeason(s.id, !s.following) }.invoke {
+                        toast(if (s.following) "已取消$followWord" else "已$followWord")
+                        renderBiliSeason(s.copy(following = !s.following), preview, keepFocus = true)
+                    }
+                }
+            }.apply { tag = "follow" }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(50)).apply { leftMargin = dp(12) })
+            col.addView(btns)
+
+            col.addView(TextView(this).apply {
+                text = "选集（${s.episodes.size}）"
+                setTextSize(20f)
+                setTextColor(TEXT_COLOR)
+                setTypeface(typeface, Typeface.BOLD)
+                setPadding(0, dp(28), 0, dp(12))
+            })
+            val grid = FlowRow(this).apply { rowSpacing = dp(10) }
+            val chipW = if (phone) (resources.displayMetrics.widthPixels - dp(28) - dp(10)) / 2 else dp(220)
+            s.episodes.forEachIndexed { i, ep ->
+                val watched = prefs.isWatched(urls[i])
+                val chip = TextView(this).apply {
+                    text = ep.label + if (ep.badge.isNotEmpty()) "  ${ep.badge}" else ""
+                    setTextSize(14f)
+                    isSingleLine = true
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(14), 0, dp(14), 0)
+                    isFocusable = true
+                    isFocusableInTouchMode = true
+                    tag = "ep$i"
+                    setOnClickListener { play(i) }
+                }
+                applyFocusStyle(chip, if (i == resume) 0x33FB7299 else 0x22FFFFFF, chip, if (watched) Ui.TEXT_FAINT else TEXT_COLOR, ACCENT, focusScale = 1.04f, inset = 0, radiusDp = 8, focusedText = INK)
+                grid.addView(chip, ViewGroup.MarginLayoutParams(chipW, dp(48)).apply { rightMargin = dp(10) })
+            }
+            col.addView(grid)
+        }
+        val sc = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            setBackgroundColor(Ui.BG)
+            addView(col)
+        }
+        setScreen(sc, focusFirst = false)
+        (focusedTag?.let { t -> sc.findViewWithTag<View>(t) } ?: sc.findViewWithTag<View>("play"))?.requestFocus()
+    }
+
+    private fun backFromBiliSeason() {
+        blSeasonJob?.cancel()
+        blBackToPrevious()
     }
 
     /* --------------------------------------------------------------- 夸克网盘 */
@@ -6016,6 +7347,17 @@ class MainActivity : Activity() {
     private var detailFrom = "results"
 
     private fun openDetail(item: SearchItem, from: String? = null) {
+        // B 站的视频 / 番剧：用 B 站自己的详情页（Miao 样式），返回时回到来的地方
+        if (Bili.isBiliItem(item) && item.vodId.isNotEmpty()) {
+            blBackTo = from ?: currentScreen
+            blVideoStack.clear()
+            if (item.vodId.startsWith("ss")) {
+                showBiliSeason(item.vodId.removePrefix("ss").toLongOrNull() ?: 0L)
+            } else {
+                showBiliVideo(item.vodId)
+            }
+            return
+        }
         if (from != null) detailFrom = from
         openItem = item
         lastDetail = null

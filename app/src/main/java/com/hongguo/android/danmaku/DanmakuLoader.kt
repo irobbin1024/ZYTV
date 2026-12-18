@@ -10,6 +10,15 @@ import java.util.concurrent.atomic.AtomicBoolean
  * comments with [between] from the UI thread. Failures back off silently — comments are a
  * decoration and must never interrupt playback.
  */
+/**
+ * 弹幕来源：DanmakuView 每帧问它「这段时间里有哪些弹幕」。
+ * 红果短剧是 [DanmakuLoader]（按时间窗分段拉取）；ZYTV 的 B 站视频 / 直播弹幕实现的是同一个接口。
+ */
+internal interface DanmakuSource {
+    /** 偏移落在 [fromMs, toMs) 的弹幕，按偏移排好序。界面线程调用。 */
+    fun between(fromMs: Long, toMs: Long): List<Danmaku>
+}
+
 internal class DanmakuLoader(
     private val repository: DanmakuRepository,
     private val seriesId: String,
@@ -19,7 +28,7 @@ internal class DanmakuLoader(
     private val clock: () -> Long = System::currentTimeMillis,
     /** Reports failed windows; the host logs them, tests stay silent. */
     private val onFailure: (Throwable) -> Unit = {},
-) {
+) : DanmakuSource {
     private val comments = ArrayList<Danmaku>()
     private val seen = HashSet<String>()
     private val loading = AtomicBoolean(false)
@@ -81,7 +90,7 @@ internal class DanmakuLoader(
     }
 
     /** Comments anchored in [fromMs, [toMs]); the list is sorted by offset. UI-thread safe. */
-    fun between(fromMs: Long, toMs: Long): List<Danmaku> = synchronized(this) {
+    override fun between(fromMs: Long, toMs: Long): List<Danmaku> = synchronized(this) {
         if (fromMs >= toMs || comments.isEmpty()) return@synchronized emptyList()
         comments.filter { it.offsetMs >= fromMs && it.offsetMs < toMs }
     }
