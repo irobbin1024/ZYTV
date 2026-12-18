@@ -1724,7 +1724,7 @@ class PlayerActivity : Activity() {
      * 每 400ms 巡检一次：
      *  ① 每集开头（且还在片头范围内）→ 跳到片头结束
      *  ② 到了片尾开始的位置 → 有下一集就直接进下一集，没有就停下、亮出操作栏
-     *  ③ 离切集还有 10 秒 → 亮出「即将播放」倒计时
+     *  ③ 离切集还有 10 秒 → 亮出「即将播放」倒计时（红果短剧不弹，直接接着播）
      */
     private fun checkSkipAndUpNext() {
         val p = player ?: return
@@ -1775,7 +1775,8 @@ class PlayerActivity : Activity() {
         val switchAt = if (outroAt > 0) outroAt else dur
         val remain = switchAt - pos
         val seasonNext = if (!p.hasNextMediaItem() && wantsSeasonJump(idx)) nextSeason else null
-        val wantUpNext = (p.hasNextMediaItem() || seasonNext != null) && prefs.autoNext && upNextCancelledFor != idx &&
+        // 红果（抖音）短剧一集就一两分钟，放完直接接下一集 / 下一季，不弹「即将播放」倒计时
+        val wantUpNext = !hasHongguo && (p.hasNextMediaItem() || seasonNext != null) && prefs.autoNext && upNextCancelledFor != idx &&
             remain in 0..UP_NEXT_LEAD_MS && !pickerVisible
         if (wantUpNext) {
             if (!isUpNextVisible()) {
