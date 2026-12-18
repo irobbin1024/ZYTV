@@ -51,6 +51,7 @@ object Hongguo {
 
     /** 上游核心的一次性初始化（与上游 HongguoApplication.onCreate 相同的调用），可重复调用 */
     fun init(context: Context) {
+        HongguoAccount.init(context)
         if (initialized) return
         synchronized(this) {
             if (initialized) return
@@ -174,7 +175,22 @@ object Hongguo {
         Category("c:ai", "AI 短剧", "体裁", genre = "ai_series", opts = mapOf("sort" to "hot_score")),
     ) + THEME_NAMES.map { Category("t:$it", it, "题材", opts = mapOf("sort" to "hot_score")) }
 
-    fun category(id: String): Category? = CATEGORIES.firstOrNull { it.id == id }
+    /** 登录红果账号后才有的页签 */
+    val MY_CATEGORIES: List<Category> = listOf(
+        Category("my:fav", "追剧", "我的"),
+        Category("my:history", "观看记录", "我的"),
+        Category("my:likes", "点赞", "我的"),
+        Category("my:reserve", "预约", "我的"),
+    )
+
+    /** 红果页的全部页签：榜单 →（登录后）我的 → 精选 → 体裁 → 题材 */
+    fun tabs(): List<Category> {
+        if (!HongguoAccount.loggedIn) return CATEGORIES
+        val ranks = CATEGORIES.filter { it.group == "榜单" }
+        return ranks + MY_CATEGORIES + CATEGORIES.filter { it.group != "榜单" }
+    }
+
+    fun category(id: String): Category? = CATEGORIES.firstOrNull { it.id == id } ?: MY_CATEGORIES.firstOrNull { it.id == id }
 
     /**
      * 题材名 → (筛选位置, 分类 ID)。红果把题材分在「主题 / 角色设定 / 时代背景」三栏，
@@ -219,6 +235,17 @@ object Hongguo {
         if (cat.id.startsWith("rank:")) return rank(cat.id.removePrefix("rank:"), offset)
         if (cat.id == "upcoming") return upcoming(offset)
         if (cat.id == "guess") return guess(offset, seen)
+        if (cat.id.startsWith("my:")) {
+            // 账号列表一次拉完，不分页
+            if (offset > 0) return Page(emptyList(), false, offset)
+            val items = when (cat.id) {
+                "my:fav" -> HongguoAccount.favorites()
+                "my:history" -> HongguoAccount.history()
+                "my:likes" -> HongguoAccount.likes()
+                else -> HongguoAccount.reservations()
+            }
+            return Page(items.distinctBy { it.id }, false, 1)
+        }
         val start = offset.coerceAtLeast(0)
         val opts = LinkedHashMap(cat.opts)
         opts["limit"] = PAGE_SIZE.toString()
@@ -298,7 +325,8 @@ object Hongguo {
     /** 红果 App 首页「猜你喜欢」推荐流（匿名，按本机设备个性化） */
     fun guess(offset: Int, seen: List<String>): Page {
         if (offset <= 0) guessCursor = com.hongguo.account.protocol.GuessCursor()
-        val batch = synchronized(this) { guessClient.page(null, guessCursor) }
+        // 登录了就带上账号：推荐按账号个性化
+        val batch = synchronized(this) { guessClient.page(HongguoAccount.credentials(), guessCursor) }
         val seenSet = seen.toHashSet()
         val items = batch.items.map { g ->
             Card(

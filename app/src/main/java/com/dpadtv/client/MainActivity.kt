@@ -3930,7 +3930,8 @@ class MainActivity : Activity() {
             setPadding(dp(if (phone) 8 else 16), dp(if (phone) 0 else 12), dp(4), dp(4))
             gravity = Gravity.CENTER_VERTICAL
         }
-        val groups = Hongguo.CATEGORIES.groupBy { it.group }
+        val groups = Hongguo.tabs().groupBy { it.group }
+        val accountLabel = if (HongguoAccount.loggedIn) "👤 " + HongguoAccount.nickname.ifEmpty { "红果账号" } else "登录红果账号"
         if (phone) {
             // 手机：两行横向滑动 —— 第一行精选 + 体裁 + 搜索，第二行题材
             val row1 = LinearLayout(this).apply {
@@ -3944,9 +3945,18 @@ class MainActivity : Activity() {
             }
             row1.addView(tabView("search", "搜索"), LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)).apply { leftMargin = dp(2) })
+            row1.addView(tabView("account", accountLabel), LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)).apply { leftMargin = dp(2) })
             val row2 = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
+            }
+            if (groups["我的"].orEmpty().isNotEmpty()) {
+                row2.addView(groupLabel("我的"))
+                groups["我的"].orEmpty().forEach { c ->
+                    row2.addView(tabView(c.id, c.name), LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)).apply { leftMargin = dp(2) })
+                }
             }
             row2.addView(groupLabel("题材"))
             groups["题材"].orEmpty().forEach { c ->
@@ -3962,8 +3972,16 @@ class MainActivity : Activity() {
             val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
             // 榜单放最前面，搜索跟在榜单后面
             for ((g, cats) in groups) {
-                if (g == "精选") list.addView(tabView("search", "搜索"), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)))
+                if (g == "精选") {
+                    // 没登录：榜单下面放一个「登录红果账号」入口
+                    if (!HongguoAccount.loggedIn) {
+                        list.addView(groupLabel("我的"))
+                        list.addView(tabView("account", accountLabel), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42)))
+                    }
+                    list.addView(tabView("search", "搜索"), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)))
+                }
                 list.addView(groupLabel(g))
+                if (g == "我的") list.addView(tabView("account", accountLabel), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42)))
                 cats.forEach { c ->
                     list.addView(tabView(c.id, c.name), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42)))
                 }
@@ -3979,6 +3997,18 @@ class MainActivity : Activity() {
         val right = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(if (phone) 0 else 28), dp(if (phone) 8 else 0), 0, 0)
+        }
+        // 账号页签：扫码登录 / 账号信息，不显示海报网格
+        if (hgTab == "account") {
+            right.addView(hongguoAccountPanel(), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+            rowRoot.addView(right, if (phone) {
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            } else {
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+            })
+            setScreen(rowRoot, focusFirst = false)
+            activeRow?.requestFocus()
+            return
         }
         var hgSearchBtn: View? = null
         var hgField: EditText? = null
@@ -4069,6 +4099,160 @@ class MainActivity : Activity() {
         }
     }
 
+    /* ---- 红果账号：扫码登录 / 账号信息 ---- */
+
+    private var hgLoginJob: Job? = null
+
+    private fun hongguoAccountPanel(): View {
+        val phone = isPhone
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(if (phone) 4 else 8), dp(if (phone) 16 else 8), dp(8), dp(8))
+        }
+        fun line(text: String, size: Float, color: Int, bold: Boolean = false) = TextView(this).apply {
+            this.text = text
+            setTextSize(size)
+            setTextColor(color)
+            if (bold) setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, dp(4), 0, dp(4))
+        }
+        if (HongguoAccount.loggedIn) {
+            hgLoginJob?.cancel()
+            val head = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val face = ImageView(this).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                background = Ui.bg(this@MainActivity, Ui.SURFACE_HI, Ui.R_PILL)
+            }
+            roundClip(face, 36)
+            val url = HongguoAccount.avatar
+            if (url.isNotEmpty()) {
+                face.tag = url
+                imageLoader.load(url, dp(72), dp(72)) { bmp -> if (face.tag == url && bmp != null) face.setImageBitmap(bmp) }
+            }
+            head.addView(face, LinearLayout.LayoutParams(dp(72), dp(72)))
+            val names = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(16), 0, 0, 0)
+            }
+            names.addView(line(HongguoAccount.nickname.ifEmpty { "红果用户" }, 24f, TEXT_COLOR, bold = true))
+            val stats = line(if (HongguoAccount.userId.isNotEmpty()) "ID ${HongguoAccount.userId}" else "", 14f, Ui.TEXT_DIM)
+            names.addView(stats)
+            head.addView(names)
+            panel.addView(head)
+            scope.launch {
+                val st = withContext(Dispatchers.IO) { runCatching { HongguoAccount.stats() }.getOrNull() } ?: return@launch
+                stats.text = listOf(
+                    st.follows?.let { "关注 $it" }, st.fans?.let { "粉丝 $it" }, st.likes?.let { "获赞 $it" },
+                    HongguoAccount.userId.takeIf { it.isNotEmpty() }?.let { "ID $it" },
+                ).filterNotNull().joinToString("  ·  ")
+            }
+            panel.addView(line(
+                "已登录红果短剧：左边「我的」里有追剧、观看记录（手机红果 App 上看过的）、点赞、预约；" +
+                    "详情页点「追剧」会同步到红果账号；「猜你喜欢」按你的账号推荐。",
+                15f, Ui.TEXT_DIM,
+            ).apply { setPadding(0, dp(16), 0, dp(20)) })
+            panel.addView(button("退出登录") {
+                AlertDialog.Builder(this)
+                    .setTitle("退出红果账号？")
+                    .setMessage("只清掉这台设备上的登录态，本机的「最近播放」和追剧不受影响。")
+                    .setPositiveButton("退出") { _, _ ->
+                        HongguoAccount.logout()
+                        toast("已退出红果账号")
+                        hgItems.clear()
+                        if (currentScreen == "hongguo") showHongguo()
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(52)))
+            return ScrollView(this).apply {
+                isVerticalScrollBarEnabled = false
+                addView(panel)
+            }
+        }
+
+        panel.addView(line("扫码登录红果短剧", 24f, TEXT_COLOR, bold = true))
+        val body = LinearLayout(this).apply {
+            orientation = if (phone) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+            gravity = if (phone) Gravity.CENTER_HORIZONTAL else Gravity.CENTER_VERTICAL
+            setPadding(0, dp(12), 0, 0)
+        }
+        val qrSize = dp(if (phone) 200 else 240)
+        val qrBox = FrameLayout(this).apply {
+            background = Ui.bg(this@MainActivity, 0xFFFFFFFF.toInt(), Ui.R_CARD)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+        }
+        val qrImg = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
+        qrBox.addView(qrImg, FrameLayout.LayoutParams(qrSize, qrSize))
+        body.addView(qrBox)
+        val side = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(if (phone) 0 else 28), dp(if (phone) 14 else 0), 0, 0)
+        }
+        val state = line("正在获取二维码…", 17f, TEXT_COLOR, bold = true)
+        side.addView(state)
+        side.addView(line("1. 打开手机上的红果短剧 App\n2. 用 App 里的「扫一扫」扫左边的二维码\n3. 在手机上确认登录", 15f, Ui.TEXT_DIM))
+        side.addView(line(
+            "登录后：追剧列表和追剧同步、手机上的观看记录、点赞、预约，「猜你喜欢」按账号推荐。凭证只存在本机。" +
+                "第一次登录的手机号要先在官方红果 App 里登录过一次。",
+            13f, Ui.TEXT_FAINT,
+        ).apply { setPadding(0, dp(10), 0, dp(14)) })
+        side.addView(button("刷新二维码") { startHongguoLogin(qrImg, state) },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)))
+        body.addView(side, LinearLayout.LayoutParams(
+            if (phone) ViewGroup.LayoutParams.MATCH_PARENT else 0, ViewGroup.LayoutParams.WRAP_CONTENT,
+            if (phone) 0f else 1f,
+        ))
+        panel.addView(body)
+        startHongguoLogin(qrImg, state)
+        return ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            addView(panel)
+        }
+    }
+
+    /** 取二维码并每 2 秒问一次；离开账号页签就停 */
+    private fun startHongguoLogin(qrImg: ImageView, state: TextView) {
+        hgLoginJob?.cancel()
+        hgLoginJob = scope.launch {
+            try {
+                state.text = "正在获取二维码…"
+                state.setTextColor(TEXT_COLOR)
+                qrImg.alpha = 1f
+                val (bmp, seconds) = withContext(Dispatchers.IO) { HongguoAccount.startQr() }
+                qrImg.setImageBitmap(bmp)
+                state.text = "等待扫码…（二维码 ${if (seconds > 0) "${seconds / 60} 分钟" else "几分钟"}内有效）"
+                while (currentScreen == "hongguo" && hgTab == "account") {
+                    kotlinx.coroutines.delay(2_000L)
+                    if (currentScreen != "hongguo" || hgTab != "account") break
+                    state.text = "等待扫码…"
+                    val done = withContext(Dispatchers.IO) { HongguoAccount.pollQr() }
+                    if (done) {
+                        toast("红果登录成功" + HongguoAccount.nickname.let { if (it.isNotEmpty()) "：$it" else "" })
+                        hgTab = "my:fav"
+                        hgItems.clear()
+                        hgNext = 0
+                        hgHasMore = true
+                        hgError = ""
+                        hgSelection = 0
+                        showHongguo()
+                        return@launch
+                    }
+                }
+                withContext(Dispatchers.IO) { HongguoAccount.cancelQr() }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                HongguoAccount.cancelQr()
+                throw e
+            } catch (e: Exception) {
+                state.text = HongguoAccount.readableFailure(e, "登录")
+                state.setTextColor(Ui.DANGER)
+                qrImg.alpha = 0.25f
+            }
+        }
+    }
+
     private fun selectHongguoTab(id: String) {
         if (id == hgTab) {
             if (hgItems.isNotEmpty()) hgCards.getOrNull(0)?.requestFocus()
@@ -4125,6 +4309,7 @@ class MainActivity : Activity() {
 
     private fun loadHongguo(more: Boolean) {
         if (!hongguoReady) return
+        if (hgTab == "account") return
         if (hgTab == "search" && hgQuery.isBlank()) return
         if (more && (hgLoading || !hgHasMore || hgItems.isEmpty())) return
         if (!more) {
@@ -7639,6 +7824,13 @@ class MainActivity : Activity() {
                 followBtn.text = followLabel()
                 requestSync()
                 toast(if (on) "已追剧：有新集数时会出现在首页「追剧」最前面" else "已取消追剧")
+                // 红果：登录了账号就同步到红果 App 的追剧（收藏）
+                if (Hongguo.isHongguoItem(item) && HongguoAccount.loggedIn) {
+                    scope.launch {
+                        val err = withContext(Dispatchers.IO) { runCatching { HongguoAccount.setFavorite(item.vodId, on) }.exceptionOrNull() }
+                        toast(if (err == null) (if (on) "已同步到红果账号的追剧" else "已从红果账号的追剧移除") else HongguoAccount.readableFailure(err, "同步到红果账号"))
+                    }
+                }
             }
             actionRow.addView(followBtn)
         }
