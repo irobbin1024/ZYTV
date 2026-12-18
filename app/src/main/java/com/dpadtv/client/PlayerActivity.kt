@@ -1897,7 +1897,7 @@ class PlayerActivity : Activity() {
         items += ("倍速：" + speedLabel(p.playbackParameters.speed)) to { showSpeedMenu(resumeAfter = wasPlaying) }
         if (danmaku != null) {
             items += danmakuLabel().replace("弹幕 ", "弹幕：") to { toggleDanmaku() }
-            items += "弹幕设置（占屏 / 字号 / 透明度 / 速度 / 密度）" to { showDanmakuSettings(resumeAfter = wasPlaying) }
+            items += "弹幕设置（区域 / 位置 / 大小 / 数量 / 速度 / 透明度）" to { showDanmakuSettings(resumeAfter = wasPlaying) }
         }
 
         var reopened = false
@@ -2253,11 +2253,13 @@ class PlayerActivity : Activity() {
         p?.pause()
         val D = com.hongguo.android.danmaku.DanmakuPrefs
         val rows = listOf(
-            "占屏：" + D.coverageLabel(prefs.danmakuCoverage),
-            "字号：" + D.fontLabel(prefs.danmakuFont),
-            "透明度：" + D.opacityLabel(prefs.danmakuOpacity),
+            "显示区域：" + D.coverageLabel(prefs.danmakuCoverage),
+            "位置：" + D.positionLabel(prefs.danmakuPosition),
+            "大小：" + D.fontLabel(prefs.danmakuFont),
+            "同屏数量：" + D.maxLabel(prefs.danmakuMax),
             "速度：" + D.speedLabel(prefs.danmakuSpeed),
-            "密度：" + D.densityLabel(prefs.danmakuDensity) + "（卡的话选「稀疏」）",
+            "透明度：" + D.opacityLabel(prefs.danmakuOpacity),
+            "行距：" + D.densityLabel(prefs.danmakuDensity) + "（卡的话选「稀疏」）",
         )
         var sub = false
         android.app.AlertDialog.Builder(this)
@@ -2266,19 +2268,25 @@ class PlayerActivity : Activity() {
                 sub = true
                 d.dismiss()
                 when (which) {
-                    0 -> pickDanmakuOption("占屏", D.COVERAGE_LABELS, D.coverage(prefs.danmakuCoverage), wasPlaying) {
+                    0 -> pickDanmakuOption("显示区域（占屏幕多高）", D.COVERAGE_LABELS, D.coverage(prefs.danmakuCoverage), wasPlaying) {
                         prefs.danmakuCoverage = it
                     }
-                    1 -> pickDanmakuOption("字号", D.FONT_LABELS, D.font(prefs.danmakuFont), wasPlaying) {
+                    1 -> pickDanmakuOption("位置", D.POSITION_LABELS, D.position(prefs.danmakuPosition), wasPlaying) {
+                        prefs.danmakuPosition = it
+                    }
+                    2 -> pickDanmakuOption("大小", D.FONT_LABELS, D.font(prefs.danmakuFont), wasPlaying) {
                         prefs.danmakuFont = it
                     }
-                    2 -> pickDanmakuOption("透明度", D.OPACITY_LABELS, D.opacityIndex(prefs.danmakuOpacity), wasPlaying) {
-                        prefs.danmakuOpacity = D.OPACITY_STEPS[it]
+                    3 -> pickDanmakuOption("同屏数量", D.MAX_LABELS, D.maxIndex(prefs.danmakuMax), wasPlaying) {
+                        prefs.danmakuMax = it
                     }
-                    3 -> pickDanmakuOption("速度", D.SPEED_LABELS, D.speed(prefs.danmakuSpeed), wasPlaying) {
+                    4 -> pickDanmakuOption("速度", D.SPEED_LABELS, D.speed(prefs.danmakuSpeed), wasPlaying) {
                         prefs.danmakuSpeed = it
                     }
-                    else -> pickDanmakuOption("密度", D.DENSITY_LABELS, D.density(prefs.danmakuDensity), wasPlaying) {
+                    5 -> pickDanmakuOption("透明度", D.OPACITY_LABELS, D.opacityIndex(prefs.danmakuOpacity), wasPlaying) {
+                        prefs.danmakuOpacity = D.OPACITY_STEPS[it]
+                    }
+                    else -> pickDanmakuOption("行距", D.DENSITY_LABELS, D.density(prefs.danmakuDensity), wasPlaying) {
                         prefs.danmakuDensity = it
                     }
                 }

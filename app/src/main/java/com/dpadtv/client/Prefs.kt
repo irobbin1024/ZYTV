@@ -736,6 +736,16 @@ class Prefs(ctx: Context) {
         get() = sp.getInt("danmaku_speed", com.hongguo.android.danmaku.DanmakuPrefs.SPEED_DEFAULT)
         set(v) = sp.edit().putInt("danmaku_speed", v).stamp("danmaku_speed").apply()
 
+    /** 弹幕位置：0 从顶部开始 / 1 从底部开始 */
+    var danmakuPosition: Int
+        get() = sp.getInt("danmaku_position", com.hongguo.android.danmaku.DanmakuPrefs.POSITION_DEFAULT)
+        set(v) = sp.edit().putInt("danmaku_position", v).stamp("danmaku_position").apply()
+
+    /** 同屏最多几条：档位见 DanmakuPrefs.MAX_LABELS */
+    var danmakuMax: Int
+        get() = sp.getInt("danmaku_max", com.hongguo.android.danmaku.DanmakuPrefs.MAX_DEFAULT)
+        set(v) = sp.edit().putInt("danmaku_max", v).stamp("danmaku_max").apply()
+
     /** 弹幕密度：0 稀疏（行距、间距更大，同屏条数少，老电视更流畅）/ 1 标准 */
     var danmakuDensity: Int
         get() = sp.getInt("danmaku_density", com.hongguo.android.danmaku.DanmakuPrefs.DENSITY_DEFAULT)

@@ -1045,7 +1045,13 @@ object Bili {
             val sec = p.getOrNull(0)?.toDoubleOrNull() ?: continue
             val text = unescapeXml(m.groupValues[2]).trim()
             if (text.isEmpty()) continue
-            out += com.hongguo.android.danmaku.Danmaku(p.getOrNull(7).orEmpty(), (sec * 1000).toLong(), text, 0)
+            out += com.hongguo.android.danmaku.Danmaku(
+                p.getOrNull(7).orEmpty(), (sec * 1000).toLong(), text, 0,
+                // 颜色 / 字号 / 模式原样带上：彩色、大小、顶部 / 底部固定弹幕都按 B 站的样子显示
+                color = p.getOrNull(3)?.toLongOrNull()?.toInt() ?: 0xFFFFFF,
+                size = p.getOrNull(2)?.toIntOrNull() ?: 25,
+                mode = mode,
+            )
         }
         out.sortBy { it.offsetMs }
         return out

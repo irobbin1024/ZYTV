@@ -186,7 +186,14 @@ internal class BiliLiveDanmaku(
                 if (content.isBlank()) return
                 val now = clock()
                 synchronized(queue) {
-                    queue += Danmaku("live${counter++}", now, content, 0)
+                    // info[0] = [?, 模式, 字号, 颜色, …]
+                    val meta = info.optJSONArray(0)
+                    queue += Danmaku(
+                        "live${counter++}", now, content, 0,
+                        color = meta?.optInt(3, 0xFFFFFF) ?: 0xFFFFFF,
+                        size = meta?.optInt(2, 25) ?: 25,
+                        mode = meta?.optInt(1, 1) ?: 1,
+                    )
                     // 刷屏时只留最新的 200 条
                     if (queue.size > 200) queue.subList(0, queue.size - 200).clear()
                 }

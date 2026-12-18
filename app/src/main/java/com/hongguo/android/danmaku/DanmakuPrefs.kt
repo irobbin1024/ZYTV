@@ -51,6 +51,20 @@ object DanmakuPrefs {
     private val DENSITY_GAP_DP = floatArrayOf(36f, 24f)
 
     /** 文字效果三档：纯白字、细黑边、黑阴影，默认用黑边。 */
+    /** 弹幕从哪里开始排：顶部往下 / 底部往上 */
+    val POSITION_LABELS = listOf("从顶部开始", "从底部开始")
+    const val POSITION_DEFAULT = 0
+    fun position(value: Int) = value.coerceIn(0, POSITION_LABELS.lastIndex)
+    fun positionLabel(value: Int) = POSITION_LABELS[position(value)]
+
+    /** 同屏最多几条 */
+    val MAX_LABELS = listOf("少（20 条）", "适中（50 条）", "多（100 条）", "很多（160 条）")
+    private val MAX_COUNTS = intArrayOf(20, 50, 100, 160)
+    const val MAX_DEFAULT = 2
+    fun maxIndex(value: Int) = value.coerceIn(0, MAX_LABELS.lastIndex)
+    fun maxCount(value: Int) = MAX_COUNTS[maxIndex(value)]
+    fun maxLabel(value: Int) = MAX_LABELS[maxIndex(value)]
+
     val EFFECT_LABELS = listOf("白字", "黑边", "阴影")
     const val EFFECT_DEFAULT = 1
     const val EFFECT_WHITE = 0

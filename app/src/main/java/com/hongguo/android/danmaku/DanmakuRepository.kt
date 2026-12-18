@@ -18,7 +18,18 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 /** One official bullet comment, anchored to a playback offset within its episode. */
-data class Danmaku(val id: String, val offsetMs: Long, val text: String, val diggCount: Int)
+data class Danmaku(
+    val id: String,
+    val offsetMs: Long,
+    val text: String,
+    val diggCount: Int,
+    /** 文字颜色（RGB，不含透明度）；红果没有颜色，默认白色。B 站弹幕带自己的颜色 */
+    val color: Int = 0xFFFFFF,
+    /** B 站的字号档位：18 小 / 25 标准 / 36 大 */
+    val size: Int = 25,
+    /** 1~3 滚动、4 底部固定、5 顶部固定（B 站的弹幕模式） */
+    val mode: Int = 1,
+)
 
 /**
  * 评论接口的地址与请求体字段集中在这里。接口本身变化（路径、字段、主机）时只改这一个对象，

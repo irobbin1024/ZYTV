@@ -1875,6 +1875,48 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun danmakuSummary(): String {
+        val D = com.hongguo.android.danmaku.DanmakuPrefs
+        if (!prefs.danmakuEnabled) return "关"
+        return D.coverageLabel(prefs.danmakuCoverage) + " · " + D.positionLabel(prefs.danmakuPosition).removePrefix("从").removeSuffix("开始") +
+            " · " + D.fontLabel(prefs.danmakuFont) + " · " + D.maxLabel(prefs.danmakuMax).substringBefore('（')
+    }
+
+    /** 弹幕设置（和播放中 ↑ →「弹幕设置」是同一套） */
+    private fun showDanmakuPrefs() {
+        val D = com.hongguo.android.danmaku.DanmakuPrefs
+        val rows = listOf(
+            "弹幕：" + if (prefs.danmakuEnabled) "开" else "关",
+            "显示区域：" + D.coverageLabel(prefs.danmakuCoverage),
+            "位置：" + D.positionLabel(prefs.danmakuPosition),
+            "大小：" + D.fontLabel(prefs.danmakuFont),
+            "同屏数量：" + D.maxLabel(prefs.danmakuMax),
+            "速度：" + D.speedLabel(prefs.danmakuSpeed),
+            "透明度：" + D.opacityLabel(prefs.danmakuOpacity),
+            "行距：" + D.densityLabel(prefs.danmakuDensity),
+        )
+        fun back() {
+            showDanmakuPrefs()
+            if (currentScreen == "playsettings") showPlaySettings()
+        }
+        AlertDialog.Builder(this)
+            .setTitle("弹幕设置")
+            .setItems(rows.toTypedArray()) { _, which ->
+                when (which) {
+                    0 -> { prefs.danmakuEnabled = !prefs.danmakuEnabled; back() }
+                    1 -> chooseOption("显示区域（占屏幕多高）", D.COVERAGE_LABELS, D.coverage(prefs.danmakuCoverage)) { prefs.danmakuCoverage = it; back() }
+                    2 -> chooseOption("位置", D.POSITION_LABELS, D.position(prefs.danmakuPosition)) { prefs.danmakuPosition = it; back() }
+                    3 -> chooseOption("大小", D.FONT_LABELS, D.font(prefs.danmakuFont)) { prefs.danmakuFont = it; back() }
+                    4 -> chooseOption("同屏数量", D.MAX_LABELS, D.maxIndex(prefs.danmakuMax)) { prefs.danmakuMax = it; back() }
+                    5 -> chooseOption("速度", D.SPEED_LABELS, D.speed(prefs.danmakuSpeed)) { prefs.danmakuSpeed = it; back() }
+                    6 -> chooseOption("透明度", D.OPACITY_LABELS, D.opacityIndex(prefs.danmakuOpacity)) { prefs.danmakuOpacity = D.OPACITY_STEPS[it]; back() }
+                    else -> chooseOption("行距（卡的话选「稀疏」）", D.DENSITY_LABELS, D.density(prefs.danmakuDensity)) { prefs.danmakuDensity = it; back() }
+                }
+            }
+            .setNegativeButton("关闭", null)
+            .show()
+    }
+
     /** 设置过片头片尾的剧：开关 / 清除 */
     private fun showSkippedSeries() {
         val list = prefs.skippedSeries()
@@ -1965,6 +2007,9 @@ class MainActivity : Activity() {
             "按剧跳过片头片尾",
             if (skipped.isEmpty()) "还没有" else "已设置 ${skipped.size} 部",
         ) { showSkippedSeries() })
+        c.addView(divider())
+        // 弹幕：红果短剧、B 站视频 / 直播共用；播放中按 ↑ →「弹幕设置」也能改
+        c.addView(settingRow("弹幕", danmakuSummary()) { showDanmakuPrefs() })
         c.addView(divider())
         c.addView(settingRow("记住播放进度", if (prefs.resumeEnabled) "开" else "关") {
             chooseOption("记住播放进度", listOf("开", "关"), if (prefs.resumeEnabled) 0 else 1) { i ->

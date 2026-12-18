@@ -187,6 +187,8 @@ class DanmakuLayer(context: Context, root: FrameLayout, private val prefs: Prefs
     }
 
     private fun applyStyle() {
+        view.maxActive = DanmakuPrefs.maxCount(prefs.danmakuMax)
+        view.fromBottom = DanmakuPrefs.position(prefs.danmakuPosition) == 1
         view.applyPrefs(
             prefs.danmakuOpacity,
             prefs.danmakuFont,
