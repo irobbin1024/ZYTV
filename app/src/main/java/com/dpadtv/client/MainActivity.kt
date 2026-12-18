@@ -4228,6 +4228,8 @@ class MainActivity : Activity() {
     private var blRows: LinearLayout? = null
     private var blCards = ArrayList<View>()
     private var blColumns = 4
+    /** 卡片之间的横向间距（dp） */
+    private var blGap = 28
     private var blCardW = 200
     private var blStatus: TextView? = null
     /** 已加载的列表是哪一个（页签 + 子页签 + 搜索词）；变了就重新加载 */
@@ -4308,20 +4310,22 @@ class MainActivity : Activity() {
         val pill = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = Ui.bg(this@MainActivity, 0xFF1C1C22.toInt(), 24)
-            setPadding(dp(4), dp(4), dp(4), dp(4))
+            background = Ui.bg(this@MainActivity, 0xFF1C1C22.toInt(), 30)
+            setPadding(dp(6), dp(6), dp(6), dp(6))
         }
         var activeTab: View? = null
         tabs.forEach { (id, label) ->
             val tv = blPillTab(label, id == blTab, big = true) { selectBiliTab(id) }
             if (id == blTab) activeTab = tv
-            pill.addView(tv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(if (phone) 36 else 40)))
+            pill.addView(tv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(if (phone) 42 else 52)))
         }
+        // 导航条始终居中；放不下时（窄屏手机）在居中的滚动框里左右滑
         val topRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = if (phone) Gravity.START else Gravity.CENTER_HORIZONTAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(0, dp(if (phone) 4 else 8), 0, dp(4))
         }
-        topRow.addView(if (phone) hScroll(pill) else pill)
+        topRow.addView(hScroll(pill), LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         root.addView(topRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         /* ---- 「我的」没登录 / 正在添加账号：扫码页 ---- */
@@ -4416,13 +4420,19 @@ class MainActivity : Activity() {
 
         /* ---- 网格 ---- */
         val seasons = blIsSeasonList()
-        if (seasons) {
-            blColumns = if (phone) 1 else ((contentDp + 24f) / 330f).toInt().coerceIn(1, 4)
+        // 视频一行 4 列（电视、平板、横屏都是 4 列；只有竖屏手机窄到放不下时 2 列），卡片宽度按右栏宽度排满
+        blColumns = if (seasons) {
+            when {
+                contentDp >= 900f -> 3
+                contentDp >= 560f -> 2
+                else -> 1
+            }
         } else {
-            blColumns = if (phone) 2 else ((contentDp + 28f) / 228f).toInt().coerceIn(2, 6)
+            if (!phone || contentDp >= 520f) 4 else 2
         }
-        val gap = if (seasons) 24f else 28f
-        blCardW = ((contentDp - 16f + gap) / blColumns - gap).toInt().coerceAtLeast(120)
+        val gap = if (seasons) 24f else if (contentDp >= 700f) 28f else 16f
+        blGap = gap.toInt()
+        blCardW = ((contentDp - 16f + gap) / blColumns - gap).toInt().coerceAtLeast(80)
         val rowsBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             clipChildren = false
@@ -4486,10 +4496,10 @@ class MainActivity : Activity() {
     private fun blPillTab(label: String, active: Boolean, big: Boolean, bg: Int? = null, onClick: () -> Unit): TextView {
         val tv = TextView(this).apply {
             text = label
-            setTextSize(if (big) 16f else 14f)
+            setTextSize(if (big) (if (isPhone) 16f else 20f) else 14f)
             isSingleLine = true
             gravity = Gravity.CENTER
-            setPadding(dp(if (big) 18 else 14), 0, dp(if (big) 18 else 14), 0)
+            setPadding(dp(if (big) (if (isPhone) 18 else 28) else 14), 0, dp(if (big) (if (isPhone) 18 else 28) else 14), 0)
             isFocusable = true
             isFocusableInTouchMode = true
             if (active) setTypeface(typeface, Typeface.BOLD)
@@ -4503,7 +4513,7 @@ class MainActivity : Activity() {
             ACCENT,
             focusScale = 1.06f,
             inset = 0,
-            radiusDp = 20,
+            radiusDp = if (big) 26 else 20,
             focusedText = INK,
         )
         return tv
@@ -4784,7 +4794,7 @@ class MainActivity : Activity() {
         })
         info.addView(texts, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         cell.addView(info, LinearLayout.LayoutParams(w, ViewGroup.LayoutParams.WRAP_CONTENT))
-        cell.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(28) }
+        cell.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(blGap) }
         val ring = focusRing()
         cell.setOnFocusChangeListener { _, has ->
             frame.foreground = if (has) ring else null

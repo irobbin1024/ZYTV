@@ -23,7 +23,8 @@ import java.util.concurrent.Executors
  */
 class DanmakuLayer(context: Context, root: FrameLayout, private val prefs: Prefs) {
 
-    private val view = DanmakuView(context)
+    // 弹幕字号基准：电视 28dp、手机 22dp（原来 18dp，大屏上偏小；设置里的「字号」在这个基础上再缩放）
+    private val view = DanmakuView(context, textSizeSp = if (Ui.isPhoneMode(context)) 22f else 28f)
     private val io: ExecutorService = Executors.newSingleThreadExecutor { r ->
         Thread(r, "zytv-danmaku").apply { isDaemon = true }
     }
