@@ -149,18 +149,8 @@ object Hongguo {
         "职场", "娱乐圈", "脑洞", "反转", "系统", "末世", "异能", "科幻", "冒险", "剧情", "架空", "异界",
     )
 
-    /** 页签全集：精选 → 体裁 → 题材。最热 / 最新沿用原来的专用接口，其余都走筛选浏览 */
+    /** 页签全集：榜单 → 精选 → 体裁 → 题材。最热 / 最新沿用原来的专用接口，榜单走官网，其余都走筛选浏览 */
     val CATEGORIES: List<Category> = listOf(
-        Category("hot", "最热", "精选"),
-        Category("latest", "最新", "精选"),
-        Category("guess", "猜你喜欢", "精选"),
-        Category("c:collect", "最多收藏", "精选", opts = mapOf("sort" to "hot_collect")),
-        Category("c:finished", "已完结", "精选", opts = mapOf("sort" to "hot_score", "status" to "已完结")),
-        Category("c:male", "男频", "精选", opts = mapOf("sort" to "hot_score", "gender" to "男频")),
-        Category("c:female", "女频", "精选", opts = mapOf("sort" to "hot_score", "gender" to "女频")),
-        Category("c:comic", "漫剧", "体裁", genre = "comic_series", opts = mapOf("sort" to "hot_score")),
-        Category("c:ai", "AI 短剧", "体裁", genre = "ai_series", opts = mapOf("sort" to "hot_score")),
-    ) + listOf(
         // 官网榜单（hongguoduanju.com/rank/…），按页翻，每页约 20 部
         Category("rank:hot-drama", "热播榜", "榜单"),
         Category("rank:hot-real-drama", "热播 · 真人剧", "榜单"),
@@ -172,6 +162,16 @@ object Hongguo {
         Category("rank:followed-drama", "收藏榜", "榜单"),
         Category("rank:prestige-drama", "臻果榜", "榜单"),
         Category("upcoming", "预约榜", "榜单"),
+    ) + listOf(
+        Category("hot", "最热", "精选"),
+        Category("latest", "最新", "精选"),
+        Category("guess", "猜你喜欢", "精选"),
+        Category("c:collect", "最多收藏", "精选", opts = mapOf("sort" to "hot_collect")),
+        Category("c:finished", "已完结", "精选", opts = mapOf("sort" to "hot_score", "status" to "已完结")),
+        Category("c:male", "男频", "精选", opts = mapOf("sort" to "hot_score", "gender" to "男频")),
+        Category("c:female", "女频", "精选", opts = mapOf("sort" to "hot_score", "gender" to "女频")),
+        Category("c:comic", "漫剧", "体裁", genre = "comic_series", opts = mapOf("sort" to "hot_score")),
+        Category("c:ai", "AI 短剧", "体裁", genre = "ai_series", opts = mapOf("sort" to "hot_score")),
     ) + THEME_NAMES.map { Category("t:$it", it, "题材", opts = mapOf("sort" to "hot_score")) }
 
     fun category(id: String): Category? = CATEGORIES.firstOrNull { it.id == id }

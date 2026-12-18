@@ -180,6 +180,10 @@ class MainActivity : Activity() {
                 textView.setTextColor(if (focusedNow) focusedText else normalText)
             }
             val s = if (focusedNow) focusScale else 1f
+            // 聚焦的控件放大后会盖住 / 被盖住相邻的控件：LinearLayout 按子 View 顺序画，后面那个会压在
+            // 放大的焦点上面，焦点的圆角被切掉一截（B 站导航条的橙色胶囊就是这样）。
+            // 给焦点一点点 Z 值：父布局按 Z 排序绘制，焦点永远画在最上面；1px 小到不会出阴影
+            view.translationZ = if (focusedNow) 1f else 0f
             // 缩放带一点动画：Infuse 的焦点是「浮起来」的，不是瞬间跳变
             if (view.isAttachedToWindow) {
                 view.animate().scaleX(s).scaleY(s).setDuration(130).start()
@@ -3834,7 +3838,7 @@ class MainActivity : Activity() {
     /** 上游核心初始化是否成功（读 assets 配置失败时整个入口给出提示，不让 App 崩） */
     private var hongguoReady = false
     /** 当前页签：Hongguo.CATEGORIES 里的 id（hot / latest / c:… / t:…）或 search */
-    private var hgTab = "hot"
+    private var hgTab = "rank:hot-drama"
     private val hgItems = ArrayList<Hongguo.Card>()
     private var hgNext = 0
     private var hgHasMore = true
@@ -3923,7 +3927,8 @@ class MainActivity : Activity() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
-            (groups["精选"].orEmpty() + groups["体裁"].orEmpty()).forEach { c ->
+            // 第一行：榜单 + 精选 + 体裁（榜单放最前面）
+            (groups["榜单"].orEmpty() + groups["精选"].orEmpty() + groups["体裁"].orEmpty()).forEach { c ->
                 row1.addView(tabView(c.id, c.name), LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)).apply { leftMargin = dp(2) })
             }
@@ -3932,11 +3937,6 @@ class MainActivity : Activity() {
             val row2 = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-            }
-            row2.addView(groupLabel("榜单"))
-            groups["榜单"].orEmpty().forEach { c ->
-                row2.addView(tabView(c.id, c.name), LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)).apply { leftMargin = dp(2) })
             }
             row2.addView(groupLabel("题材"))
             groups["题材"].orEmpty().forEach { c ->
@@ -3950,8 +3950,9 @@ class MainActivity : Activity() {
         } else {
             // 电视：左栏分组竖排，放不下就上下滚
             val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-            list.addView(tabView("search", "搜索"), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)))
+            // 榜单放最前面，搜索跟在榜单后面
             for ((g, cats) in groups) {
+                if (g == "精选") list.addView(tabView("search", "搜索"), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)))
                 list.addView(groupLabel(g))
                 cats.forEach { c ->
                     list.addView(tabView(c.id, c.name), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42)))
@@ -4337,7 +4338,10 @@ class MainActivity : Activity() {
         tabs.forEach { (id, label) ->
             val tv = blPillTab(label, id == blTab, big = true) { selectBiliTab(id) }
             if (id == blTab) activeTab = tv
-            pill.addView(tv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(if (phone) 42 else 52)))
+            // 页签之间留 4dp：聚焦放大时不和旁边的胶囊贴在一起
+            pill.addView(tv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(if (phone) 42 else 52)).apply {
+                if (pill.childCount > 0) leftMargin = dp(4)
+            })
         }
         // 导航条始终居中；放不下时（窄屏手机）在居中的滚动框里左右滑
         val topRow = LinearLayout(this).apply {
