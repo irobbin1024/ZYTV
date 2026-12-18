@@ -156,7 +156,8 @@ class MainActivity : Activity() {
                     setColor(normalBg)
                     setStroke(dp(2), focusedOutline)
                 }
-                cornerRadius = dp(radius).toFloat()
+                // 有描边时半径扣掉半个线宽：聚焦前后外轮廓的圆角一致，不会一聚焦圆角就变「胖」
+                cornerRadius = (dp(radius) - if (focusedText == null) dp(2) / 2f else 0f).coerceAtLeast(0f)
             },
             dp(inset),
         )
@@ -1032,7 +1033,7 @@ class MainActivity : Activity() {
         val ring = InsetDrawable(
             GradientDrawable().apply {
                 setColor(0x14FFFFFF)
-                cornerRadius = dp(Ui.R_CARD + 2).toFloat()
+                cornerRadius = dp(Ui.R_CARD + 2) - dp(3) / 2f
                 setStroke(dp(3), Ui.FOCUS)
             },
             dp(2),
@@ -1098,7 +1099,7 @@ class MainActivity : Activity() {
             GradientDrawable().apply {
                 // 极淡的强调色填充 + 2dp 描边：比纯描边更容易看出「整行被选中」
                 setColor(Ui.ACCENT_SOFT)
-                cornerRadius = dp(Ui.R_CARD).toFloat()
+                cornerRadius = dp(Ui.R_CARD) - dp(2) / 2f
                 setStroke(dp(2), Ui.FOCUS)
             },
             dp(2),
@@ -4310,7 +4311,7 @@ class MainActivity : Activity() {
         val pill = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = Ui.bg(this@MainActivity, 0xFF1C1C22.toInt(), 30)
+            background = Ui.bg(this@MainActivity, 0xFF1C1C22.toInt(), Ui.R_PILL)
             setPadding(dp(6), dp(6), dp(6), dp(6))
         }
         var activeTab: View? = null
@@ -4511,9 +4512,10 @@ class MainActivity : Activity() {
             tv,
             if (active) 0xFF111114.toInt() else Ui.TEXT_DIM,
             ACCENT,
-            focusScale = 1.06f,
+            // 放大不能超出外面那条的内边距（6dp），否则会顶到外框
+            focusScale = if (big) 1.04f else 1.05f,
             inset = 0,
-            radiusDp = if (big) 26 else 20,
+            radiusDp = Ui.R_PILL,
             focusedText = INK,
         )
         return tv
@@ -5196,7 +5198,7 @@ class MainActivity : Activity() {
                 ACCENT,
                 focusScale = 1.03f,
                 inset = 0,
-                radiusDp = 8,
+                radiusDp = Ui.R_BTN,
                 focusedText = INK,
             )
             col.addView(item, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42)).apply { topMargin = dp(6) })
@@ -5611,13 +5613,13 @@ class MainActivity : Activity() {
             setTextSize(14f)
             setTextColor(TEXT_COLOR)
             setPadding(dp(12), dp(4), dp(12), dp(5))
-            background = Ui.bg(this@MainActivity, 0x33FFFFFF, 6)
+            background = Ui.bg(this@MainActivity, 0x33FFFFFF, Ui.R_PILL)
             isFocusable = true
             isFocusableInTouchMode = true
             tag = "up"
             // 点 UP 主名字：搜他的视频
             setOnClickListener { if (upName.isNotEmpty()) submitBiliSearch(upName) }
-        }.also { applyFocusStyle(it, 0x33FFFFFF, it, TEXT_COLOR, ACCENT, focusScale = 1.05f, inset = 0, radiusDp = 6, focusedText = INK) })
+        }.also { applyFocusStyle(it, 0x33FFFFFF, it, TEXT_COLOR, ACCENT, focusScale = 1.05f, inset = 0, radiusDp = Ui.R_PILL, focusedText = INK) })
         if (up != null && up.mid > 0) {
             val following = rel?.following ?: up.following
             upRow.addView(TextView(this).apply {
@@ -5637,7 +5639,7 @@ class MainActivity : Activity() {
                     }
                 }
             }.also {
-                applyFocusStyle(it, if (following) 0x33FFFFFF else BL_PINK, it, TEXT_COLOR, ACCENT, focusScale = 1.05f, inset = 0, radiusDp = 6, focusedText = INK)
+                applyFocusStyle(it, if (following) 0x33FFFFFF else BL_PINK, it, TEXT_COLOR, ACCENT, focusScale = 1.05f, inset = 0, radiusDp = Ui.R_PILL, focusedText = INK)
             }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(8) })
         }
         val upMeta = listOf(
@@ -5797,7 +5799,7 @@ class MainActivity : Activity() {
                     tag = "p$i"
                     setOnClickListener { blPlayView(v, i) }
                 }
-                applyFocusStyle(chip, if (i == resumeIdx) 0x33FB7299 else 0x22FFFFFF, chip, if (watched) Ui.TEXT_FAINT else TEXT_COLOR, ACCENT, focusScale = 1.04f, inset = 0, radiusDp = 8, focusedText = INK)
+                applyFocusStyle(chip, if (i == resumeIdx) 0x33FB7299 else 0x22FFFFFF, chip, if (watched) Ui.TEXT_FAINT else TEXT_COLOR, ACCENT, focusScale = 1.04f, inset = 0, radiusDp = Ui.R_BTN, focusedText = INK)
                 row.addView(chip, LinearLayout.LayoutParams(dp(200), dp(48)).apply { rightMargin = dp(12) })
             }
             col.addView(hScroll(row))
@@ -5817,7 +5819,7 @@ class MainActivity : Activity() {
                     isFocusableInTouchMode = true
                     setOnClickListener { submitBiliSearch(tg) }
                 }
-                applyFocusStyle(chip, 0x22FFFFFF, chip, TEXT_COLOR, ACCENT, focusScale = 1.04f, inset = 0, radiusDp = 8, focusedText = INK)
+                applyFocusStyle(chip, 0x22FFFFFF, chip, TEXT_COLOR, ACCENT, focusScale = 1.04f, inset = 0, radiusDp = Ui.R_PILL, focusedText = INK)
                 row.addView(chip, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)).apply { rightMargin = dp(12) })
             }
             col.addView(hScroll(row))
@@ -6116,7 +6118,7 @@ class MainActivity : Activity() {
                     tag = "ep$i"
                     setOnClickListener { play(i) }
                 }
-                applyFocusStyle(chip, if (i == resume) 0x33FB7299 else 0x22FFFFFF, chip, if (watched) Ui.TEXT_FAINT else TEXT_COLOR, ACCENT, focusScale = 1.04f, inset = 0, radiusDp = 8, focusedText = INK)
+                applyFocusStyle(chip, if (i == resume) 0x33FB7299 else 0x22FFFFFF, chip, if (watched) Ui.TEXT_FAINT else TEXT_COLOR, ACCENT, focusScale = 1.04f, inset = 0, radiusDp = Ui.R_BTN, focusedText = INK)
                 grid.addView(chip, ViewGroup.MarginLayoutParams(chipW, dp(48)).apply { rightMargin = dp(10) })
             }
             col.addView(grid)

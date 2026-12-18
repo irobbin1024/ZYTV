@@ -54,6 +54,8 @@ object Ui {
     /* 圆角（dp） */
     const val R_CARD = 14
     const val R_BTN = 10
+    /** 胶囊（两头全圆）：GradientDrawable 会把半径夹到「短边的一半」，给个大数就是胶囊 */
+    const val R_PILL = 999
 
     /** 品牌渐变（图标、进度条、主按钮聚焦态共用） */
     fun accentGradient(ctx: Context, radiusDp: Int = R_BTN): GradientDrawable =
@@ -89,8 +91,11 @@ object Ui {
     ): Drawable {
         val shape = GradientDrawable().apply {
             setColor(color)
-            cornerRadius = dp(ctx, radiusDp).toFloat()
-            if (strokeDp > 0) setStroke(dp(ctx, strokeDp), strokeColor)
+            // 描边是画在边界往里半个线宽的位置上的：半径不扣掉半个线宽，描边外缘的圆角就比
+            // 同尺寸的图片 / 卡片更「胖」，转角处会露出一点底下的内容（圆角看着不对的主要原因）
+            val strokePx = if (strokeDp > 0) dp(ctx, strokeDp) else 0
+            cornerRadius = (dp(ctx, radiusDp) - strokePx / 2f).coerceAtLeast(0f)
+            if (strokeDp > 0) setStroke(strokePx, strokeColor)
         }
         return if (insetDp > 0) InsetDrawable(shape, dp(ctx, insetDp)) else shape
     }

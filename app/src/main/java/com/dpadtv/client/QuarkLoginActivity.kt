@@ -230,7 +230,11 @@ class QuarkLoginActivity : Activity() {
         }
         background = normal
         setOnFocusChangeListener { _, has ->
-            (background as? GradientDrawable)?.setStroke(if (has) dp(3) else 0, Ui.FOCUS)
+            (background as? GradientDrawable)?.apply {
+                setStroke(if (has) dp(3) else 0, Ui.FOCUS)
+                // 描边时半径扣掉半个线宽，外轮廓圆角不变
+                cornerRadius = dp(10) - if (has) dp(3) / 2f else 0f
+            }
             scaleX = if (has) 1.04f else 1f
             scaleY = scaleX
         }
