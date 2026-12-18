@@ -101,6 +101,12 @@ object Hongguo {
         val cover: String,
         val episodeCount: Int,
         val summary: String,
+        /** 榜单名次（不在榜单里为 0） */
+        val rank: Int = 0,
+        /** 榜单热度文案：「7139万热度」 */
+        val heat: String = "",
+        /** 预约榜：还没上线，这里是预计上线时间文案（非空 = 不能播） */
+        val upcoming: String = "",
     )
 
     data class Page(val items: List<Card>, val hasMore: Boolean, val next: Int)
@@ -147,12 +153,25 @@ object Hongguo {
     val CATEGORIES: List<Category> = listOf(
         Category("hot", "最热", "精选"),
         Category("latest", "最新", "精选"),
+        Category("guess", "猜你喜欢", "精选"),
         Category("c:collect", "最多收藏", "精选", opts = mapOf("sort" to "hot_collect")),
         Category("c:finished", "已完结", "精选", opts = mapOf("sort" to "hot_score", "status" to "已完结")),
         Category("c:male", "男频", "精选", opts = mapOf("sort" to "hot_score", "gender" to "男频")),
         Category("c:female", "女频", "精选", opts = mapOf("sort" to "hot_score", "gender" to "女频")),
         Category("c:comic", "漫剧", "体裁", genre = "comic_series", opts = mapOf("sort" to "hot_score")),
         Category("c:ai", "AI 短剧", "体裁", genre = "ai_series", opts = mapOf("sort" to "hot_score")),
+    ) + listOf(
+        // 官网榜单（hongguoduanju.com/rank/…），按页翻，每页约 20 部
+        Category("rank:hot-drama", "热播榜", "榜单"),
+        Category("rank:hot-real-drama", "热播 · 真人剧", "榜单"),
+        Category("rank:hot-comic-drama", "热播 · 漫剧", "榜单"),
+        Category("rank:hot-ai-drama", "热播 · AI 剧", "榜单"),
+        Category("rank:new-drama", "新剧榜", "榜单"),
+        Category("rank:hot-search-drama", "热搜榜", "榜单"),
+        Category("rank:must-watch-drama", "必看榜", "榜单"),
+        Category("rank:followed-drama", "收藏榜", "榜单"),
+        Category("rank:prestige-drama", "臻果榜", "榜单"),
+        Category("upcoming", "预约榜", "榜单"),
     ) + THEME_NAMES.map { Category("t:$it", it, "题材", opts = mapOf("sort" to "hot_score")) }
 
     fun category(id: String): Category? = CATEGORIES.firstOrNull { it.id == id }
@@ -197,6 +216,9 @@ object Hongguo {
     fun browse(cat: Category, offset: Int, seen: List<String>): Page {
         if (cat.id == "hot") return hot(offset, seen)
         if (cat.id == "latest") return latest(offset, seen)
+        if (cat.id.startsWith("rank:")) return rank(cat.id.removePrefix("rank:"), offset)
+        if (cat.id == "upcoming") return upcoming(offset)
+        if (cat.id == "guess") return guess(offset, seen)
         val start = offset.coerceAtLeast(0)
         val opts = LinkedHashMap(cat.opts)
         opts["limit"] = PAGE_SIZE.toString()
@@ -206,6 +228,88 @@ object Hongguo {
         }
         val page = Client.browsePage(cat.genre, opts, seenTail(seen), start)
         return page(page.items, page.hasMore, page.nextSkip, start, seen)
+    }
+
+    /* ------------------------------------------------------------ 榜单 / 猜你喜欢 */
+
+    private val websiteClient by lazy {
+        com.hongguo.account.protocol.WebsiteCatalogClient(
+            okhttp3.OkHttpClient.Builder()
+                .callTimeout(25, java.util.concurrent.TimeUnit.SECONDS)
+                .retryOnConnectionFailure(false)
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .build(),
+        )
+    }
+
+    /** 官网榜单的一页（[offset] 是已经翻过的页数，从 0 开始） */
+    fun rank(route: String, offset: Int): Page {
+        val board = com.hongguo.account.protocol.RankBoard.values().firstOrNull { it.route == route }
+            ?: throw IOException("没有这个榜单")
+        val pageNo = offset.coerceAtLeast(0) + 1
+        val page = websiteClient.rank(board, pageNo)
+        val items = page.entries.map { e ->
+            Card(
+                id = e.series.id,
+                title = e.series.title,
+                cover = e.series.cover,
+                episodeCount = e.episodeCount,
+                summary = e.series.description,
+                rank = e.rank,
+                heat = e.heat,
+            )
+        }
+        return Page(items, items.isNotEmpty() && pageNo < page.totalPages, offset + 1)
+    }
+
+    /** 预约榜：还没上线的剧（只能看，不能播） */
+    fun upcoming(offset: Int): Page {
+        val pageNo = offset.coerceAtLeast(0) + 1
+        val page = websiteClient.upcomingRank(pageNo)
+        val items = page.entries.map { e ->
+            Card(
+                id = e.series.id,
+                title = e.series.title,
+                cover = e.series.cover,
+                episodeCount = 0,
+                summary = listOf(e.series.tags, e.subscribeText).filter { it.isNotBlank() }.joinToString(" · "),
+                rank = e.rank,
+                heat = e.subscribeText,
+                upcoming = e.expectedPublishText.ifBlank { "即将上线" },
+            )
+        }
+        return Page(items, items.isNotEmpty() && pageNo < page.totalPages, offset + 1)
+    }
+
+    private val guessClient by lazy {
+        com.hongguo.account.protocol.GuessFeedClient(
+            okhttp3.OkHttpClient.Builder()
+                .callTimeout(25, java.util.concurrent.TimeUnit.SECONDS)
+                .retryOnConnectionFailure(false)
+                .build(),
+        )
+    }
+
+    /** 猜你喜欢的服务端分页会话；从头刷新时换一个 */
+    @Volatile
+    private var guessCursor = com.hongguo.account.protocol.GuessCursor()
+
+    /** 红果 App 首页「猜你喜欢」推荐流（匿名，按本机设备个性化） */
+    fun guess(offset: Int, seen: List<String>): Page {
+        if (offset <= 0) guessCursor = com.hongguo.account.protocol.GuessCursor()
+        val batch = synchronized(this) { guessClient.page(null, guessCursor) }
+        val seenSet = seen.toHashSet()
+        val items = batch.items.map { g ->
+            Card(
+                id = g.series.id,
+                title = g.series.title,
+                cover = cleanUrl(g.series.cover),
+                episodeCount = g.episodeCount,
+                summary = g.series.description,
+            )
+        }.filter { it.id.matches(Regex("[0-9]{1,30}")) && it.id !in seenSet }.distinctBy { it.id }
+        return Page(items, batch.items.isNotEmpty(), offset + 1)
     }
 
     fun search(query: String, offset: Int): Page {

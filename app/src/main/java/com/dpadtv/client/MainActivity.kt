@@ -3933,6 +3933,11 @@ class MainActivity : Activity() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
+            row2.addView(groupLabel("榜单"))
+            groups["榜单"].orEmpty().forEach { c ->
+                row2.addView(tabView(c.id, c.name), LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)).apply { leftMargin = dp(2) })
+            }
             row2.addView(groupLabel("题材"))
             groups["题材"].orEmpty().forEach { c ->
                 row2.addView(tabView(c.id, c.name), LinearLayout.LayoutParams(
@@ -4184,7 +4189,17 @@ class MainActivity : Activity() {
             val card = posterCard(
                 cover = c.cover,
                 title = c.title,
-                sub = if (c.episodeCount > 0) "全 ${c.episodeCount} 集" else "",
+                // 榜单：「7139万热度 · 全 24 集」；预约榜：预计上线时间
+                sub = when {
+                    c.upcoming.isNotEmpty() -> c.upcoming
+                    else -> listOf(c.heat, if (c.episodeCount > 0) "全 ${c.episodeCount} 集" else "")
+                        .filter { it.isNotEmpty() }.joinToString(" · ")
+                },
+                badge = when {
+                    c.upcoming.isNotEmpty() -> "预约"
+                    c.rank > 0 -> "No.${c.rank}"
+                    else -> ""
+                },
                 onFocus = {
                     hgSelection = index
                     // 焦点走到倒数两行：提前续页
@@ -4192,7 +4207,11 @@ class MainActivity : Activity() {
                 },
                 onClick = {
                     hgSelection = index
-                    openDetail(Hongguo.toSearchItem(c), from = "hongguo")
+                    if (c.upcoming.isNotEmpty()) {
+                        toast("《${c.title}》还没上线：${c.upcoming}")
+                    } else {
+                        openDetail(Hongguo.toSearchItem(c), from = "hongguo")
+                    }
                 },
             )
             row.addView(card)

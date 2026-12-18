@@ -13,7 +13,10 @@ import org.json.JSONObject
 import org.json.JSONTokener
 
 enum class RankBoard(val label: String, val route: String) {
-    ALL("综合", "hot-drama"), REAL("真人剧", "hot-real-drama"), COMIC("漫剧", "hot-comic-drama"), AI("AI 剧", "hot-ai-drama");
+    ALL("综合", "hot-drama"), REAL("真人剧", "hot-real-drama"), COMIC("漫剧", "hot-comic-drama"), AI("AI 剧", "hot-ai-drama"),
+    // ZYTV：官网另外几个榜单，页面结构和热播榜相同（loaderData["rank_<route>/page"].content）
+    NEW("新剧榜", "new-drama"), HOT_SEARCH("热搜榜", "hot-search-drama"), MUST_WATCH("必看榜", "must-watch-drama"),
+    FOLLOWED("收藏榜", "followed-drama"), PRESTIGE("臻果榜", "prestige-drama");
     internal val loader get() = "rank_$route/page"
 }
 
