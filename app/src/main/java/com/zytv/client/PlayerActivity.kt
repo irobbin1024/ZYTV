@@ -119,6 +119,8 @@ class PlayerActivity : Activity() {
     private var urls: List<String> = emptyList()
     private var itemTitles: List<String> = emptyList()
     private var currentIndex = 0
+    /** 当前这一集最近一次拿到的时长（红果看完时用来上报满进度） */
+    private var lastKnownDurationMs = 0L
     private var seriesTitle = ""
     private var baseText = ""
     private var pendingSeek = -1L
@@ -526,7 +528,7 @@ class PlayerActivity : Activity() {
                 })
                 actionBar.addView(actionButton("下集") {
                     if (player?.hasNextMediaItem() == true) {
-                        player?.let { pl -> urls.getOrNull(pl.currentMediaItemIndex)?.let { prefs.markWatched(it) } }
+                        player?.let { pl -> markWatchedAndSync(pl.currentMediaItemIndex) }
                         player?.seekToNextMediaItem()
                     } else {
                         toast("已是最后一集")
@@ -808,8 +810,9 @@ class PlayerActivity : Activity() {
                         val previous = currentIndex
                         // 自然放完进到下一集：上一集算看完了（清进度、打「已看」标）
                         if (!isLive && reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
-                            urls.getOrNull(previous)?.let { prefs.markWatched(it) }
+                            markWatchedAndSync(previous)
                         }
+                        lastKnownDurationMs = 0L
                         // 倒计时里按过「取消」只管那一集；换集后恢复「放完自动下一集」
                         if (!isLive) exo.pauseAtEndOfMediaItems = !prefs.autoNext
                         hideUpNext()
@@ -846,7 +849,7 @@ class PlayerActivity : Activity() {
                         if (playbackState == Player.STATE_READY) danmaku?.sync(exo, currentUrl())
                         syncBuffering()
                         if (playbackState == Player.STATE_ENDED) {
-                            if (!isLive) prefs.markWatched(currentUrl()) else prefs.clearProgress(currentUrl())
+                            if (!isLive) markWatchedAndSync(exo.currentMediaItemIndex) else prefs.clearProgress(currentUrl())
                             hideUpNext()
                             // 红果：本季最后一集放完，自动进下一季
                             if (wantsSeasonJump(exo.currentMediaItemIndex)) {
@@ -1599,6 +1602,20 @@ class PlayerActivity : Activity() {
         showProgress()
     }
 
+    /** 红果：这一集看完了 —— 本地打标并把满进度同步到红果账号 */
+    private fun markWatchedAndSync(index: Int) {
+        val url = urls.getOrNull(index) ?: return
+        if (!Hongguo.isHongguo(url)) {
+            prefs.markWatched(url)
+            return
+        }
+        val duration = lastKnownDurationMs.takeIf { it > 0 } ?: prefs.progressOf(url)
+        prefs.markWatched(url)
+        if (duration > 0) {
+            HongguoAccount.reportProgress(url, duration, duration, index, urls.size, force = true)
+        }
+    }
+
     private fun persistProgress() {
         // 直播不记进度/历史：位置对直播没有意义，还会让下次进来续播
         if (isLive) return
@@ -1608,6 +1625,7 @@ class PlayerActivity : Activity() {
             if (url.isEmpty()) return
             // 已经进入片尾区（或已标记看完）就不再写进度：否则下次「继续播放」会停在片尾字幕上
             val dur = p.duration
+            if (dur > 0) lastKnownDurationMs = dur
             val inOutro = outroMs > 0 && dur > 0 && p.currentPosition >= dur - outroMs
             if (inOutro || prefs.isWatched(url) && p.currentPosition < 5_000L) return
             prefs.saveProgress(url, p.currentPosition)
@@ -1631,6 +1649,13 @@ class PlayerActivity : Activity() {
                         vodId = vodId,
                     ),
                 )
+                // 红果：观看进度也同步到红果账号（手机 / 电视的「观看记录」都能看到）
+                if (Hongguo.isHongguo(url)) {
+                    HongguoAccount.reportProgress(
+                        url, p.currentPosition, dur.coerceAtLeast(0L),
+                        p.currentMediaItemIndex, urls.size,
+                    )
+                }
             }
         }
     }
@@ -1739,7 +1764,7 @@ class PlayerActivity : Activity() {
             if (nextSeason != null) startNextSeason("进入下一季")
             return
         }
-        urls.getOrNull(idx)?.let { prefs.markWatched(it) }
+        markWatchedAndSync(idx)
         hideUpNext()
         p.seekTo(idx + 1, startPositionOf(idx + 1))
         p.playWhenReady = true
@@ -1777,7 +1802,7 @@ class PlayerActivity : Activity() {
         val outroAt = if (outroMs > 0 && outroMs < dur / 2) dur - outroMs else -1L
         if (outroAt > 0 && outroHandledFor != idx && pos >= outroAt) {
             outroHandledFor = idx
-            prefs.markWatched(currentUrl())
+            markWatchedAndSync(idx)
             if (p.hasNextMediaItem() && prefs.autoNext && upNextCancelledFor != idx) {
                 playNextNow("已跳过片尾 · 第 ${idx + 2} 集")
             } else if (wantsSeasonJump(idx) && nextSeason != null) {
@@ -2155,7 +2180,7 @@ class PlayerActivity : Activity() {
                     startNextSeason("进入下一季")
                     return@withEndAction
                 }
-                if (dir > 0) urls.getOrNull(idx)?.let { prefs.markWatched(it) }
+                if (dir > 0) markWatchedAndSync(idx)
                 val target = idx + dir
                 p.seekTo(target, startPositionOf(target))
                 p.playWhenReady = true
@@ -2209,7 +2234,7 @@ class PlayerActivity : Activity() {
     private fun startNextSeason(note: String) {
         val next = nextSeason ?: return
         // 本季最后一集算看完
-        urls.getOrNull(currentIndex)?.let { prefs.markWatched(it) }
+        markWatchedAndSync(currentIndex)
         // 下一季之前看过几集：从第一集没看完的开始
         val start = next.urls.indexOfFirst { !prefs.isWatched(it) }.coerceAtLeast(0)
         openSeason(next.id, next.title, next.cover, next.urls, start, note)
@@ -2440,7 +2465,7 @@ class PlayerActivity : Activity() {
             }
             KeyEvent.KEYCODE_MEDIA_NEXT -> {
                 if (p.hasNextMediaItem()) {
-                    urls.getOrNull(p.currentMediaItemIndex)?.let { prefs.markWatched(it) }
+                    markWatchedAndSync(p.currentMediaItemIndex)
                     p.seekToNextMediaItem()
                     showProgress()
                 }
@@ -2460,10 +2485,16 @@ class PlayerActivity : Activity() {
     override fun onStop() {
         super.onStop()
         persistProgress()
-        // B 站：离开播放页时把最后的位置立刻报上去（平时 15 秒一次）
+        // B 站 / 红果：离开播放页时把最后的位置立刻报上去（平时 15 秒一次）
         player?.let { p ->
             val url = currentUrl()
             if (Bili.isBili(url) && p.currentPosition > 5_000L) Bili.reportProgress(url, p.currentPosition, force = true)
+            if (Hongguo.isHongguo(url) && p.currentPosition > 5_000L) {
+                HongguoAccount.reportProgress(
+                    url, p.currentPosition, p.duration.coerceAtLeast(0L),
+                    p.currentMediaItemIndex, urls.size, force = true,
+                )
+            }
         }
         player?.pause()
     }

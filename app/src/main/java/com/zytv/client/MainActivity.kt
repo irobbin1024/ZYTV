@@ -271,7 +271,13 @@ class MainActivity : Activity() {
             }
         }
 
-        if (prefs.serverUrl.isEmpty()) showSetup() else showBoot()
+        // 有服务器就直接进首页，后台连接；连不上也不挡着（设置页可以重连）
+        if (prefs.serverUrl.isEmpty()) {
+            showSetup()
+        } else {
+            showRecommend()
+            connectServer()
+        }
         // 手机遥控服务常驻（不只在搜索页）：手机页开着时，在哪个界面都能遥控
         ensureRemoteServer()
     }
@@ -368,8 +374,8 @@ class MainActivity : Activity() {
             "detail" -> backFromDetail()
             "browse" -> showRecommend()
             "hongguo" -> showRecommend()
-            "quark" -> showRecommend()
-            "bili" -> showRecommend()
+            "quark" -> if (qkFromSetup) { qkFromSetup = false; showSetup() } else showRecommend()
+            "bili" -> if (blFromSetup) { blFromSetup = false; showSetup() } else showRecommend()
             "bilivideo" -> backFromBiliVideo()
             "biliseason" -> backFromBiliSeason()
             "biliaccounts" -> showBili()
@@ -385,7 +391,6 @@ class MainActivity : Activity() {
             "addsource" -> showSources()
             "import" -> showSources()
             "homebar", "playsettings" -> showSetup()
-            "boot" -> super.onBackPressed()
             else -> showRecommend()
         }
     }
@@ -492,7 +497,7 @@ class MainActivity : Activity() {
         when (id) {
             "recommend" -> showRecommend()
             "hongguo" -> showHongguo()
-            "quark" -> showQuark()
+            "quark" -> { qkFromSetup = false; showQuark() }
             "home" -> showHome()
             "setup" -> showSetup()
         }
@@ -1218,71 +1223,68 @@ class MainActivity : Activity() {
 
     /* --------------------------------------------------------- 启动与服务器配置 */
 
-    /** 启动页：先自动连服务器（同时拉取服务端下发的片源配置），再进首页。 */
-    private fun showBoot() {
-        currentScreen = "boot"
-        val col = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(56), dp(36), dp(56), dp(36))
+    /** 服务器连接状态：null = 正在连接，true = 已连接，false = 连接失败（原因在 serverError） */
+    private var serverOnline: Boolean? = null
+    private var serverError = ""
+    private var connectJob: Job? = null
+
+    /**
+     * 后台连服务器（同时拉取服务端下发的片源配置）。不挡界面：启动时直接进首页，
+     * 红果、B 站、夸克、本地记录这些不依赖服务器的内容照常能用；连不上就在设置页显示原因，点一下重连。
+     * @param manual 设置页里手动点的「重新连接」：有结果时弹提示
+     */
+    private fun connectServer(manual: Boolean = false) {
+        if (prefs.serverUrl.isEmpty()) return
+        connectJob?.cancel()
+        serverOnline = null
+        if (currentScreen == "setup") showSetup()
+        val a = api
+        connectJob = scope.launch {
+            try {
+                val (st, subSources) = withContext(Dispatchers.IO) {
+                    val first = a.status()
+                    val st = if (first.passwordRequired && !first.verified) a.login(prefs.password) else first
+                    if (first.passwordRequired && !st.verified) throw IllegalStateException("访问密码不对，去「服务器地址」里改")
+                    // 服务端还可能下发 DEFAULT_SUBSCRIPTIONS（订阅链接），需要再解析一次；
+                    // 解析失败（例如内网地址被防 SSRF 拦掉）不影响其它通道
+                    val subSources = if (prefs.sources().isEmpty() && st.defaultSources.isEmpty()) {
+                        st.defaultSubscriptions.flatMap { url ->
+                            runCatching { a.importSourceList(url) }.getOrDefault(emptyList())
+                        }
+                    } else {
+                        emptyList()
+                    }
+                    st to subSources
+                }
+                if (a !== api) return@launch  // 期间换了服务器，这次结果作废
+                serverOnline = true
+                serverError = ""
+                a.currentCookie()?.let { prefs.cookie = it }
+                seedFromServer(st, subSources)
+                if (manual) toast("服务器已连接 v${st.version}")
+                // 首页先于登录打开、推荐片单全没拉到的话，连上之后补拉一次
+                if (currentScreen == "recommend" && shelfStates.isNotEmpty() &&
+                    shelfStates.values.all { it.items.isEmpty() && !it.loading }
+                ) {
+                    shelfStates.clear()
+                    showRecommend()
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (a !== api) return@launch
+                serverOnline = false
+                serverError = describe(e)
+                if (manual) toast("连接失败：$serverError")
+            }
+            if (currentScreen == "setup") showSetup()
         }
-        col.addView(brandRow())
-        col.addView(TextView(this).apply {
-            text = "正在连接服务器…"
-            setTextSize(18f)
-            setTextColor(Ui.TEXT_DIM)
-            setPadding(0, dp(18), 0, dp(4))
-        })
-        col.addView(TextView(this).apply {
-            text = api.baseUrl
-            setTextSize(13f)
-            setTextColor(Ui.TEXT_FAINT)
-        })
-        // 转圈比一行静态文字更能说明「还在努力」，网络慢时用户不会以为卡死
-        col.addView(
-            android.widget.ProgressBar(this).apply { isIndeterminate = true },
-            LinearLayout.LayoutParams(dp(36), dp(36)).apply { topMargin = dp(20) },
-        )
-        col.addView(
-            button("重新连接") { autoConnect() },
-            LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(44),
-            ).apply { topMargin = dp(20) },
-        )
-        col.addView(button("手动设置服务器") { showSetup() })
-        // 垂直水平居中，别让开机画面孤零零挂在左上角
-        setScreen(FrameLayout(this).apply {
-            addView(col, FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER,
-            ))
-        })
-        autoConnect()
     }
 
-    private fun autoConnect() {
-        runApi("正在连接服务器…", {
-            val first = api.status()
-            val st = if (first.passwordRequired && !first.verified) {
-                api.login(prefs.password)
-            } else {
-                first
-            }
-            // 服务端还可能下发 DEFAULT_SUBSCRIPTIONS（订阅链接），需要再解析一次；
-            // 解析失败（例如内网地址被防 SSRF 拦掉）不影响其它通道
-            val subSources = if (prefs.sources().isEmpty() && st.defaultSources.isEmpty()) {
-                st.defaultSubscriptions.flatMap { url ->
-                    runCatching { api.importSourceList(url) }.getOrDefault(emptyList())
-                }
-            } else {
-                emptyList()
-            }
-            st to subSources
-        }, { (st, subSources) ->
-            seedFromServer(st, subSources)
-            showRecommend()
-        })
+    private fun serverStatusText(): String = when (serverOnline) {
+        null -> "连接中…"
+        true -> "已连接"
+        false -> "连不上：" + serverError.lineSequence().firstOrNull().orEmpty().take(40)
     }
 
     /**
@@ -1533,6 +1535,8 @@ class MainActivity : Activity() {
      */
     private fun showSetup() {
         currentScreen = "setup"
+        blFromSetup = false
+        qkFromSetup = false
         val hasServer = prefs.serverUrl.isNotEmpty()
         if (prefs.serverUrl.isNotEmpty()) showSetupCompact() else showServerSettings()
     }
@@ -2064,6 +2068,36 @@ class MainActivity : Activity() {
         setScreen(ScrollView(this).apply { addView(col) })
     }
 
+    /** 设置页「账号」一栏的摘要：未登录 / 当前账号名 */
+    private fun biliAccountSummary(): String {
+        if (!Bili.loggedIn) return "未登录"
+        val name = Bili.userName.ifEmpty { "B 站用户" }
+        val count = Bili.accounts().size
+        return "已登录：$name" + if (count > 1) "（$count 个）" else ""
+    }
+
+    private fun quarkAccountSummary(): String {
+        if (!Quark.loggedIn) return "未登录"
+        return "已登录：" + prefs.quarkName.ifEmpty { "夸克用户" }
+    }
+
+    /** 设置页 → 哔哩哔哩账号：直接落到「我的」（未登录时就是扫码登录页） */
+    private fun openBiliAccount() {
+        blFromSetup = true
+        blAdding = false
+        blPickerShown = true
+        blTab = "me"
+        blSub["me"] = "hist"
+        showBili()
+    }
+
+    /** 设置页 → 夸克网盘账号：打开「账号 / 扫描」页签 */
+    private fun openQuarkAccount() {
+        qkFromSetup = true
+        qkTab = "account"
+        showQuark()
+    }
+
     private fun showSetupCompact() {
         val sources = prefs.sources()
         val enabledCount = sources.count { it.enabled }
@@ -2093,6 +2127,14 @@ class MainActivity : Activity() {
             setTextColor(Ui.TEXT_FAINT)
             setPadding(0, dp(4), 0, dp(2))
         })
+
+        // 账号登录信息：点进去就是各自的登录 / 账号管理页
+        col.addView(sectionLabel("账号"))
+        val accounts = card()
+        accounts.addView(settingRow("哔哩哔哩", biliAccountSummary()) { openBiliAccount() })
+        accounts.addView(divider())
+        accounts.addView(settingRow("夸克网盘", quarkAccountSummary()) { openQuarkAccount() })
+        col.addView(accounts)
 
         // 设置项按「内容 / 播放 / 界面 / 服务器」分组：
         // 原来 7 个按钮平铺，谁高频谁低频完全看不出来，也没有任何当前值。
@@ -2132,6 +2174,10 @@ class MainActivity : Activity() {
         col.addView(sectionLabel("服务器"))
         val server = card()
         server.addView(settingRow("服务器地址", prefs.serverUrl) { showServerSettings() })
+        server.addView(divider())
+        server.addView(settingRow("重新连接", serverStatusText()) {
+            if (serverOnline == null && connectJob?.isActive == true) toast("正在连接，稍等…") else connectServer(manual = true)
+        })
         server.addView(divider())
         server.addView(settingRow("清理缓存", cacheSummary()) { showClearCache() })
         col.addView(server)
@@ -2273,6 +2319,9 @@ class MainActivity : Activity() {
         prefs.serverUrl = url
         prefs.password = pwd
         a.currentCookie()?.let { prefs.cookie = it }
+        connectJob?.cancel()
+        serverOnline = true
+        serverError = ""
         toast("已连接 v${st.version}")
         seedFromServer(st)
         showSetup()
@@ -4195,8 +4244,8 @@ class MainActivity : Activity() {
                 ).filterNotNull().joinToString("  ·  ")
             }
             panel.addView(line(
-                "已登录红果短剧：左边「我的」里有追剧、观看记录（手机红果 App 上看过的）、点赞、预约；" +
-                    "详情页点「追剧」会同步到红果账号；「猜你喜欢」按你的账号推荐。",
+                "已登录红果短剧：电视上的观看进度、收藏和追剧都会同步到红果账号；" +
+                    "左边「我的」里有追剧、观看记录（手机和电视上看过的）、点赞、预约；「猜你喜欢」按你的账号推荐。",
                 15f, Ui.TEXT_DIM,
             ).apply { setPadding(0, dp(16), 0, dp(20)) })
             panel.addView(button("退出登录") {
@@ -4240,7 +4289,7 @@ class MainActivity : Activity() {
         side.addView(state)
         side.addView(line("1. 打开手机上的红果短剧 App\n2. 用 App 里的「扫一扫」扫左边的二维码\n3. 在手机上确认登录", 15f, Ui.TEXT_DIM))
         side.addView(line(
-            "登录后：追剧列表和追剧同步、手机上的观看记录、点赞、预约，「猜你喜欢」按账号推荐。凭证只存在本机。" +
+            "登录后：电视上的观看进度、收藏和追剧会同步到红果账号；也能看到手机上的追剧、观看记录、点赞、预约，「猜你喜欢」按账号推荐。凭证只存在本机。" +
                 "第一次登录的手机号要先在官方红果 App 里登录过一次。",
             13f, Ui.TEXT_FAINT,
         ).apply { setPadding(0, dp(10), 0, dp(14)) })
@@ -4503,6 +4552,8 @@ class MainActivity : Activity() {
     private var blPickerShown = false
     /** 「我的」里正在添加新账号（已登录也显示扫码） */
     private var blAdding = false
+    /** 从设置页的「账号」进来：返回 / 登录成功后都回到设置页 */
+    private var blFromSetup = false
     private var blStat: Bili.UserStat? = null
     private var blHot: List<String>? = null
     private var blLiveUps: List<Bili.Video>? = null
@@ -5738,7 +5789,12 @@ class MainActivity : Activity() {
                             blLiveUps = null
                             blTab = "rcmd"
                             blResetList()
-                            showBili()
+                            if (blFromSetup) {
+                                blFromSetup = false
+                                showSetup()
+                            } else {
+                                showBili()
+                            }
                             return@launch
                         }
                         Bili.QR_SCANNED -> {
@@ -6403,6 +6459,8 @@ class MainActivity : Activity() {
     /* --------------------------------------------------------------- 夸克网盘 */
 
     private val REQ_QUARK_LOGIN = 1004
+    /** 从设置页的「账号」进来：返回 / 登录成功后都回到设置页 */
+    private var qkFromSetup = false
     /** 左栏页签：all / 某个分类名 / search / share / account */
     private var qkTab = "all"
     private var qkQuery = ""
@@ -6806,6 +6864,11 @@ class MainActivity : Activity() {
         requestSync()
         qkTab = "all"
         qkError = ""
+        if (qkFromSetup) {
+            qkFromSetup = false
+            showSetup()
+            return
+        }
         // showQuark 发现还没扫描过会自动开始扫描
         showQuark()
     }
@@ -7117,10 +7180,7 @@ class MainActivity : Activity() {
         if (prefs.serverUrl.isNotEmpty() && prefs.serverUrl != serverBefore) {
             api = Api(prefs.serverUrl)
             imageLoader = ImageLoader(api)
-            if (currentScreen in setOf("setup", "serversettings", "boot", "recommend")) {
-                showBoot()
-                return
-            }
+            connectServer()
         }
         when (currentScreen) {
             "recommend" -> fillContinueRow()
@@ -7697,6 +7757,23 @@ class MainActivity : Activity() {
             else -> HistoryEntry.seriesKeyOf(title, item.sourceUrl)
         }
 
+    /**
+     * 红果短剧：本地「追剧 / 收藏」只要还有一个在，红果账号里就保留追剧；
+     * 两个都取消时再从账号里移除。
+     */
+    private fun syncHongguoFavorite(sourceUrl: String, vodId: String) {
+        if (sourceUrl != Hongguo.SOURCE_URL || !HongguoAccount.loggedIn) return
+        if (!vodId.matches(Regex("[0-9]{1,30}"))) return
+        val want = prefs.followOf(sourceUrl, vodId) != null || prefs.isFavShow(sourceUrl, vodId)
+        scope.launch {
+            val err = withContext(Dispatchers.IO) { runCatching { HongguoAccount.setFavorite(vodId, want) }.exceptionOrNull() }
+            toast(
+                if (err == null) (if (want) "已同步到红果账号的追剧" else "已从红果账号的追剧移除")
+                else HongguoAccount.readableFailure(err, "同步到红果账号"),
+            )
+        }
+    }
+
     /** 从详情页起播：带上剧集标识和来源，最近播放才能按剧记录、点开回到详情 */
     private fun playEpisode(item: SearchItem, detail: Detail, index: Int, fromStart: Boolean = false) {
         val title = detail.info.title.ifEmpty { item.name }
@@ -7847,6 +7924,8 @@ class MainActivity : Activity() {
                 favBtn.text = favLabel()
                 requestSync()
                 toast(if (on) "已收藏，首页「我的收藏」里能找到" else "已取消收藏")
+                // 红果：收藏也同步到红果账号的追剧（收藏）
+                syncHongguoFavorite(item.sourceUrl, item.vodId)
             }
             actionRow.addView(favBtn)
         }
@@ -7870,12 +7949,7 @@ class MainActivity : Activity() {
                 requestSync()
                 toast(if (on) "已追剧：有新集数时会出现在首页「追剧」最前面" else "已取消追剧")
                 // 红果：登录了账号就同步到红果 App 的追剧（收藏）
-                if (Hongguo.isHongguoItem(item) && HongguoAccount.loggedIn) {
-                    scope.launch {
-                        val err = withContext(Dispatchers.IO) { runCatching { HongguoAccount.setFavorite(item.vodId, on) }.exceptionOrNull() }
-                        toast(if (err == null) (if (on) "已同步到红果账号的追剧" else "已从红果账号的追剧移除") else HongguoAccount.readableFailure(err, "同步到红果账号"))
-                    }
-                }
+                syncHongguoFavorite(item.sourceUrl, item.vodId)
             }
             actionRow.addView(followBtn)
         }
@@ -9277,6 +9351,8 @@ class MainActivity : Activity() {
      */
     private fun showRecommend(autoFocus: Boolean = true) {
         currentScreen = "recommend"
+        blFromSetup = false
+        qkFromSetup = false
         val frame = FrameLayout(this)
         homeBackdrop = addBackdropLayers(frame)
         backdropUrl = ""
@@ -9334,8 +9410,8 @@ class MainActivity : Activity() {
                 "anime" -> bar.addView(navTab("动漫", mediaType == "anime") { switchCategory("anime") })
                 "show" -> bar.addView(navTab("综艺", mediaType == "show") { switchCategory("show") })
                 "hongguo" -> bar.addView(navTab("红果短剧", false) { showHongguo() })
-                "quark" -> bar.addView(navTab("夸克网盘", false) { showQuark() })
-                "bili" -> bar.addView(navTab("哔哩哔哩", false) { showBili() })
+                "quark" -> bar.addView(navTab("夸克网盘", false) { qkFromSetup = false; showQuark() })
+                "bili" -> bar.addView(navTab("哔哩哔哩", false) { blFromSetup = false; showBili() })
                 "search" -> bar.addView(navTab("搜索", false) { showHome() })
                 "browse" -> bar.addView(navTab("片源", false) { showBrowse() })
                 "live" -> bar.addView(navTab("直播", false) {
@@ -9606,6 +9682,7 @@ class MainActivity : Activity() {
                     prefs.removeFollow(f.identity)
                     toast("已取消追剧")
                     fillContinueRow()
+                    syncHongguoFavorite(f.sourceUrl, f.vodId)
                 }
             }
             .show()
@@ -9709,6 +9786,7 @@ class MainActivity : Activity() {
                     prefs.removeFavShow(f.identity)
                     toast("已取消收藏")
                     fillContinueRow()
+                    syncHongguoFavorite(f.sourceUrl, f.vodId)
                 }
             }
             .show()

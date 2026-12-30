@@ -4,20 +4,24 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.os.SystemClock
 import com.hongguo.account.protocol.AccountCredentials
 import com.hongguo.account.protocol.CloudAccountClient
+import com.hongguo.account.protocol.CloudProgress
 import com.hongguo.account.protocol.CloudStats
 import com.hongguo.account.protocol.Series
 import com.hongguo.account.protocol.WebLogin
 import okhttp3.OkHttpClient
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /**
  * 红果账号（只做扫码登录）：走红果官网的扫码授权，手机上扫码确认后拿到官网登录态，
  * 再按上游流程补上设备身份、核对红果账号资料。凭证只存在本机（SharedPreferences「hongguo_account」）。
  *
- * 登录后：账号资料、追剧（收藏）列表与追剧 / 取消追剧、云端观看记录、点赞、预约，「猜你喜欢」按账号个性化。
- * 全部调用都是阻塞的，放后台线程。
+ * 登录后：账号资料、追剧（收藏）列表与追剧 / 取消追剧、观看进度上传与云端观看记录、点赞、预约，
+ * 「猜你喜欢」按账号个性化。全部调用都是阻塞的，放后台线程。
  */
 object HongguoAccount {
     @Volatile
@@ -38,6 +42,10 @@ object HongguoAccount {
     }
 
     private val cloud: CloudAccountClient by lazy { CloudAccountClient(http) }
+
+    /** 观看进度上报走单线程，避免和追剧写入互相插队 */
+    private val reporter by lazy { Executors.newSingleThreadExecutor() }
+    private val lastReport = ConcurrentHashMap<String, Long>()
 
     /* ---- 登录态 ---- */
 
@@ -150,7 +158,42 @@ object HongguoAccount {
         }
     }
 
-    /** 云端观看记录（手机红果 App 上看过的） */
+    /**
+     * 播放器每次存进度时调用：把电视上的观看进度同步到红果账号（手机 / 电视的「观看记录」都能看到）。
+     * 同一集 15 秒最多报一次，[force] 用于退出播放页或这一集看完时立刻上报。
+     */
+    fun reportProgress(
+        url: String,
+        positionMs: Long,
+        durationMs: Long,
+        episodeIndex: Int,
+        episodeCount: Int,
+        force: Boolean = false,
+    ) {
+        if (!loggedIn) return
+        val (seriesId, episodeId) = Hongguo.parseEpisodeUrl(url) ?: return
+        if (!seriesId.matches(Regex("[0-9]{1,30}")) || !episodeId.matches(Regex("[0-9]{1,30}"))) return
+        val now = SystemClock.elapsedRealtime()
+        if (!force && now - (lastReport[url] ?: 0L) < 15_000L) return
+        lastReport[url] = now
+        val creds = credentials() ?: return
+        val total = episodeCount.coerceAtLeast(0)
+        val progress = CloudProgress(
+            series = Series(seriesId, ""),
+            episodeId = episodeId,
+            episodeIndex = episodeIndex.coerceAtLeast(0),
+            position = positionMs.coerceAtLeast(0L),
+            duration = durationMs.coerceAtLeast(0L),
+            updatedAt = System.currentTimeMillis(),
+            episodeCount = total,
+        )
+        reporter.execute {
+            if (!loggedIn) return@execute
+            runCatching { cloud.upload(creds, progress, total) }
+        }
+    }
+
+    /** 云端观看记录（手机和电视上看过的） */
     fun history(): List<Hongguo.Card> = cloud.history(need())
         .filter { it.series.id.matches(Regex("[0-9]{1,30}")) }
         .map { p ->
