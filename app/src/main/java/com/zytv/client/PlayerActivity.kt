@@ -137,6 +137,8 @@ class PlayerActivity : Activity() {
     private var seriesKey = ""
     /** 播放列表里有红果短剧的分集（伪地址 hongguo://…）：要挂弹幕层、退出时释放片源会话 */
     private var hasHongguo = false
+    /** 播放列表里有媒体库 / 网络共享的文件 */
+    private var hasNas = false
     /** 手机上：触摸操作（单击呼出 / 收起控制条，双击左右快退快进、中间暂停），画面跟随旋转 */
     private var isPhone = false
 
@@ -323,6 +325,9 @@ class PlayerActivity : Activity() {
         }
         if (!isLive && urls.any { Quark.isQuark(it) }) Quark.init(this)
         if (urls.any { Bili.isBili(it) || Bili.isLive(it) }) Bili.init(this)
+        // 媒体库 / 网络共享：外挂字幕在库里；进程被回收后恢复时也要能读到共享配置
+        hasNas = urls.any { NetFs.isNas(it) }
+        if (hasNas) MediaLibrary.init(this)
         CrashLog.clearContext("")
         CrashLog.setContext("页面", "播放页")
         CrashLog.setContext("片名", seriesTitle)
@@ -349,6 +354,17 @@ class PlayerActivity : Activity() {
         playerView = PlayerView(this).apply {
             useController = false
             setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
+            // 字幕：Infuse 式的大号白字 + 投影，不要黑底框
+            subtitleView?.apply {
+                setStyle(
+                    androidx.media3.ui.CaptionStyleCompat(
+                        0xFFFFFFFF.toInt(), 0x00000000, 0x00000000,
+                        androidx.media3.ui.CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW, 0xCC000000.toInt(), null,
+                    ),
+                )
+                setFractionalTextSize(androidx.media3.ui.SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * 1.2f)
+                setBottomPaddingFraction(0.06f)
+            }
         }
         root.addView(
             playerView,
@@ -1551,6 +1567,21 @@ class PlayerActivity : Activity() {
         if (Hongguo.isHongguo(url)) builder.setMimeType(androidx.media3.common.MimeTypes.VIDEO_MP4)
         // B 站分 P：数据源现场生成 DASH 清单（音视频分离、多清晰度自动切换）
         if (Bili.isBili(url)) builder.setMimeType(androidx.media3.common.MimeTypes.APPLICATION_MPD)
+        // 媒体库：同目录的外挂字幕（xxx.chs.srt / xxx.ass）挂上去，中文优先作为默认
+        if (NetFs.isNas(url)) {
+            val subs = MediaLibrary.subtitlesFor(url)
+                .sortedBy { if (it.lang.startsWith("zh")) 0 else 1 }
+            if (subs.isNotEmpty()) {
+                builder.setSubtitleConfigurations(subs.mapIndexed { i, s ->
+                    MediaItem.SubtitleConfiguration.Builder(android.net.Uri.parse(s.uri))
+                        .setMimeType(s.mime)
+                        .setLanguage(s.lang.ifEmpty { null })
+                        .setLabel(s.label)
+                        .setSelectionFlags(if (i == 0) androidx.media3.common.C.SELECTION_FLAG_DEFAULT else 0)
+                        .build()
+                })
+            }
+        }
         return builder.build()
     }
 
@@ -1626,6 +1657,8 @@ class PlayerActivity : Activity() {
             // 已经进入片尾区（或已标记看完）就不再写进度：否则下次「继续播放」会停在片尾字幕上
             val dur = p.duration
             if (dur > 0) lastKnownDurationMs = dur
+            // 媒体库画进度条要知道片长
+            if (dur > 0 && hasNas) prefs.saveDuration(url, dur)
             val inOutro = outroMs > 0 && dur > 0 && p.currentPosition >= dur - outroMs
             if (inOutro || prefs.isWatched(url) && p.currentPosition < 5_000L) return
             prefs.saveProgress(url, p.currentPosition)
@@ -1920,6 +1953,18 @@ class PlayerActivity : Activity() {
             }
         }
         items += ("倍速：" + speedLabel(p.playbackParameters.speed)) to { showSpeedMenu(resumeAfter = wasPlaying) }
+        // 字幕 / 音轨（Infuse 下拉面板里的那两栏）：有可选的才出现
+        if (trackOptions(androidx.media3.common.C.TRACK_TYPE_TEXT).isNotEmpty()) {
+            items += ("字幕：" + selectedTrackLabel(androidx.media3.common.C.TRACK_TYPE_TEXT)) to {
+                showTrackMenu(androidx.media3.common.C.TRACK_TYPE_TEXT, wasPlaying)
+            }
+        }
+        if (trackOptions(androidx.media3.common.C.TRACK_TYPE_AUDIO).size > 1) {
+            items += ("音轨：" + selectedTrackLabel(androidx.media3.common.C.TRACK_TYPE_AUDIO)) to {
+                showTrackMenu(androidx.media3.common.C.TRACK_TYPE_AUDIO, wasPlaying)
+            }
+        }
+        items += "节目信息（画质 / 音频 / 文件）" to { showMediaInfo(wasPlaying) }
         if (danmaku != null) {
             items += danmakuLabel().replace("弹幕 ", "弹幕：") to { toggleDanmaku() }
             items += "弹幕设置（区域 / 位置 / 大小 / 数量 / 速度 / 透明度）" to { showDanmakuSettings(resumeAfter = wasPlaying) }
@@ -1929,7 +1974,10 @@ class PlayerActivity : Activity() {
         android.app.AlertDialog.Builder(this)
             .setTitle(title)
             .setItems(items.map { it.first }.toTypedArray()) { d, which ->
-                reopened = items[which].first.startsWith("倍速") || items[which].first.startsWith("弹幕设置")
+                reopened = items[which].first.let {
+                    it.startsWith("倍速") || it.startsWith("弹幕设置") || it.startsWith("字幕") ||
+                        it.startsWith("音轨") || it.startsWith("节目信息")
+                }
                 items[which].second.invoke()
                 d.dismiss()
             }
@@ -1937,6 +1985,178 @@ class PlayerActivity : Activity() {
             .setOnDismissListener {
                 // 进倍速子菜单时别急着恢复播放，交给倍速菜单收尾
                 if (!reopened && wasPlaying) player?.play()
+                showProgress()
+            }
+            .show()
+    }
+
+    /* ------------------------------------------------------------ 字幕 / 音轨 / 节目信息 */
+
+    private data class TrackOpt(val label: String, val group: androidx.media3.common.Tracks.Group, val index: Int)
+
+    private fun trackOptions(type: Int): List<TrackOpt> {
+        val p = player ?: return emptyList()
+        val out = ArrayList<TrackOpt>()
+        var n = 0
+        for (g in p.currentTracks.groups) {
+            if (g.type != type) continue
+            for (i in 0 until g.length) {
+                if (!g.isTrackSupported(i)) continue
+                n++
+                out += TrackOpt(trackLabel(g.getTrackFormat(i), type, n), g, i)
+            }
+        }
+        return out
+    }
+
+    private fun langName(code: String?): String {
+        val c = code?.lowercase()?.substringBefore('-').orEmpty()
+        return when (c) {
+            "", "und", "unknown" -> ""
+            "zh", "chi", "zho", "chs", "cht" -> when {
+                code.orEmpty().contains("hant", true) || code.orEmpty().contains("tw", true) || code.orEmpty().contains("hk", true) -> "繁体中文"
+                code.orEmpty().contains("hans", true) || code.orEmpty().contains("cn", true) -> "简体中文"
+                else -> "中文"
+            }
+            "yue" -> "粤语"
+            "en", "eng" -> "英语"
+            "ja", "jpn" -> "日语"
+            "ko", "kor" -> "韩语"
+            else -> runCatching { java.util.Locale(c).getDisplayLanguage(java.util.Locale.CHINA) }.getOrDefault(c)
+        }
+    }
+
+    private fun trackLabel(f: androidx.media3.common.Format, type: Int, n: Int): String {
+        val parts = ArrayList<String>()
+        f.label?.takeIf { it.isNotBlank() }?.let { parts += it }
+        langName(f.language).takeIf { it.isNotEmpty() && parts.none { p -> p.contains(it) } }?.let { parts += it }
+        val mime = f.sampleMimeType.orEmpty()
+        if (type == androidx.media3.common.C.TRACK_TYPE_AUDIO) {
+            val codec = when {
+                mime.contains("eac3-joc") -> "杜比全景声"
+                mime.contains("eac3") -> "Dolby Digital+"
+                mime.contains("ac3") -> "Dolby Digital"
+                mime.contains("ac4") -> "Dolby AC-4"
+                mime.contains("true-hd") || mime.contains("truehd") -> "TrueHD"
+                mime.contains("dts") -> "DTS"
+                mime.contains("mp4a") || mime.contains("aac") -> "AAC"
+                mime.contains("flac") -> "FLAC"
+                mime.contains("opus") -> "Opus"
+                mime.contains("mpeg") -> "MP3"
+                else -> ""
+            }
+            val ch = when (f.channelCount) {
+                1 -> "单声道"
+                2 -> "立体声"
+                6 -> "5.1"
+                8 -> "7.1"
+                androidx.media3.common.Format.NO_VALUE -> ""
+                else -> "${f.channelCount} 声道"
+            }
+            listOf(codec, ch).filter { it.isNotEmpty() }.joinToString(" ").takeIf { it.isNotEmpty() }?.let { parts += it }
+        } else if (type == androidx.media3.common.C.TRACK_TYPE_TEXT) {
+            val kind = when {
+                mime.contains("ssa") -> "ASS"
+                mime.contains("subrip") -> "SRT"
+                mime.contains("pgs") -> "PGS 图形"
+                mime.contains("vobsub") -> "VobSub 图形"
+                mime.contains("vtt") -> "WebVTT"
+                mime.contains("ttml") -> "TTML"
+                else -> ""
+            }
+            if (kind.isNotEmpty()) parts += kind
+            if ((f.selectionFlags and androidx.media3.common.C.SELECTION_FLAG_FORCED) != 0) parts += "强制"
+        }
+        return parts.joinToString(" · ").ifEmpty { (if (type == androidx.media3.common.C.TRACK_TYPE_AUDIO) "音轨 " else "字幕 ") + n }
+    }
+
+    private fun selectedTrackLabel(type: Int): String {
+        val sel = trackOptions(type).firstOrNull { it.group.isTrackSelected(it.index) }
+        return sel?.label ?: if (type == androidx.media3.common.C.TRACK_TYPE_TEXT) "关" else "默认"
+    }
+
+    private fun showTrackMenu(type: Int, resumeAfter: Boolean) {
+        val p = player ?: return
+        val opts = trackOptions(type)
+        val isText = type == androidx.media3.common.C.TRACK_TYPE_TEXT
+        val labels = (if (isText) listOf("关闭字幕") else emptyList()) + opts.map { it.label }
+        val selected = opts.indexOfFirst { it.group.isTrackSelected(it.index) }
+        val checked = if (isText) (if (selected < 0) 0 else selected + 1) else selected.coerceAtLeast(0)
+        android.app.AlertDialog.Builder(this)
+            .setTitle(if (isText) "字幕" else "音轨")
+            .setSingleChoiceItems(labels.toTypedArray(), checked) { d, which ->
+                val params = p.trackSelectionParameters.buildUpon()
+                if (isText && which == 0) {
+                    params.setTrackTypeDisabled(type, true)
+                } else {
+                    val o = opts[if (isText) which - 1 else which]
+                    params.setTrackTypeDisabled(type, false)
+                        .setOverrideForType(androidx.media3.common.TrackSelectionOverride(o.group.mediaTrackGroup, o.index))
+                }
+                p.trackSelectionParameters = params.build()
+                toast((if (isText) "字幕：" else "音轨：") + labels[which])
+                d.dismiss()
+            }
+            .setNegativeButton("关闭", null)
+            .setOnDismissListener {
+                if (resumeAfter) player?.play()
+                showProgress()
+            }
+            .show()
+    }
+
+    /** Infuse 的「信息」栏：片名、文件、画面、音频、字幕 */
+    private fun showMediaInfo(resumeAfter: Boolean) {
+        val p = player ?: return
+        val url = currentUrl()
+        val lines = ArrayList<String>()
+        lines += labelFor(currentIndex)
+        val lib = if (NetFs.isNas(url)) MediaLibrary.titleForFile(url) else null
+        if (lib != null) {
+            val meta = listOfNotNull(
+                lib.year.takeIf { it > 0 }?.toString(),
+                lib.rating.takeIf { it > 0 }?.let { "★ %.1f".format(it) },
+                lib.genres.take(3).joinToString(" / ").takeIf { it.isNotEmpty() },
+            ).joinToString("  ·  ")
+            if (meta.isNotEmpty()) lines += meta
+            if (lib.overview.isNotEmpty()) lines += "\n" + lib.overview.take(300)
+        }
+        lines += ""
+        p.videoFormat?.let { v ->
+            val res = if (v.width > 0) "${v.width}×${v.height}" else ""
+            val codec = v.codecs?.substringBefore('.')?.let {
+                when (it) {
+                    "hvc1", "hev1" -> "HEVC"
+                    "avc1", "avc3" -> "H.264"
+                    "av01" -> "AV1"
+                    "vp09" -> "VP9"
+                    "dvh1", "dvhe" -> "杜比视界"
+                    else -> it.uppercase()
+                }
+            } ?: v.sampleMimeType?.substringAfter('/')?.uppercase().orEmpty()
+            val fps = if (v.frameRate > 0) "%.3g fps".format(v.frameRate) else ""
+            val hdr = when (v.colorInfo?.colorTransfer) {
+                androidx.media3.common.C.COLOR_TRANSFER_ST2084 -> "HDR10"
+                androidx.media3.common.C.COLOR_TRANSFER_HLG -> "HLG"
+                else -> ""
+            }
+            val br = if (v.bitrate > 0) "%.1f Mbps".format(v.bitrate / 1_000_000.0) else ""
+            lines += "画面：" + listOf(res, codec, hdr, fps, br).filter { it.isNotEmpty() }.joinToString("  ·  ")
+        }
+        lines += "音频：" + selectedTrackLabel(androidx.media3.common.C.TRACK_TYPE_AUDIO)
+        lines += "字幕：" + selectedTrackLabel(androidx.media3.common.C.TRACK_TYPE_TEXT) +
+            trackOptions(androidx.media3.common.C.TRACK_TYPE_TEXT).size.let { if (it > 0) "（共 $it 条）" else "" }
+        NetFs.parse(url)?.let { (id, path) ->
+            lines += "文件：" + path.substringAfterLast('/')
+            NetFs.share(id)?.let { lines += "位置：" + it.display + "/" + NetFs.parentOf(path) }
+        }
+        if (p.duration > 0) lines += "时长：" + formatTime(p.duration)
+        android.app.AlertDialog.Builder(this)
+            .setTitle(seriesTitle.ifEmpty { "节目信息" })
+            .setMessage(lines.joinToString("\n"))
+            .setPositiveButton("好", null)
+            .setOnDismissListener {
+                if (resumeAfter) player?.play()
                 showProgress()
             }
             .show()

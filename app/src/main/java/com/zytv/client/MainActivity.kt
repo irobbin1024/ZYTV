@@ -245,6 +245,9 @@ class MainActivity : Activity() {
         hongguoReady = runCatching { Hongguo.init(this) }.isSuccess
         Quark.init(this)
         Bili.init(this)
+        // 媒体库：只读共享配置、准备图片缓存目录（片库本身在进媒体库时才加载）
+        NetFs.init(this)
+        LibImages.init(this)
         // 闪退记录：装上未捕获异常处理；后台看看上次是不是闪退了（有就弹提示）
         CrashLog.install(this)
         CrashLog.setContext("页面", "主界面")
@@ -8712,7 +8715,20 @@ class MainActivity : Activity() {
      * 「最近播放」里接着放：一部剧带上整季进播放器，自动下一集、跳片头片尾都照常生效。
      * 上次那集已经看完的话，直接从下一集开始。老版本留下的单集记录按单个地址播。
      */
+    /** 媒体库（局域网 SMB / WebDAV / FTP / SFTP 共享）：单独一个页面 */
+    private fun openLibrary(titleId: String = "", resume: Boolean = false) {
+        startActivity(Intent(this, LibraryActivity::class.java).apply {
+            if (titleId.isNotEmpty()) putExtra(LibraryActivity.EXTRA_TITLE_ID, titleId)
+            putExtra(LibraryActivity.EXTRA_RESUME, resume)
+        })
+    }
+
     private fun resumeHistory(h: HistoryEntry) {
+        // 媒体库里的片：交给媒体库续播（外挂字幕、分集标题都在库里）
+        if (h.sourceName == MediaLibrary.SOURCE_NAME && h.vodId.isNotEmpty()) {
+            openLibrary(h.vodId, resume = true)
+            return
+        }
         val eps = prefs.seriesEpisodes(h.seriesKey)
         if (h.seriesKey.isNotEmpty() && eps.isNotEmpty()) {
             var idx = eps.indexOf(h.playUrl).takeIf { it >= 0 } ?: h.episodeIndex.coerceIn(0, eps.lastIndex)
@@ -8762,7 +8778,7 @@ class MainActivity : Activity() {
             .setItems(labels.toTypedArray()) { _, which ->
                 when (labels[which]) {
                     "继续播放" -> resumeHistory(h)
-                    "选集与详情" -> openDetail(historyAsSearchItem(h), from = currentScreen)
+                    "选集与详情" -> if (h.sourceName == MediaLibrary.SOURCE_NAME) openLibrary(h.vodId) else openDetail(historyAsSearchItem(h), from = currentScreen)
                     else -> {
                         prefs.removeHistory(h.identity)
                         toast("已删除")
@@ -9419,6 +9435,7 @@ class MainActivity : Activity() {
                     showLive()
                 })
                 "history" -> bar.addView(navTab("最近播放", false) { showHistoryCards() })
+                "library" -> bar.addView(navTab("媒体库", false) { openLibrary() })
                 "setup" -> bar.addView(navTab("设置", false) { showSetup() })
             }
         }

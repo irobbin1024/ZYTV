@@ -781,7 +781,7 @@ object HongguoPlayback {
 }
 
 /**
- * 播放器的数据源路由：`hongguo://` 地址交给红果片源，其余地址照旧走 [fallback]
+ * 播放器的数据源路由：`hongguo://` 地址交给红果片源，`nas://` 交给网络共享，其余地址照旧走 [fallback]
  * （HTTP + 磁盘缓存那一套）。在 Media3 的加载线程里打开，阻塞解析不会卡界面。
  */
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
@@ -877,6 +877,9 @@ class HongguoDataSource(private val fallback: DataSource.Factory) : DataSource {
             // 清单里的音视频分片：换回真实地址，带 B 站要求的 Referer / UA
             source = biliHttp()
             spec = dataSpec.buildUpon().setUri(Bili.realCdnUrl(uri)).build()
+        } else if (uri.scheme == NetFs.SCHEME) {
+            // 局域网 / 网络共享（SMB、WebDAV、FTP、SFTP）：按偏移直接读文件
+            source = NasDataSource()
         } else {
             source = fallback.createDataSource()
         }

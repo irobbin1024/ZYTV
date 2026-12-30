@@ -48,7 +48,8 @@ class ImageLoader(private val api: Api) {
 
     private fun download(url: String, reqWidth: Int, reqHeight: Int): Bitmap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        var bytes = api.imageBytes(url)
+        // 媒体库的海报（nas:// 网络共享里的 poster.jpg、douban: 豆瓣图）走媒体库自己的取图
+        var bytes = if (NetFs.isNas(url) || url.startsWith("douban:")) LibImages.bytes(url) else api.imageBytes(url)
         if (bytes != null) BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
         // 代理拿不到或解不出来（红果封面走的是字节的图床，不需要也不一定适合走代理）：直连再试一次
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {

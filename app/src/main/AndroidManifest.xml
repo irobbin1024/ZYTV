@@ -46,6 +46,13 @@
             android:exported="false"
             android:theme="@style/AppTheme" />
 
+        <!-- 媒体库：局域网 SMB / WebDAV / FTP / SFTP 共享，Infuse 式的影片墙与详情 -->
+        <activity
+            android:name=".LibraryActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode|density"
+            android:exported="false"
+            android:theme="@style/AppTheme" />
+
         <!-- 手机端扫码页（扫电视设置页的配对二维码） -->
         <activity
             android:name=".ScanActivity"

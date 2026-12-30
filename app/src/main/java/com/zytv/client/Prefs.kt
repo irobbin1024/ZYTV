@@ -381,6 +381,22 @@ class Prefs(ctx: Context) {
 
     fun isWatched(playUrl: String): Boolean = sp.getBoolean("done:" + playUrl.hashCode(), false)
 
+    /** 取消「看过」：媒体库里手动标记未看 */
+    fun unmarkWatched(playUrl: String) {
+        if (playUrl.isEmpty()) return
+        val h = playUrl.hashCode()
+        sp.edit().remove("done:$h").remove("pos:$h").putString("posu:$h", playUrl).putLong("post:$h", now()).apply()
+    }
+
+    /** 片长：播放器拿到时记一下，媒体库画进度条用 */
+    fun durationOf(playUrl: String): Long = sp.getLong("dur:" + playUrl.hashCode(), 0L)
+
+    fun saveDuration(playUrl: String, ms: Long) {
+        if (ms <= 0) return
+        val k = "dur:" + playUrl.hashCode()
+        if (sp.getLong(k, 0L) != ms) sp.edit().putLong(k, ms).apply()
+    }
+
     /** 选集里「看过」的口径：看完了，或者看到一半 */
     fun isStarted(playUrl: String): Boolean = isWatched(playUrl) || progressOf(playUrl) > 0
 
@@ -1067,7 +1083,7 @@ class Prefs(ctx: Context) {
 
 object HomeBar {
     // 「片源管理」不在首页顶栏：在 设置 → 内容 → 片源管理，以及「片源」浏览页里的「管理片源」按钮
-    val DEFAULT = listOf("movie", "tv", "anime", "show", "hongguo", "quark", "bili", "search", "browse", "live", "history", "setup")
+    val DEFAULT = listOf("movie", "tv", "anime", "show", "library", "hongguo", "quark", "bili", "search", "browse", "live", "history", "setup")
 
     /**
      * 把存下来的顺序和默认顺序合并。
@@ -1091,6 +1107,7 @@ object HomeBar {
         "tv" -> "剧集"
         "anime" -> "动漫"
         "show" -> "综艺"
+        "library" -> "媒体库"
         "hongguo" -> "红果短剧"
         "quark" -> "夸克网盘"
         "bili" -> "哔哩哔哩"

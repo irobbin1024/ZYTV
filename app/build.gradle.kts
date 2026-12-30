@@ -81,7 +81,22 @@ android {
 
     defaultConfig {
         buildConfigField("String", "DEFAULT_URL", "\"${(localProps.getProperty("zytv.defaultUrl") ?: localProps.getProperty("dpadtv.defaultUrl")) ?: ""}\"")
+        // 媒体库刮削用的 TMDB Key：local.properties 里写 zytv.tmdbKey=…，装上就能用（App 里也能改）
+        buildConfigField("String", "TMDB_KEY", "\"${localProps.getProperty("zytv.tmdbKey") ?: ""}\"")
         buildConfigField("String", "DEFAULT_PASSWORD", "\"${(localProps.getProperty("zytv.defaultPassword") ?: localProps.getProperty("dpadtv.defaultPassword")) ?: ""}\"")
+    }
+
+    packaging {
+        resources {
+            // smbj 带的 BouncyCastle 等库里重复的元数据文件
+            excludes += setOf(
+                "META-INF/versions/9/OSGI-INF/MANIFEST.MF",
+                "META-INF/DEPENDENCIES",
+                "META-INF/INDEX.LIST",
+                "META-INF/LICENSE.md",
+                "META-INF/NOTICE.md",
+            )
+        }
     }
 
     lint {
@@ -111,4 +126,8 @@ dependencies {
     implementation("androidx.camera:camera-camera2:1.4.2")
     implementation("androidx.camera:camera-lifecycle:1.4.2")
     implementation("androidx.camera:camera-view:1.4.2")
+    // 媒体库：局域网 / 网络共享
+    implementation("com.hierynomus:smbj:0.14.0")          // SMB 2/3
+    implementation("commons-net:commons-net:3.11.1")      // FTP / FTPS
+    implementation("com.github.mwiede:jsch:0.2.22")       // SFTP（JSch 的维护分支）
 }
