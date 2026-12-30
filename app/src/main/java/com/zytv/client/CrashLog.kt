@@ -1,4 +1,4 @@
-package com.dpadtv.client
+package com.zytv.client
 
 import android.app.ActivityManager
 import android.app.ApplicationExitInfo

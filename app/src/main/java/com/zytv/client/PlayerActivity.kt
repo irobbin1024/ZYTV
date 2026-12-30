@@ -1,4 +1,4 @@
-package com.dpadtv.client
+package com.zytv.client
 
 import android.app.Activity
 import android.os.Bundle
@@ -338,7 +338,7 @@ class PlayerActivity : Activity() {
             if (seriesKey.isNotEmpty()) prefs.saveSeriesEpisodes(seriesKey, urls)
             loadSkipSettings()
         }
-        if (com.dpadtv.client.BuildConfig.DEBUG) {
+        if (com.zytv.client.BuildConfig.DEBUG) {
             android.util.Log.d("ZYTV", "onCreate urls=$urls live=$isLive cookie=${cookieHeader.isNotEmpty()}")
         }
 
@@ -733,7 +733,7 @@ class PlayerActivity : Activity() {
                 exo.pauseAtEndOfMediaItems = !prefs.autoNext
                 // 调试包挂 EventLogger：直播这种短窗口源出问题时，光一个错误码没法定位，
                 // 得知道出错前发生了什么（清单刷新 / 分片加载 / 时间轴变化 / seek）。
-                if (com.dpadtv.client.BuildConfig.DEBUG) {
+                if (com.zytv.client.BuildConfig.DEBUG) {
                     exo.addAnalyticsListener(androidx.media3.exoplayer.util.EventLogger())
                 }
                 // 闪退现场：解码器名字、音视频格式（原生崩溃多半出在某个解码器 + 某种格式上）、掉帧和解码器报错

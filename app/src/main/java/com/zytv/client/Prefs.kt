@@ -1,4 +1,4 @@
-package com.dpadtv.client
+package com.zytv.client
 
 import android.content.Context
 import android.content.SharedPreferences
@@ -95,7 +95,27 @@ class Prefs(ctx: Context) {
         )
     }
 
-    private val sp = ctx.applicationContext.getSharedPreferences("dpadtv_native", Context.MODE_PRIVATE)
+    private val sp = openPrefs(ctx.applicationContext)
+
+    /** 设置存在 "zytv" 里；第一次启动时把旧版（DpadTV 时期的 "dpadtv_native"）原样搬过来，服务器、账号、进度都不丢 */
+    private fun openPrefs(app: Context): android.content.SharedPreferences {
+        val cur = app.getSharedPreferences("zytv", Context.MODE_PRIVATE)
+        if (cur.all.isNotEmpty()) return cur
+        val old = app.getSharedPreferences("dpadtv_native", Context.MODE_PRIVATE)
+        val all = old.all
+        if (all.isEmpty()) return cur
+        val e = cur.edit()
+        for ((k, v) in all) when (v) {
+            is String -> e.putString(k, v)
+            is Int -> e.putInt(k, v)
+            is Long -> e.putLong(k, v)
+            is Float -> e.putFloat(k, v)
+            is Boolean -> e.putBoolean(k, v)
+            is Set<*> -> e.putStringSet(k, v.filterIsInstance<String>().toSet())
+        }
+        if (e.commit()) old.edit().clear().commit()
+        return cur
+    }
 
     var serverUrl: String
         get() = sp.getString("server_url", "") ?: ""

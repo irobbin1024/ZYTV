@@ -1,4 +1,4 @@
-package com.dpadtv.client
+package com.zytv.client
 
 import android.os.SystemClock
 import androidx.media3.datasource.DataSource

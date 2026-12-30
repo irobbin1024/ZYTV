@@ -1,4 +1,4 @@
-package com.dpadtv.client
+package com.zytv.client
 
 import org.json.JSONArray
 import org.json.JSONObject

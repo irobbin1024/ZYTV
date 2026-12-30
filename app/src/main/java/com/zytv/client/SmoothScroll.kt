@@ -1,4 +1,4 @@
-package com.dpadtv.client
+package com.zytv.client
 
 import android.animation.ValueAnimator
 import android.content.Context

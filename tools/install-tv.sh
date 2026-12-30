@@ -30,7 +30,7 @@ for a in "$@"; do
   case "$a" in
     --no-build) BUILD=0 ;;
     --build-only|-b) BUILD_ONLY=1 ;;
-    --release) RELEASE=1; FLAVOR_ARGS=(-Pdpadtv.release=true) ;;
+    --release) RELEASE=1; FLAVOR_ARGS=(-Pzytv.release=true) ;;
     -*) die "未知参数：$a" ;;
     *) IP="$a" ;;
   esac
@@ -101,5 +101,5 @@ if ! "$ADB" -s "$IP" install -r "$APK"; then
 fi
 
 say "启动"
-"$ADB" -s "$IP" shell am start -n com.zytv.client/com.dpadtv.client.MainActivity >/dev/null
+"$ADB" -s "$IP" shell am start -n com.zytv.client/com.zytv.client.MainActivity >/dev/null
 echo "    ZYTV 已在电视上打开。手机遥控：进「搜索」页扫右边的二维码。"

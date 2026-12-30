@@ -1,4 +1,4 @@
-package com.dpadtv.client
+package com.zytv.client
 
 import android.content.Context
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor

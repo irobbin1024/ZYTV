@@ -11,7 +11,7 @@ val localProps = Properties().apply {
 }
 
 android {
-    namespace = "com.dpadtv.client"
+    namespace = "com.zytv.client"
     compileSdk {
         version = release(37)
     }
@@ -29,10 +29,12 @@ android {
 
     // release 签名从 local.properties 读（keystore 与密码都不入库）；
     // 没配置时退回未签名构建，不阻塞流水线
-    val ksPath = localProps.getProperty("dpadtv.keystore")
-    val ksStorePass = localProps.getProperty("dpadtv.storePassword")
-    val ksKeyAlias = localProps.getProperty("dpadtv.keyAlias")
-    val ksKeyPass = localProps.getProperty("dpadtv.keyPassword")
+    // local.properties 的键用 zytv.*；旧的 dpadtv.* 仍然认
+    fun prop(key: String): String? = localProps.getProperty("zytv.$key") ?: localProps.getProperty("dpadtv.$key")
+    val ksPath = prop("keystore")
+    val ksStorePass = prop("storePassword")
+    val ksKeyAlias = prop("keyAlias")
+    val ksKeyPass = prop("keyPassword")
     val hasSigning = !ksPath.isNullOrBlank() && !ksStorePass.isNullOrBlank() &&
         !ksKeyAlias.isNullOrBlank() && !ksKeyPass.isNullOrBlank() &&
         rootProject.file(ksPath).exists()
@@ -68,18 +70,18 @@ android {
         buildConfig = true
     }
 
-    // 加 -Pdpadtv.release=true 构建就不带"测试版"字样；平时构建默认是测试版
+    // 加 -Pzytv.release=true 构建就不带"测试版"字样；平时构建默认是测试版
     defaultConfig {
         buildConfigField(
             "boolean",
             "TEST_BUILD",
-            if (project.findProperty("dpadtv.release") == "true") "false" else "true",
+            if (project.findProperty("zytv.release") == "true" || project.findProperty("dpadtv.release") == "true") "false" else "true",
         )
     }
 
     defaultConfig {
-        buildConfigField("String", "DEFAULT_URL", "\"${localProps.getProperty("dpadtv.defaultUrl") ?: ""}\"")
-        buildConfigField("String", "DEFAULT_PASSWORD", "\"${localProps.getProperty("dpadtv.defaultPassword") ?: ""}\"")
+        buildConfigField("String", "DEFAULT_URL", "\"${(localProps.getProperty("zytv.defaultUrl") ?: localProps.getProperty("dpadtv.defaultUrl")) ?: ""}\"")
+        buildConfigField("String", "DEFAULT_PASSWORD", "\"${(localProps.getProperty("zytv.defaultPassword") ?: localProps.getProperty("dpadtv.defaultPassword")) ?: ""}\"")
     }
 
     lint {

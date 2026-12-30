@@ -1,4 +1,4 @@
-package com.dpadtv.client
+package com.zytv.client
 
 import android.app.Activity
 import android.app.AlertDialog
@@ -1570,7 +1570,7 @@ class MainActivity : Activity() {
     private fun maybeCheckUpdate() {
         // ZYTV 是二次发行版，上游 DpadTV 的 Release 不适用于本包（包名、签名都不同），
         // 检查到「新版本」只会把用户引去装另一个 App。没有自己的发布渠道之前先关掉。
-        if (BuildConfig.APPLICATION_ID != "com.dpadtv.client") return
+        if (BuildConfig.APPLICATION_ID != "com.dpadtv.client") return  // 上游 DpadTV 的包名，ZYTV 不走上游更新
         val now = System.currentTimeMillis()
         // 拿到结果后 30 分钟内不再请求；请求失败（断网/被墙/限流）只等 10 分钟，
         // 免得一次网络抖动就把更新提示压掉半天。

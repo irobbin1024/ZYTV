@@ -1,4 +1,4 @@
-package com.dpadtv.client
+package com.zytv.client
 
 /**
  * 手机遥控网页（单文件，内联样式与脚本）。

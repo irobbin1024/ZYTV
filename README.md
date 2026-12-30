@@ -203,14 +203,14 @@ echo "sdk.dir=/path/to/android-sdk" > local.properties
 可选：把默认服务器地址 / 密码写进 `local.properties`（不入库），构建时注入：
 
 ```properties
-dpadtv.defaultUrl=http://192.168.1.10:8899
-dpadtv.defaultPassword=your-password
+zytv.defaultUrl=http://192.168.1.10:8899
+zytv.defaultPassword=your-password
 ```
 
 发布包（页脚不带"测试版"字样）：
 
 ```bash
-./gradlew :app:assembleDebug -Pdpadtv.release=true
+./gradlew :app:assembleDebug -Pzytv.release=true
 ```
 
 ## 自测（不需要真机）

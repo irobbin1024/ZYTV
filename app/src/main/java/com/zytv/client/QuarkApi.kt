@@ -1,4 +1,4 @@
-package com.dpadtv.client
+package com.zytv.client
 
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
