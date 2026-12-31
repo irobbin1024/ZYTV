@@ -488,6 +488,31 @@ class Prefs(ctx: Context) {
             return fresh
         }
 
+    /* ---- MCP 服务（让 AI 助手查询 / 控制 ZYTV）：默认关闭，只在本机局域网可用 ---- */
+
+    var mcpEnabled: Boolean
+        get() = sp.getBoolean("mcp_enabled", false)
+        set(v) = sp.edit().putBoolean("mcp_enabled", v).apply()
+
+    /** 允许 AI 改设置、增删片源、换服务器（不开时只能查询和控制播放） */
+    var mcpAllowConfig: Boolean
+        get() = sp.getBoolean("mcp_allow_config", false)
+        set(v) = sp.edit().putBoolean("mcp_allow_config", v).apply()
+
+    /** MCP 的访问口令（和手机遥控的口令分开，可以单独重置） */
+    val mcpToken: String
+        get() {
+            val cur = sp.getString("mcp_token", "") ?: ""
+            if (cur.isNotEmpty()) return cur
+            return resetMcpToken()
+        }
+
+    fun resetMcpToken(): String {
+        val fresh = java.util.UUID.randomUUID().toString().replace("-", "").take(24)
+        sp.edit().putString("mcp_token", fresh).apply()
+        return fresh
+    }
+
     fun clearHistory() {
         addTombstones("hist_del", history().map { it.identity })
         sp.edit().remove("history").apply()

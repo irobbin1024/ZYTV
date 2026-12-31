@@ -2213,6 +2213,11 @@ class MainActivity : Activity() {
         server.addView(settingRow("清理缓存", cacheSummary()) { showClearCache() })
         col.addView(server)
 
+        col.addView(sectionLabel("AI 助手"))
+        col.addView(card().apply {
+            addView(settingRow("MCP 服务", if (prefs.mcpEnabled) "已开启 · " + mcpUrl() else "关闭（让 Claude 等 AI 助手查询和控制电视）") { showMcpSettings() })
+        })
+
         col.addView(sectionLabel("诊断"))
         col.addView(card().apply {
             val n = CrashLog.reports(this@MainActivity).size
@@ -6856,6 +6861,7 @@ class MainActivity : Activity() {
     private fun ensureRemoteServer(): Boolean {
         if (remoteServer != null) return true
         val srv = RemoteServer(REMOTE_PORT, prefs.remoteToken, remoteHandler)
+        srv.mcp = mcpServer
         return if (srv.start()) {
             remoteServer = srv
             true
@@ -7142,6 +7148,227 @@ class MainActivity : Activity() {
                 .put("title", openItem?.name.orEmpty())
                 .put("input", inputJson())
         } ?: fail("电视界面没有响应")
+    }
+
+    /* --------------------------------------------------------------- AI 助手（MCP） */
+
+    private val mcpServer by lazy { McpServer(this, prefs, mcpHost) }
+
+    private fun mcpUrl(): String = "http://" + QrAddServer(this) { 0 }.localIp() + ":$REMOTE_PORT/mcp"
+
+    private val mcpHost = object : McpHost {
+        override fun appStatus(): org.json.JSONObject = onMain {
+            org.json.JSONObject()
+                .put("screen", currentScreen)
+                .put("foreground", foreground)
+                .put("player_open", PlayerBridge.current != null)
+                .put("device", android.os.Build.MODEL ?: "")
+                .put("server", org.json.JSONObject()
+                    .put("url", prefs.serverUrl)
+                    .put("online", when (serverOnline) { true -> "connected"; false -> "failed"; null -> if (prefs.serverUrl.isEmpty()) "not_configured" else "connecting" })
+                    .put("error", serverError))
+                .put("enabled_sources", prefs.sources().count { it.enabled })
+        } ?: org.json.JSONObject().put("screen", "unknown")
+
+        override fun searchOnline(keyword: String): SearchResult {
+            val sources = onMain { searchSources() }.orEmpty()
+            if (sources.isEmpty()) throw McpError("电视上没有启用的片源，先在「片源管理」里添加")
+            return searchBlocking(keyword.trim(), sources)
+        }
+
+        override fun detailOf(item: SearchItem): Detail {
+            val source = prefs.sources().firstOrNull { it.url == item.sourceUrl } ?: SourceConfig(item.sourceName, item.sourceUrl)
+            return when {
+                Hongguo.isHongguoItem(item) -> Hongguo.detail(item)
+                Bili.isBiliItem(item) -> Bili.detail(item)
+                else -> this@MainActivity.api.detail(item.vodId, source)
+            }
+        }
+
+        override fun playItem(item: SearchItem, detail: Detail, index: Int, fromStart: Boolean) {
+            onMain {
+                bringToFront()
+                openItem = item
+                lastDetail = detail
+                playEpisode(item, detail, index.coerceIn(0, detail.episodes.lastIndex), fromStart)
+            } ?: throw McpError("电视没有响应")
+        }
+
+        override fun openDetail(item: SearchItem) {
+            onMain {
+                bringToFront()
+                this@MainActivity.openDetail(item, from = "recommend")
+            } ?: throw McpError("电视没有响应")
+        }
+
+        override fun showResults(keyword: String, items: List<SearchItem>) {
+            onMain {
+                bringToFront()
+                prefs.addSearchHistory(keyword)
+                lastQuery = keyword
+                lastResults = items
+                sourceFilter = ""
+                resultsFrom = "home"
+                job?.cancel()
+                dismissProgress()
+                searchDraft = ""
+                this@MainActivity.showResults()
+            }
+        }
+
+        override fun resume(h: HistoryEntry) {
+            onMain {
+                bringToFront()
+                resumeHistory(h)
+            } ?: throw McpError("电视没有响应")
+        }
+
+        override fun openLibrary(scope: String, titleId: String, play: Boolean, season: Int, episode: Int, fromStart: Boolean) {
+            onMain {
+                startActivity(Intent(this@MainActivity, LibraryActivity::class.java).apply {
+                    if (scope.isNotEmpty()) putExtra(LibraryActivity.EXTRA_SCOPE, scope)
+                    if (titleId.isNotEmpty()) putExtra(LibraryActivity.EXTRA_TITLE_ID, titleId)
+                    putExtra(LibraryActivity.EXTRA_RESUME, play)
+                    putExtra(LibraryActivity.EXTRA_SEASON, season)
+                    putExtra(LibraryActivity.EXTRA_EPISODE, episode)
+                    putExtra(LibraryActivity.EXTRA_FROM_START, fromStart)
+                })
+            } ?: throw McpError("电视没有响应")
+        }
+
+        override fun navigate(page: String, query: String): String? = onMain {
+            bringToFront()
+            when (page) {
+                "home" -> showRecommend()
+                "search" -> { if (query.isNotEmpty()) searchDraft = query; showHome() }
+                "history" -> showHistoryCards()
+                "live" -> showLive()
+                "hongguo" -> showHongguo()
+                "bili" -> showBili()
+                "browse" -> showBrowse()
+                "sources" -> showSources()
+                "settings" -> showSetup()
+                else -> return@onMain "不支持的页面：$page"
+            }
+            null
+        }
+
+        override fun toast(text: String) {
+            onMain(2_000L) { this@MainActivity.toast(text) }
+        }
+
+        override fun key(code: String) = remoteHandler.key(code)
+
+        override fun input(text: String, done: Boolean): org.json.JSONObject = remoteHandler.input(text, done)
+
+        override fun connect(url: String, password: String): org.json.JSONObject = remoteHandler.server(url, password)
+
+        override fun reconnect() {
+            onMain { connectServer(manual = true) }
+        }
+
+        override fun playLive(channels: List<Channel>, index: Int) {
+            onMain {
+                bringToFront()
+                this@MainActivity.playLive(channels, index)
+            } ?: throw McpError("电视没有响应")
+        }
+
+        override fun api(): Api? = if (this@MainActivity::api.isInitialized) this@MainActivity.api else null
+
+        override fun promptUpdate(tag: String) {
+            onMain { this@MainActivity.promptUpdate(tag) }
+        }
+
+        override fun startUpdate() {
+            onMain {
+                bringToFront()
+                this@MainActivity.startUpdate()
+            }
+        }
+
+        override fun syncNow(): String {
+            if (!isPhone) return "电视端不主动同步：手机上打开 ZYTV 就会和电视同步（手机设置里可以立即同步）"
+            if (!prefs.isPaired) return "这台设备还没有和电视配对"
+            onMain { requestSync() }
+            return "已发起同步（几秒后完成）"
+        }
+
+        override fun afterSettingsChanged() {
+            onMain { requestSync() }
+        }
+    }
+
+    /** 设置 → AI 助手（MCP）：开关、是否允许改配置、连接信息、重置口令 */
+    private fun showMcpSettings() {
+        val rows = listOf(
+            "MCP 服务：" + if (prefs.mcpEnabled) "已开启" else "已关闭",
+            "允许 AI 修改配置（设置 / 片源 / 服务器 / 安装更新）：" + if (prefs.mcpAllowConfig) "允许" else "不允许",
+            "连接信息（地址、口令、各客户端的配置写法）",
+            "重置口令（之前配置过的客户端要重新填）",
+        )
+        AlertDialog.Builder(this)
+            .setTitle("AI 助手（MCP）")
+            .setItems(rows.toTypedArray()) { _, which ->
+                when (which) {
+                    0 -> {
+                        prefs.mcpEnabled = !prefs.mcpEnabled
+                        if (prefs.mcpEnabled) ensureRemoteServer()
+                        toast(if (prefs.mcpEnabled) "MCP 已开启：" + mcpUrl() else "MCP 已关闭")
+                        if (currentScreen == "setup") showSetup()
+                        showMcpSettings()
+                    }
+                    1 -> {
+                        prefs.mcpAllowConfig = !prefs.mcpAllowConfig
+                        showMcpSettings()
+                    }
+                    2 -> showMcpConnectInfo()
+                    else -> {
+                        prefs.resetMcpToken()
+                        toast("口令已重置")
+                        showMcpConnectInfo()
+                    }
+                }
+            }
+            .setNegativeButton("关闭", null)
+            .show()
+    }
+
+    private fun showMcpConnectInfo() {
+        val url = mcpUrl()
+        val token = prefs.mcpToken
+        val json = "{\"mcpServers\":{\"zytv\":{\"type\":\"http\",\"url\":\"$url\",\"headers\":{\"Authorization\":\"Bearer $token\"}}}}"
+        val text = buildString {
+            if (!prefs.mcpEnabled) append("⚠ MCP 服务还没开启，先在上一页打开。\n\n")
+            append("地址：$url\n口令：$token\n\n")
+            append("Claude Code：\nclaude mcp add --transport http zytv $url --header \"Authorization: Bearer $token\"\n\n")
+            append("Cursor / Cherry Studio 等（JSON 配置）：\n$json\n\n")
+            append("豆包 Work / 只支持 STDIO 的客户端：\nnpx -y mcp-remote $url --header \"Authorization: Bearer $token\" --allow-http\n\n")
+            append("手机扫右边的二维码可以拿到上面的 JSON 配置。电脑要和电视在同一个局域网。")
+        }
+        val box = LinearLayout(this).apply {
+            orientation = if (isPhone) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+        }
+        box.addView(TextView(this).apply {
+            setTextColor(Ui.TEXT)
+            setTextSize(13f)
+            setTextIsSelectable(true)
+            this.text = text
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).let {
+            if (isPhone) LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT) else it
+        })
+        qrBitmap(json, dp(200))?.let { bmp ->
+            box.addView(android.widget.ImageView(this).apply {
+                setImageBitmap(bmp)
+                setPadding(dp(16), 0, 0, 0)
+            }, LinearLayout.LayoutParams(dp(216), dp(200)))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("连接 ZYTV 的 MCP")
+            .setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("好的", null)
+            .show()
     }
 
     /** 采集站的简介常带 <p>/<br>/&nbsp; 这类标记，直接显示会很脏。 */

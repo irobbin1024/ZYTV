@@ -758,6 +758,7 @@ class PlayerActivity : Activity() {
             .build()
             .also { exo ->
                 playerView.player = exo
+                PlayerBridge.attach(bridge)
                 // 倍速只在这一次播放页里生效：每次打开都从 1.0 开始，关掉播放页就失效
                 exo.setPlaybackSpeed(1f)
                 exo.pauseAtEndOfMediaItems = !prefs.autoNext
@@ -2008,6 +2009,170 @@ class PlayerActivity : Activity() {
             .show()
     }
 
+    /* ------------------------------------------------------------ MCP / 遥控：读状态、控制播放 */
+
+    private val bridge = object : PlayerBridge.Control {
+        override fun status(): org.json.JSONObject =
+            PlayerBridge.onMain { bridgeStatus() } ?: org.json.JSONObject().put("active", false)
+
+        override fun command(action: String, args: org.json.JSONObject): org.json.JSONObject =
+            PlayerBridge.onMain { bridgeCommand(action, args) }
+                ?: org.json.JSONObject().put("ok", false).put("error", "播放页没有响应")
+    }
+
+    private fun trackJson(type: Int): org.json.JSONArray {
+        val arr = org.json.JSONArray()
+        trackOptions(type).forEachIndexed { i, t ->
+            arr.put(org.json.JSONObject().put("index", i + 1).put("label", t.label)
+                .put("selected", t.group.isTrackSelected(t.index)))
+        }
+        return arr
+    }
+
+    private fun bridgeStatus(): org.json.JSONObject {
+        val p = player ?: return org.json.JSONObject().put("active", false)
+        val idx = if (isLive) currentIndex else p.currentMediaItemIndex.coerceAtLeast(0)
+        val dur = p.duration.takeIf { it > 0 } ?: 0L
+        val pos = p.currentPosition.coerceAtLeast(0)
+        val o = org.json.JSONObject()
+            .put("active", true)
+            .put("title", seriesTitle)
+            .put("is_live", isLive)
+            .put("item", labelFor(idx))
+            .put("item_name", nameOf(idx))
+            .put("index", idx + 1)
+            .put("count", urls.size)
+            .put("has_next", isLive && idx < urls.lastIndex || p.hasNextMediaItem() || nextSeason != null)
+            .put("has_previous", if (isLive) idx > 0 else p.hasPreviousMediaItem())
+            .put("playing", p.isPlaying)
+            .put("paused", !p.playWhenReady)
+            .put("state", when (p.playbackState) {
+                Player.STATE_BUFFERING -> "buffering"
+                Player.STATE_READY -> "ready"
+                Player.STATE_ENDED -> "ended"
+                else -> "idle"
+            })
+            .put("position_ms", pos)
+            .put("duration_ms", dur)
+            .put("position", formatTime(pos))
+            .put("duration", if (dur > 0) formatTime(dur) else "")
+            .put("speed", p.playbackParameters.speed.toDouble())
+            .put("source_name", sourceName)
+            .put("vod_id", vodId)
+            .put("danmaku", prefs.danmakuEnabled)
+            .put("audio_tracks", trackJson(androidx.media3.common.C.TRACK_TYPE_AUDIO))
+            .put("subtitle_tracks", trackJson(androidx.media3.common.C.TRACK_TYPE_TEXT))
+            .put("subtitles_off", p.trackSelectionParameters.disabledTrackTypes.contains(androidx.media3.common.C.TRACK_TYPE_TEXT))
+        p.videoFormat?.let { f ->
+            o.put("video", org.json.JSONObject()
+                .put("width", f.width).put("height", f.height)
+                .put("codec", f.codecs ?: f.sampleMimeType ?: "")
+                .put("fps", if (f.frameRate > 0) f.frameRate.toDouble() else 0.0))
+        }
+        val chapters = if (hasNas) MediaLibrary.discChapters(currentUrl()) else emptyList()
+        if (chapters.size > 1) {
+            val arr = org.json.JSONArray()
+            chapters.forEachIndexed { i, t -> arr.put(org.json.JSONObject().put("index", i + 1).put("start", formatTime(t)).put("start_ms", t)) }
+            o.put("chapters", arr).put("chapter", chapterIndexAt(chapters, pos) + 1)
+        }
+        return o
+    }
+
+    private fun bridgeCommand(action: String, args: org.json.JSONObject): org.json.JSONObject {
+        val p = player ?: return org.json.JSONObject().put("ok", false).put("error", "没有在播放")
+        fun ok(msg: String) = org.json.JSONObject().put("ok", true).put("message", msg)
+        fun no(msg: String) = org.json.JSONObject().put("ok", false).put("error", msg)
+        val idx = if (isLive) currentIndex else p.currentMediaItemIndex.coerceAtLeast(0)
+        when (action) {
+            "play", "resume" -> { p.play(); showProgress(); return ok("继续播放") }
+            "pause" -> { p.pause(); showProgress(); return ok("已暂停") }
+            "toggle" -> {
+                if (p.isPlaying) p.pause() else p.play()
+                showProgress()
+                return ok(if (p.playWhenReady) "继续播放" else "已暂停")
+            }
+            "stop" -> { finish(); return ok("已退出播放") }
+            "next" -> {
+                if (isLive) { switchLiveChannel(1); return ok("下一个频道") }
+                if (!p.hasNextMediaItem() && nextSeason == null) return no("已经是最后一集")
+                playNextNow("下一集")
+                return ok("开始播放下一集")
+            }
+            "previous" -> {
+                if (isLive) { switchLiveChannel(-1); return ok("上一个频道") }
+                if (!p.hasPreviousMediaItem()) return no("已经是第一集")
+                hideUpNext()
+                p.seekTo(idx - 1, startPositionOf(idx - 1))
+                p.playWhenReady = true
+                return ok("开始播放上一集")
+            }
+            "episode" -> {
+                val n = args.optInt("episode", 0)
+                if (n !in 1..urls.size) return no("集数超出范围（共 ${urls.size} 集）")
+                if (isLive) { switchLiveChannel(n - 1 - currentIndex); return ok("切到 ${nameOf(n - 1)}") }
+                hideUpNext()
+                p.seekTo(n - 1, startPositionOf(n - 1))
+                p.playWhenReady = true
+                return ok("开始播放第 $n 集")
+            }
+            "seek_forward", "seek_back" -> {
+                val sec = args.optDouble("seconds", prefs.seekStepSeconds.toDouble()).coerceAtLeast(1.0)
+                seekBy(((if (action == "seek_back") -sec else sec) * 1000).toLong())
+                return ok((if (action == "seek_back") "后退 " else "快进 ") + sec.toLong() + " 秒")
+            }
+            "seek_to" -> {
+                if (isLive) return no("直播不能跳转")
+                val ms = (args.optDouble("seconds", -1.0) * 1000).toLong()
+                if (ms < 0) return no("缺少 seconds")
+                val dur = p.duration
+                val target = if (dur > 0) ms.coerceIn(0, dur) else ms
+                p.seekTo(target)
+                showProgress()
+                return ok("跳到 ${formatTime(target)}")
+            }
+            "restart" -> { p.seekTo(0); p.play(); showProgress(); return ok("从头播放") }
+            "speed" -> {
+                val v = args.optDouble("speed", 1.0).toFloat()
+                if (v < 0.25f || v > 4f) return no("倍速范围 0.25 ~ 4")
+                p.setPlaybackSpeed(v)
+                updateSpeedAction()
+                return ok("倍速 " + speedLabel(v))
+            }
+            "audio" -> {
+                val opts = trackOptions(androidx.media3.common.C.TRACK_TYPE_AUDIO)
+                val n = args.optInt("index", 0)
+                val opt = opts.getOrNull(n - 1) ?: return no("没有第 $n 条音轨（共 ${opts.size} 条）")
+                applyTrack(androidx.media3.common.C.TRACK_TYPE_AUDIO, opt)
+                return ok("音轨：" + opt.label)
+            }
+            "subtitle" -> {
+                val opts = trackOptions(androidx.media3.common.C.TRACK_TYPE_TEXT)
+                val n = args.optInt("index", -1)
+                if (n == 0) {
+                    applyTrack(androidx.media3.common.C.TRACK_TYPE_TEXT, null)
+                    return ok("已关闭字幕")
+                }
+                val opt = opts.getOrNull(n - 1) ?: return no("没有第 $n 条字幕（共 ${opts.size} 条，0 = 关闭）")
+                applyTrack(androidx.media3.common.C.TRACK_TYPE_TEXT, opt)
+                return ok("字幕：" + opt.label)
+            }
+            "chapter" -> {
+                val chapters = if (hasNas) MediaLibrary.discChapters(currentUrl()) else emptyList()
+                val n = args.optInt("chapter", 0)
+                if (n !in 1..chapters.size) return no(if (chapters.isEmpty()) "这个片子没有章节" else "章节超出范围（共 ${chapters.size} 章）")
+                p.seekTo(chapters[n - 1])
+                showProgress()
+                return ok("跳到第 $n 章")
+            }
+            "danmaku" -> {
+                val on = args.optBoolean("on", !prefs.danmakuEnabled)
+                if (on != prefs.danmakuEnabled) toggleDanmaku()
+                return ok(if (on) "已开启弹幕" else "已关闭弹幕")
+            }
+        }
+        return no("不支持的动作：$action")
+    }
+
     /* ------------------------------------------------------------ 字幕 / 音轨 / 节目信息 */
 
     private data class TrackOpt(val label: String, val group: androidx.media3.common.Tracks.Group, val index: Int)
@@ -3131,6 +3296,7 @@ class PlayerActivity : Activity() {
     }
 
     override fun onDestroy() {
+        PlayerBridge.detach(bridge)
         uiScope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
         CrashLog.breadcrumb("关闭播放页")
         CrashLog.clearContext("")

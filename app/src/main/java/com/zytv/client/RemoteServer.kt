@@ -52,6 +52,10 @@ class RemoteServer(
         fun input(text: String, done: Boolean): JSONObject
     }
 
+    /** AI 助手的 MCP 接口（POST /mcp），自己校验口令；null = 不提供 */
+    @Volatile
+    var mcp: McpServer? = null
+
     private var serverSocket: ServerSocket? = null
 
     @Volatile
@@ -91,7 +95,14 @@ class RemoteServer(
 
     /* ------------------------------------------------------------ HTTP 解析 */
 
-    private class Request(val method: String, val path: String, val params: Map<String, String>, val body: String)
+    private class Request(
+        val method: String,
+        val path: String,
+        val params: Map<String, String>,
+        val body: String,
+        /** 请求头，名字统一小写 */
+        val headers: Map<String, String> = emptyMap(),
+    )
 
     private fun readRequest(input: InputStream): Request? {
         // 头部：逐字节读到 \r\n\r\n（上限 16 KB，防止被灌垃圾）
@@ -108,11 +119,14 @@ class RemoteServer(
         val parts = lines.firstOrNull()?.split(' ') ?: return null
         if (parts.size < 2) return null
         var length = 0
+        val headers = HashMap<String, String>()
         for (line in lines.drop(1)) {
             val i = line.indexOf(':')
-            if (i > 0 && line.substring(0, i).trim().equals("content-length", true)) {
-                length = line.substring(i + 1).trim().toIntOrNull() ?: 0
-            }
+            if (i <= 0) continue
+            val name = line.substring(0, i).trim().lowercase()
+            val value = line.substring(i + 1).trim()
+            headers[name] = value
+            if (name == "content-length") length = value.toIntOrNull() ?: 0
         }
         val target = parts[1]
         val path = target.substringBefore('?')
@@ -130,9 +144,9 @@ class RemoteServer(
                 read += n
             }
             text = String(body, 0, read, Charsets.UTF_8)
-            if (path != "/api/sync") parseForm(text, params)
+            if (path != "/api/sync" && path != "/mcp") parseForm(text, params)
         }
-        return Request(parts[0], path, params, text)
+        return Request(parts[0], path, params, text, headers)
     }
 
     private fun parseForm(text: String, out: MutableMap<String, String>) {
@@ -151,6 +165,22 @@ class RemoteServer(
             socket.soTimeout = 60_000
             val req = readRequest(socket.getInputStream()) ?: return
             val out = socket.getOutputStream()
+            if (req.path == "/mcp") {
+                val m = mcp
+                if (m == null) {
+                    sendJson(out, JSONObject().put("ok", false).put("error", "MCP 未启用"), 404)
+                } else {
+                    val r = try {
+                        m.handle(req.method, req.headers, req.body, req.params["t"])
+                    } catch (e: Exception) {
+                        McpServer.Response(500, "application/json; charset=utf-8",
+                            JSONObject().put("jsonrpc", "2.0").put("id", JSONObject.NULL)
+                                .put("error", JSONObject().put("code", -32603).put("message", e.message ?: "内部错误")).toString())
+                    }
+                    send(out, r.status, r.type, r.body.toByteArray(Charsets.UTF_8), extra = r.headers)
+                }
+                return
+            }
             if (req.path == "/" || req.path == "/index.html") {
                 send(out, 200, "text/html; charset=utf-8", RemotePage.html().toByteArray(Charsets.UTF_8))
                 return
@@ -207,18 +237,30 @@ class RemoteServer(
         send(out, status, "application/json; charset=utf-8", obj.toString().toByteArray(Charsets.UTF_8))
     }
 
-    private fun send(out: OutputStream, status: Int, type: String, body: ByteArray, cache: Boolean = false) {
+    private fun send(
+        out: OutputStream, status: Int, type: String, body: ByteArray,
+        cache: Boolean = false, extra: Map<String, String> = emptyMap(),
+    ) {
         val reason = when (status) {
             200 -> "OK"
+            202 -> "Accepted"
+            204 -> "No Content"
+            400 -> "Bad Request"
+            401 -> "Unauthorized"
             403 -> "Forbidden"
             404 -> "Not Found"
+            405 -> "Method Not Allowed"
             else -> "Error"
         }
-        val header = "HTTP/1.1 $status $reason\r\n" +
-            "Content-Type: $type\r\n" +
-            "Content-Length: ${body.size}\r\n" +
-            (if (cache) "Cache-Control: max-age=86400\r\n" else "Cache-Control: no-store\r\n") +
-            "Connection: close\r\n\r\n"
+        val sb = StringBuilder()
+        sb.append("HTTP/1.1 $status $reason\r\n")
+        sb.append("Content-Type: $type\r\n")
+        sb.append("Content-Length: ${body.size}\r\n")
+        sb.append(if (cache) "Cache-Control: max-age=86400\r\n" else "Cache-Control: no-store\r\n")
+        // 头部值里不允许换行（防止拼出别的头）
+        extra.forEach { (k, v) -> sb.append(k).append(": ").append(v.replace("\r", "").replace("\n", "")).append("\r\n") }
+        sb.append("Connection: close\r\n\r\n")
+        val header = sb.toString()
         out.write(header.toByteArray(Charsets.UTF_8))
         out.write(body)
         out.flush()

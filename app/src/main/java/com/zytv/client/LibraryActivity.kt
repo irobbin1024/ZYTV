@@ -51,6 +51,10 @@ class LibraryActivity : Activity() {
         const val EXTRA_RESUME = "resume"
         /** "quark" = 夸克网盘页；空 = 媒体库 */
         const val EXTRA_SCOPE = "scope"
+        /** 和 EXTRA_RESUME 一起用（MCP「播放第几季第几集」）：指定季 / 集；0 = 不指定 */
+        const val EXTRA_SEASON = "season"
+        const val EXTRA_EPISODE = "episode"
+        const val EXTRA_FROM_START = "from_start"
         private const val REQ_QUARK_LOGIN = 31
     }
 
@@ -132,7 +136,12 @@ class LibraryActivity : Activity() {
                 // 续播完回到详情页
                 current = { showDetail(t) }
                 screen = "detail"
-                play(t, nextUp(t), fromStart = false)
+                val season = intent.getIntExtra(EXTRA_SEASON, 0)
+                val episode = intent.getIntExtra(EXTRA_EPISODE, 0)
+                val ep = if (t.isTv && episode > 0) {
+                    t.orderedEpisodes().firstOrNull { it.episode == episode && (season == 0 || it.season == season) }
+                } else null
+                play(t, ep ?: nextUp(t), fromStart = intent.getBooleanExtra(EXTRA_FROM_START, false))
                 current?.invoke()
             } else {
                 navigate { showDetail(t) }
