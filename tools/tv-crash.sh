@@ -67,10 +67,27 @@ if "${A[@]}" shell "ls ${REMOTE}/crash-*.txt" >/dev/null 2>&1; then
   fi
   COUNT="$(ls "$OUT"/crash-*.txt 2>/dev/null | wc -l | tr -d ' ')"
 fi
+# 外部目录拿不到时，ZYTV 会写在应用私有目录 files/crash：用调试包的 run-as 读出来
+if [ "$COUNT" = "0" ]; then
+  if "${A[@]}" shell run-as "$PKG" ls files/crash 2>/dev/null | grep -q "crash-"; then
+    "${A[@]}" exec-out run-as "$PKG" sh -c "cd files/crash && tar -cf - crash-*.txt" | tar -xf - -C "$OUT" 2>/dev/null || true
+    COUNT="$(ls "$OUT"/crash-*.txt 2>/dev/null | wc -l | tr -d ' ')"
+    [ "$COUNT" != "0" ] && echo "    （从应用私有目录 files/crash 读到）"
+  fi
+fi
 echo "    ${COUNT} 份报告"
+if [ "$COUNT" = "0" ]; then
+  echo "    电视上两个位置都没有报告。现场排查："
+  echo "      外部目录：$("${A[@]}" shell ls -la ${REMOTE} 2>&1 | tr -d '\r' | head -3)"
+  echo "      私有目录：$("${A[@]}" shell run-as "$PKG" ls -la files/crash 2>&1 | tr -d '\r' | head -3)"
+fi
 
 say "系统 crash 日志与设备信息"
 "${A[@]}" logcat -d -b crash -v threadtime > "${OUT}/logcat-crash.txt" 2>/dev/null || true
+# Java 层闪退（FATAL EXCEPTION）和 ANR 在 main / system 缓冲区里：只留和 ZYTV 有关的
+"${A[@]}" logcat -d -b main,system -v threadtime 2>/dev/null \
+  | grep -E "FATAL EXCEPTION|AndroidRuntime|ANR in ${PKG}|${PKG}.*(died|crash)|am_crash|am_anr|lowmemorykiller.*${PKG}" \
+  > "${OUT}/logcat-zytv.txt" || true
 {
   echo "型号：$("${A[@]}" shell getprop ro.product.manufacturer | tr -d '\r') $("${A[@]}" shell getprop ro.product.model | tr -d '\r')"
   echo "系统：Android $("${A[@]}" shell getprop ro.build.version.release | tr -d '\r')（API $("${A[@]}" shell getprop ro.build.version.sdk | tr -d '\r')）"
