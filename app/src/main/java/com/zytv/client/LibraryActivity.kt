@@ -167,6 +167,9 @@ class LibraryActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        // 手机 ⇄ 电视同步过来的共享 / 文件夹 / 收藏：新文件夹直接开扫
+        val fresh = MediaLibrary.syncFromPrefs()
+        if (fresh.isNotEmpty() && !MediaLibrary.scanning) MediaLibrary.scan(fresh, api = api)
         if (returnedFromPlayer) {
             returnedFromPlayer = false
             // 回来时刷新进度 / 看过标记
@@ -189,6 +192,10 @@ class LibraryActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
+        if (promptLayer != null) {
+            closePrompt()
+            return
+        }
         if (stack.isEmpty()) {
             @Suppress("DEPRECATION")
             super.onBackPressed()
@@ -259,6 +266,9 @@ class LibraryActivity : Activity() {
         heroOverview = null
         heroKey = ""
         statusView = null
+        kb?.dismissSilently()
+        kb = null
+        promptLayer = null
         root.removeAllViews()
         root.addView(v, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
     }
@@ -1466,7 +1476,30 @@ class LibraryActivity : Activity() {
         }
     }
 
+    /* 电视上的文字输入：和首页一样用自带的遥控器键盘（手机上用系统输入法） */
+    private var kb: TvKeyboard? = null
+    private var promptLayer: FrameLayout? = null
+    private var promptReturnFocus: View? = null
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (kb?.handleKey(event) == true) return true
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun closePrompt() {
+        kb?.dismissSilently()
+        kb = null
+        promptLayer?.let { root.removeView(it) }
+        promptLayer = null
+        promptReturnFocus?.takeIf { it.isAttachedToWindow }?.requestFocus()
+        promptReturnFocus = null
+    }
+
     private fun prompt(title: String, initial: String, password: Boolean = false, hint: String = "", onDone: (String) -> Unit) {
+        if (!isPhone) {
+            tvPrompt(title, initial, password, hint, onDone)
+            return
+        }
         val et = EditText(this).apply {
             setText(initial)
             setSelection(initial.length)
@@ -1486,6 +1519,58 @@ class LibraryActivity : Activity() {
             .setNegativeButton("取消", null)
             .show()
         et.requestFocus()
+    }
+
+    private fun tvPrompt(title: String, initial: String, password: Boolean, hint: String, onDone: (String) -> Unit) {
+        closePrompt()
+        promptReturnFocus = currentFocus
+        val layer = FrameLayout(this).apply {
+            setBackgroundColor(0xF20A0A0D.toInt())
+            isClickable = true
+        }
+        val box = vCol().apply { setPadding(dp(sidePad), dp(56), dp(sidePad), 0) }
+        box.addView(text(title, 28f, Ui.TEXT, bold = true))
+        val et = NoScrollEditText(this).apply {
+            setText(initial)
+            setSelection(initial.length)
+            setHint(hint)
+            setSingleLine(true)
+            textSize = 20f
+            setTextColor(Ui.TEXT)
+            setHintTextColor(Ui.TEXT_FAINT)
+            background = Ui.bg(this@LibraryActivity, Ui.SURFACE, 12)
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+            showSoftInputOnFocus = false
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+            inputType = if (password) InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            else InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+        }
+        box.addView(et, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)).apply { topMargin = dp(18) })
+        box.addView(text("方向键选字，OK 输入；按「完成」确定，返回键取消", 13f, Ui.TEXT_FAINT).apply { setPadding(0, dp(10), 0, 0) })
+        layer.addView(box, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        root.addView(layer, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        promptLayer = layer
+        val k = TvKeyboard(
+            this,
+            layer,
+            qrUrl = { "" },
+            qrBitmap = { _, _ -> null },
+            suggest = { _, cb -> cb(emptyList()) },
+            onSystemIme = { e ->
+                e.showSoftInputOnFocus = true
+                e.requestFocus()
+                (getSystemService(INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager)?.showSoftInput(e, 0)
+            },
+        )
+        kb = k
+        et.setOnEditorActionListener { _, _, _ ->
+            val v = et.text.toString()
+            closePrompt()
+            onDone(v)
+            true
+        }
+        et.setOnClickListener { if (!k.isOpen) k.open(et) }
+        k.open(et)
     }
 
     /* ================================================================ 播放 */
@@ -1792,6 +1877,9 @@ class LibraryActivity : Activity() {
         }
         body.addView(protoRow)
         body.addView(gap(h = 16))
+        if (d.protocol == "smb") {
+            body.addView(listRow("🔍  发现局域网里的设备", "自动找群晖、威联通、极空间、Mac 的共享（Windows 电脑请手动填地址）") { discoverHosts() })
+        }
 
         fun field(label: String, value: String, hint: String, password: Boolean = false, set: (String) -> NetShare) {
             val shown = when {
@@ -1823,6 +1911,9 @@ class LibraryActivity : Activity() {
             d.share,
             if (d.protocol == "smb") "共享文件夹名，比如 video（可以带子目录：video/电影）" else "可空，比如 /dav 或 /media",
         ) { draft!!.copy(share = it) }
+        if (d.protocol == "smb") {
+            body.addView(listRow("从服务器列出共享", "先填好地址（和账号），这里列出 NAS 上的共享文件夹，选一个就行") { pickSmbShare() })
+        }
         field("用户名", d.user, if (d.protocol == "smb") "留空 = 访客" else if (d.protocol == "ftp") "留空 = 匿名" else "用户名") { draft!!.copy(user = it) }
         field("密码", d.password, "密码", password = true) { draft!!.copy(password = it) }
         field("端口", if (d.port > 0) d.port.toString() else "", "默认 ${d.defaultPort}") { draft!!.copy(port = it.toIntOrNull() ?: 0) }
@@ -1847,6 +1938,72 @@ class LibraryActivity : Activity() {
         page.addView(col)
         setScreen("shareform", page)
         firstFocus?.requestFocus()
+    }
+
+    /** mDNS 扫 4 秒，列出发现的设备，选一个填进地址 */
+    private fun discoverHosts() {
+        val found = ArrayList<NetDiscovery.Host>()
+        val msg = TextView(this).apply {
+            text = "正在找局域网里的设备…"
+            setTextColor(Ui.TEXT_DIM)
+            textSize = 15f
+            setPadding(dp(24), dp(12), dp(24), dp(4))
+        }
+        val dlg = AlertDialog.Builder(this).setTitle("发现设备").setView(msg).setNegativeButton("取消", null).show()
+        NetDiscovery.discover(this, 4000, { h ->
+            found += h
+            msg.text = "已发现 ${found.size} 台：" + found.joinToString("、") { it.name }
+        }) {
+            if (!dlg.isShowing) return@discover
+            dlg.dismiss()
+            if (found.isEmpty()) {
+                AlertDialog.Builder(this)
+                    .setTitle("没找到设备")
+                    .setMessage("NAS 可能没开 Bonjour / mDNS（群晖：控制面板 → 文件服务 → 高级 → 启用 Bonjour），或者是 Windows 电脑。可以直接手动填地址。")
+                    .setPositiveButton("好", null)
+                    .show()
+                return@discover
+            }
+            AlertDialog.Builder(this)
+                .setTitle("选择设备")
+                .setItems(found.map { "${it.name}（${it.host}）" }.toTypedArray()) { _, i ->
+                    val h = found[i]
+                    draft = draft?.copy(host = h.host, name = draft?.name?.ifEmpty { h.name } ?: h.name)
+                    current?.invoke()
+                }
+                .show()
+        }
+    }
+
+    /** 用填好的地址 / 账号列出 SMB 共享，选一个填进共享名 */
+    private fun pickSmbShare() {
+        val d = draft ?: return
+        if (d.host.isBlank()) {
+            toast("先填地址")
+            return
+        }
+        toast("正在列出 ${d.host} 上的共享…")
+        cscope.launch {
+            val r = withContext(Dispatchers.IO) {
+                runCatching { NetDiscovery.listShares(d.host, d.port, d.user, d.password, d.domain) }
+            }
+            val list = r.getOrNull()
+            if (list == null) {
+                toast("列不出来：" + NetFs.describe(r.exceptionOrNull() ?: Exception()) + "（可以手动填共享名）")
+                return@launch
+            }
+            if (list.isEmpty()) {
+                toast("没有可访问的共享（账号可能没有权限）")
+                return@launch
+            }
+            AlertDialog.Builder(this@LibraryActivity)
+                .setTitle("${d.host} 上的共享")
+                .setItems(list.toTypedArray()) { _, i ->
+                    draft = draft?.copy(share = list[i])
+                    current?.invoke()
+                }
+                .show()
+        }
     }
 
     private fun testShare(status: TextView, browseAfter: Boolean) {

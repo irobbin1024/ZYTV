@@ -259,12 +259,36 @@ object MediaLibrary {
     /** 只读写刮削设置（App 设置页用），不加载片库 */
     fun initSettings(ctx: Context) {
         if (!::sp.isInitialized) sp = ctx.applicationContext.getSharedPreferences("library", Context.MODE_PRIVATE)
+        if (prefs == null) {
+            val p = Prefs(ctx.applicationContext)
+            prefs = p
+            // 旧版本刮削设置存在单独的 library 文件里：搬进会同步的主设置
+            if (p.libConf.isEmpty() && sp.contains("tmdb_key")) {
+                p.libConf = JSONObject()
+                    .put("tmdb_key", sp.getString("tmdb_key", "").orEmpty())
+                    .put("tmdb_api", sp.getString("tmdb_api", "").orEmpty())
+                    .put("tmdb_image", sp.getString("tmdb_image", "").orEmpty())
+                    .put("fill_missing", sp.getBoolean("fill_missing", true))
+                    .toString()
+            }
+        }
+    }
+
+    /** 主设置（会在手机 ⇄ 电视间同步）：刮削设置、文件夹、收藏 / 手动匹配都存在这里 */
+    private var prefs: Prefs? = null
+
+    private fun conf(): JSONObject = runCatching { JSONObject(prefs?.libConf.orEmpty().ifEmpty { "{}" }) }.getOrDefault(JSONObject())
+
+    private fun setConf(key: String, value: Any) {
+        val o = conf()
+        o.put(key, value)
+        prefs?.libConf = o.toString()
     }
 
     fun init(ctx: Context) {
         if (::app.isInitialized && loaded) return
         app = ctx.applicationContext
-        sp = app.getSharedPreferences("library", Context.MODE_PRIVATE)
+        initSettings(app)
         NetFs.init(app)
         synchronized(lock) {
             if (loaded) return
@@ -276,22 +300,32 @@ object MediaLibrary {
     /* ---------------------------------------------------------------- 设置 */
 
     var tmdbKey: String
-        get() = sp.getString("tmdb_key", "").orEmpty().ifEmpty { BuildConfig.TMDB_KEY }
-        set(v) = sp.edit().putString("tmdb_key", v.trim()).apply()
+        get() = conf().optString("tmdb_key").ifEmpty { BuildConfig.TMDB_KEY }
+        set(v) = setConf("tmdb_key", v.trim())
 
     /** TMDB 接口地址：国内直连常被墙，可以填自己的反代 */
     var tmdbApi: String
-        get() = sp.getString("tmdb_api", "").orEmpty().ifEmpty { "https://api.themoviedb.org/3" }
-        set(v) = sp.edit().putString("tmdb_api", v.trim().trimEnd('/')).apply()
+        get() = conf().optString("tmdb_api").ifEmpty { "https://api.themoviedb.org/3" }
+        set(v) = setConf("tmdb_api", v.trim().trimEnd('/'))
 
     var tmdbImage: String
-        get() = sp.getString("tmdb_image", "").orEmpty().ifEmpty { "https://image.tmdb.org/t/p" }
-        set(v) = sp.edit().putString("tmdb_image", v.trim().trimEnd('/')).apply()
+        get() = conf().optString("tmdb_image").ifEmpty { "https://image.tmdb.org/t/p" }
+        set(v) = setConf("tmdb_image", v.trim().trimEnd('/'))
 
     /** 有 nfo 也联网补齐缺的图 / 简介 */
     var fillMissing: Boolean
-        get() = sp.getBoolean("fill_missing", true)
-        set(v) = sp.edit().putBoolean("fill_missing", v).apply()
+        get() = conf().optBoolean("fill_missing", true)
+        set(v) = setConf("fill_missing", v)
+
+    /** OpenSubtitles API Key（在线搜字幕） */
+    var osKey: String
+        get() = conf().optString("os_key").ifEmpty { BuildConfig.OS_KEY }
+        set(v) = setConf("os_key", v.trim())
+
+    /** 在线字幕优先的语言（OpenSubtitles 的语言代码，逗号分隔） */
+    var osLangs: String
+        get() = conf().optString("os_langs").ifEmpty { "zh-cn,zh-tw,en" }
+        set(v) = setConf("os_langs", v.trim())
 
     /* ---------------------------------------------------------------- 存取 */
 
@@ -301,15 +335,107 @@ object MediaLibrary {
         folders.clear()
         titles.clear()
         val f = file()
-        if (!f.exists()) return
-        runCatching {
+        if (f.exists()) runCatching {
             val o = JSONObject(f.readText())
             o.optJSONArray("folders").objects().forEach { folders += LibFolder.fromJson(it) }
             o.optJSONArray("titles").objects().forEach { titles += LibTitle.fromJson(it) }
         }
+        // 文件夹以主设置（会同步）为准；老数据第一次搬过去
+        val synced = syncedFolders()
+        if (synced != null) {
+            folders.clear()
+            folders += synced
+            val ids = synced.map { it.id }.toSet()
+            titles.removeAll { it.folderId !in ids }
+        } else if (folders.isNotEmpty()) {
+            saveFolders()
+        }
+        lastShares = prefs?.libShares.orEmpty()
+        applyMarks()
+    }
+
+    private fun syncedFolders(): List<LibFolder>? {
+        val s = prefs?.libFolders.orEmpty()
+        if (s.isEmpty()) return null
+        return runCatching { JSONArray(s).objects().map(LibFolder::fromJson) }.getOrNull()
+    }
+
+    private fun saveFolders() {
+        val arr = JSONArray()
+        synchronized(lock) { folders.forEach { arr.put(it.toJson()) } }
+        prefs?.libFolders = arr.toString()
+    }
+
+    /* ---------------------------------------------------------------- 收藏 / 手动匹配（同步） */
+
+    private fun marks(): JSONObject = runCatching { JSONObject(prefs?.libMarks.orEmpty().ifEmpty { "{}" }) }.getOrDefault(JSONObject())
+
+    /** 把同步过来的收藏、锁定（手动改名 / 手动匹配）套到片上 */
+    private fun applyMarks() {
+        val m = marks()
+        if (m.length() == 0) return
+        synchronized(lock) {
+            for (t in titles) {
+                val o = m.optJSONObject(t.id) ?: continue
+                t.favorite = o.optBoolean("f", false)
+                t.locked = o.optBoolean("l", false)
+                if (t.locked) {
+                    o.optString("t").takeIf { it.isNotEmpty() }?.let { t.title = it }
+                    o.optInt("m", 0).takeIf { it > 0 }?.let { t.tmdbId = it }
+                }
+            }
+        }
+    }
+
+    private fun recordMark(t: LibTitle) {
+        val m = marks()
+        if (t.favorite || t.locked) {
+            m.put(t.id, JSONObject()
+                .put("f", t.favorite)
+                .put("l", t.locked)
+                .put("t", if (t.locked) t.title else "")
+                .put("m", if (t.locked) t.tmdbId else 0))
+        } else {
+            if (!m.has(t.id)) return
+            m.remove(t.id)
+        }
+        prefs?.libMarks = m.toString()
+    }
+
+    private var lastShares = ""
+
+    /**
+     * 另一台设备同步过来的变化：文件夹增删、共享改动、收藏 / 手动匹配。
+     * 返回新出现（或类型改了）的文件夹 id，调用方去扫描。
+     */
+    fun syncFromPrefs(): List<String> {
+        if (!loaded) return emptyList()
+        val shares = prefs?.libShares.orEmpty()
+        if (shares != lastShares) {
+            lastShares = shares
+            NetFs.dropAll()
+        }
+        val synced = syncedFolders() ?: return emptyList()
+        val fresh = ArrayList<String>()
+        var changed = false
+        synchronized(lock) {
+            for (f in synced) {
+                val old = folders.firstOrNull { it.id == f.id }
+                if (old == null || old.kind != f.kind || old.path != f.path) fresh += f.id
+            }
+            val ids = synced.map { it.id }.toSet()
+            if (folders.any { it.id !in ids } || fresh.isNotEmpty()) changed = true
+            folders.clear()
+            folders += synced
+            if (titles.removeAll { it.folderId !in ids }) changed = true
+        }
+        applyMarks()
+        if (changed) save()
+        return fresh
     }
 
     fun save() {
+        saveFolders()
         val o = JSONObject()
         synchronized(lock) {
             o.put("folders", JSONArray().also { a -> folders.forEach { a.put(it.toJson()) } })
@@ -438,6 +564,7 @@ object MediaLibrary {
             val i = titles.indexOfFirst { it.id == t.id }
             if (i >= 0) titles[i] = t else titles += t
         }
+        recordMark(t)
         save()
     }
 
@@ -555,10 +682,14 @@ object MediaLibrary {
                 if (m.seasonPosters.isEmpty()) m.seasonPosters = n.seasonPosters
             }
         }
+        // 下载过的在线字幕（file://）重扫时保留
+        val byId = existing.associateBy { it.id }
+        val kept = merged.map { m -> byId[m.id]?.let { keepLocalSubs(m, it) } ?: m }
         synchronized(lock) {
             titles.removeAll { it.folderId == f.id }
-            titles += merged
+            titles += kept
         }
+        applyMarks()
     }
 
     private fun applyFrom(dst: LibTitle, src: LibTitle) {
@@ -931,6 +1062,46 @@ object MediaLibrary {
         return t
     }
 
+    private fun mergeSubs(now: LibFile, old: LibFile?): LibFile {
+        val extra = old?.subs.orEmpty().filter { s -> s.uri.startsWith("file:") && now.subs.none { it.uri == s.uri } }
+        return if (extra.isEmpty()) now else now.copy(subs = now.subs + extra)
+    }
+
+    private fun keepLocalSubs(m: LibTitle, old: LibTitle): LibTitle {
+        m.files = m.files.map { f -> mergeSubs(f, old.files.firstOrNull { it.uri == f.uri }) }
+        m.episodes = m.episodes.map { e ->
+            val oe = old.episodes.firstOrNull { it.file.uri == e.file.uri }
+            if (oe == null) e else e.copy(file = mergeSubs(e.file, oe.file))
+        }
+        return m
+    }
+
+    /** 在线下载的字幕记到这个文件上，下次播放自动挂上 */
+    fun addSub(uri: String, sub: LibSub) {
+        var hit = false
+        synchronized(lock) {
+            for (t in titles) {
+                val fi = t.files.indexOfFirst { it.uri == uri }
+                if (fi >= 0) {
+                    val f = t.files[fi]
+                    t.files = t.files.toMutableList().also { it[fi] = f.copy(subs = f.subs.filter { s -> s.uri != sub.uri } + sub) }
+                    hit = true
+                    break
+                }
+                val ei = t.episodes.indexOfFirst { it.file.uri == uri }
+                if (ei >= 0) {
+                    val e = t.episodes[ei]
+                    t.episodes = t.episodes.toMutableList().also {
+                        it[ei] = e.copy(file = e.file.copy(subs = e.file.subs.filter { s -> s.uri != sub.uri } + sub))
+                    }
+                    hit = true
+                    break
+                }
+            }
+        }
+        if (hit) save()
+    }
+
     /** 增量扫描：同一部片、文件（地址 / 大小 / 修改时间）都没变，而且上次已经有资料 → 沿用上次的 */
     private fun reuse(sc: Scan, t: LibTitle): LibTitle? {
         val old = sc.prev[t.id] ?: return null
@@ -1160,7 +1331,8 @@ object MediaLibrary {
         .build()
 
     private fun needsScrape(t: LibTitle, force: Boolean): Boolean {
-        if (t.locked && !force) return false
+        // 手动匹配 / 改过名的：批量重新获取时也不动（单部「重新获取资料」走 scrape() 不经过这里）
+        if (t.locked) return false
         if (force) return true
         if (t.source == "none") return true
         if (t.source == "nfo" && fillMissing) {

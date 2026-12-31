@@ -317,7 +317,8 @@ class TvKeyboard(
             setTextColor(Ui.TEXT_FAINT)
             setTextSize(12f)
         })
-        root.addView(qrBox, LinearLayout.LayoutParams(dp(196), ViewGroup.LayoutParams.WRAP_CONTENT))
+        // 没有手机遥控服务的页面（比如媒体库）不显示扫码区
+        if (qrUrl().isNotEmpty()) root.addView(qrBox, LinearLayout.LayoutParams(dp(196), ViewGroup.LayoutParams.WRAP_CONTENT))
 
         /* ---- 右：预览 + 联想 + 键位 ---- */
         val right = LinearLayout(act).apply {

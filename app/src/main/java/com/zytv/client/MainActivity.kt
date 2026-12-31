@@ -8868,6 +8868,8 @@ class MainActivity : Activity() {
             "TMDB 接口地址：" + MediaLibrary.tmdbApi,
             "TMDB 图片地址：" + MediaLibrary.tmdbImage,
             "有 nfo 时联网补齐缺的海报 / 简介：" + if (MediaLibrary.fillMissing) "开" else "关",
+            "在线字幕 OpenSubtitles API Key：" + MediaLibrary.osKey.let { if (it.isEmpty()) "未填写" else it.take(4) + "…" + it.takeLast(3) },
+            "在线字幕语言：" + MediaLibrary.osLangs,
             "豆瓣兜底：" + if (prefs.serverUrl.isNotEmpty()) "走 LibreTV 服务器代理" else "没配置服务器，不可用",
             "清空海报 / 背景图缓存",
         )
@@ -8891,7 +8893,7 @@ class MainActivity : Activity() {
                 .show()
         }
         AlertDialog.Builder(this)
-            .setTitle("资料刮削（媒体库 / 夸克网盘）")
+            .setTitle("资料刮削与在线字幕（媒体库 / 夸克网盘）")
             .setItems(rows.toTypedArray()) { _, which ->
                 when (which) {
                     0 -> edit("TMDB API Key（v3 Key 或 v4 读取令牌）", MediaLibrary.tmdbKey, "themoviedb.org → 设置 → API") { MediaLibrary.tmdbKey = it }
@@ -8901,7 +8903,9 @@ class MainActivity : Activity() {
                         LibImages.clearDisk()
                     }
                     3 -> { MediaLibrary.fillMissing = !MediaLibrary.fillMissing; back() }
-                    4 -> back()
+                    4 -> edit("OpenSubtitles API Key（opensubtitles.com → API consumers 免费申请）", MediaLibrary.osKey, "") { MediaLibrary.osKey = it }
+                    5 -> edit("在线字幕语言（逗号分隔，按优先级）", MediaLibrary.osLangs, "zh-cn,zh-tw,en") { MediaLibrary.osLangs = it }
+                    6 -> back()
                     else -> { LibImages.clearDisk(); toast("已清空"); back() }
                 }
             }

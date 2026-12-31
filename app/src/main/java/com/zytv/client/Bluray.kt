@@ -258,7 +258,7 @@ class M2tsDataSource(private val upstream: DataSource) : DataSource {
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class BdMediaSourceFactory(
     private val base: MediaSource.Factory,
-    dataSourceFactory: DataSource.Factory,
+    private val dataSourceFactory: DataSource.Factory,
 ) : MediaSource.Factory {
     private val m2ts = ProgressiveMediaSource.Factory(
         M2tsDataSource.Factory(dataSourceFactory),
@@ -289,10 +289,31 @@ class BdMediaSourceFactory(
                 clips.forEach { c ->
                     b.add(m2ts.createMediaSource(MediaItem.fromUri(c.uri)), if (c.durationMs > 0) c.durationMs else C.TIME_UNSET)
                 }
-                return b.build()
+                val disc = b.build()
+                // 外挂 / 在线下载的字幕：和 DefaultMediaSourceFactory 一样，每条字幕一个源，合并进来
+                val subs = mediaItem.localConfiguration?.subtitleConfigurations.orEmpty()
+                if (subs.isEmpty()) return disc
+                return androidx.media3.exoplayer.source.MergingMediaSource(disc, *subs.map { subtitleSource(it) }.toTypedArray())
             }
         }
         if (path.endsWith(".m2ts") || path.endsWith(".mts")) return m2ts.createMediaSource(mediaItem)
         return base.createMediaSource(mediaItem)
+    }
+
+    private fun subtitleSource(cfg: MediaItem.SubtitleConfiguration): MediaSource {
+        val format = androidx.media3.common.Format.Builder()
+            .setSampleMimeType(cfg.mimeType)
+            .setLanguage(cfg.language)
+            .setSelectionFlags(cfg.selectionFlags)
+            .setRoleFlags(cfg.roleFlags)
+            .setLabel(cfg.label)
+            .setId(cfg.id)
+            .build()
+        val parsers = DefaultSubtitleParserFactory()
+        val extractors = ExtractorsFactory {
+            arrayOf(androidx.media3.extractor.text.SubtitleExtractor(parsers.create(format), format))
+        }
+        return ProgressiveMediaSource.Factory(dataSourceFactory, extractors)
+            .createMediaSource(MediaItem.fromUri(cfg.uri))
     }
 }

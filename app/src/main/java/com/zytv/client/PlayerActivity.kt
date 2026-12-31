@@ -19,6 +19,9 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.media3.common.MediaItem
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -137,6 +140,8 @@ class PlayerActivity : Activity() {
     private var seriesKey = ""
     /** 播放列表里有红果短剧的分集（伪地址 hongguo://…）：要挂弹幕层、退出时释放片源会话 */
     private var hasHongguo = false
+    /** 在线字幕等后台任务（退出播放页时取消） */
+    private val uiScope = kotlinx.coroutines.MainScope()
     /** 播放列表里有媒体库 / 网络共享的文件 */
     private var hasNas = false
     /** 手机上：触摸操作（单击呼出 / 收起控制条，双击左右快退快进、中间暂停），画面跟随旋转 */
@@ -1970,6 +1975,7 @@ class PlayerActivity : Activity() {
             }
         }
         items += "节目信息（画质 / 音频 / 文件）" to { showMediaInfo(wasPlaying) }
+        items += "在线搜字幕（OpenSubtitles）" to { searchOnlineSubs(wasPlaying) }
         if (danmaku != null) {
             items += danmakuLabel().replace("弹幕 ", "弹幕：") to { toggleDanmaku() }
             items += "弹幕设置（区域 / 位置 / 大小 / 数量 / 速度 / 透明度）" to { showDanmakuSettings(resumeAfter = wasPlaying) }
@@ -1981,7 +1987,7 @@ class PlayerActivity : Activity() {
             .setItems(items.map { it.first }.toTypedArray()) { d, which ->
                 reopened = items[which].first.let {
                     it.startsWith("倍速") || it.startsWith("弹幕设置") || it.startsWith("字幕") ||
-                        it.startsWith("音轨") || it.startsWith("节目信息")
+                        it.startsWith("音轨") || it.startsWith("节目信息") || it.startsWith("在线搜字幕")
                 }
                 items[which].second.invoke()
                 d.dismiss()
@@ -2122,6 +2128,86 @@ class PlayerActivity : Activity() {
                 showProgress()
             }
             .show()
+    }
+
+    /** 在线搜字幕：媒体库里的片按 TMDB id（剧集带季集号）搜，其余按片名 */
+    private fun searchOnlineSubs(resumeAfter: Boolean) {
+        val key = MediaLibrary.apply { initSettings(this@PlayerActivity) }.osKey
+        if (key.isEmpty()) {
+            toast("先到 设置 → 媒体库与刮削 → 在线字幕 填 OpenSubtitles API Key")
+            if (resumeAfter) player?.play()
+            return
+        }
+        val url = currentUrl()
+        val lib = if (hasNas) MediaLibrary.titleForFile(url) else null
+        val ep = lib?.episodes?.firstOrNull { it.file.uri == url }
+        val query = lib?.let { it.originalTitle.ifEmpty { it.title } } ?: seriesTitle.ifEmpty { labelFor(currentIndex) }
+        toast("正在搜「${lib?.title ?: query}」的字幕…")
+        uiScope.launch {
+            val r = withContext(Dispatchers.IO) {
+                runCatching {
+                    OnlineSubs.search(
+                        key, query, lib?.year ?: 0, lib?.tmdbId ?: 0,
+                        isEpisode = lib?.isTv == true, season = ep?.season ?: 0, episode = ep?.episode ?: 0,
+                        langs = MediaLibrary.osLangs,
+                    ).ifEmpty {
+                        // 按 TMDB id 没搜到：再按片名搜一次
+                        if ((lib?.tmdbId ?: 0) > 0) OnlineSubs.search(key, query, lib?.year ?: 0, 0, lib?.isTv == true, ep?.season ?: 0, ep?.episode ?: 0, MediaLibrary.osLangs) else emptyList()
+                    }
+                }
+            }
+            val hits = r.getOrNull()
+            if (hits == null || hits.isEmpty()) {
+                toast(if (hits == null) "搜索失败：${r.exceptionOrNull()?.message}" else "没找到字幕")
+                if (resumeAfter) player?.play()
+                return@launch
+            }
+            val labels = hits.take(30).map { "[${OnlineSubs.langLabel(it.lang)}] ${it.release.ifEmpty { it.fileName }} · ${it.downloads}" }
+            android.app.AlertDialog.Builder(this@PlayerActivity)
+                .setTitle("在线字幕（${hits.size}）")
+                .setItems(labels.toTypedArray()) { _, i -> attachOnlineSub(key, hits[i], resumeAfter) }
+                .setNegativeButton("取消") { _, _ -> if (resumeAfter) player?.play() }
+                .show()
+        }
+    }
+
+    private fun attachOnlineSub(key: String, hit: OnlineSubs.Hit, resumeAfter: Boolean) {
+        val url = currentUrl()
+        toast("正在下载字幕…")
+        uiScope.launch {
+            val r = withContext(Dispatchers.IO) { runCatching { OnlineSubs.download(this@PlayerActivity, key, hit) } }
+            val file = r.getOrNull()
+            val p = player
+            if (file == null || p == null) {
+                toast("字幕下载失败：${r.exceptionOrNull()?.message}")
+                if (resumeAfter) player?.play()
+                return@launch
+            }
+            val lang = if (hit.lang.startsWith("zh")) "zh" else hit.lang
+            val label = "在线 · " + OnlineSubs.langLabel(hit.lang)
+            val uri = android.net.Uri.fromFile(file)
+            if (hasNas) MediaLibrary.addSub(url, LibSub(uri.toString(), label, lang, OnlineSubs.mimeOf(file)))
+            val cur = p.currentMediaItem
+            if (cur != null) {
+                val cfg = MediaItem.SubtitleConfiguration.Builder(uri)
+                    .setMimeType(OnlineSubs.mimeOf(file))
+                    .setLanguage(lang)
+                    .setLabel(label)
+                    .setSelectionFlags(androidx.media3.common.C.SELECTION_FLAG_DEFAULT)
+                    .build()
+                val subs = cur.localConfiguration?.subtitleConfigurations.orEmpty() + cfg
+                val idx = p.currentMediaItemIndex
+                val pos = p.currentPosition
+                p.replaceMediaItem(idx, cur.buildUpon().setSubtitleConfigurations(subs).build())
+                p.seekTo(idx, pos)
+                p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+                    .setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_TEXT, false)
+                    .setPreferredTextLanguage(lang)
+                    .build()
+            }
+            toast("已加载字幕：$label")
+            if (resumeAfter) player?.play()
+        }
     }
 
     /** Infuse 的「信息」栏：片名、文件、画面、音频、字幕 */
@@ -2792,6 +2878,7 @@ class PlayerActivity : Activity() {
     }
 
     override fun onDestroy() {
+        uiScope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
         CrashLog.breadcrumb("关闭播放页")
         CrashLog.clearContext("")
         CrashLog.setContext("页面", "主界面")

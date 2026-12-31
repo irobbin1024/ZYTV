@@ -142,13 +142,27 @@ object NetFs {
     const val SCHEME = "nas"
     const val QUARK_ID = "quark"
 
-    private lateinit var sp: android.content.SharedPreferences
+    private var prefs: Prefs? = null
     private var app: Context? = null
     private val pool = ConcurrentHashMap<String, RemoteFs>()
 
+    /**
+     * 共享列表存在主设置里（lib_shares），手机 ⇄ 电视会同步；密码用 [Secrets] 加密后再存。
+     * 旧版本存在单独的 netshares 文件里：第一次启动时搬过来。
+     */
     fun init(ctx: Context) {
-        if (!::sp.isInitialized) sp = ctx.applicationContext.getSharedPreferences("netshares", Context.MODE_PRIVATE)
         if (app == null) app = ctx.applicationContext
+        if (prefs != null) return
+        val p = Prefs(ctx.applicationContext)
+        prefs = p
+        if (p.libShares.isEmpty()) {
+            val old = ctx.applicationContext.getSharedPreferences("netshares", Context.MODE_PRIVATE)
+            val list = old.getString("list", "").orEmpty()
+            if (list.isNotEmpty() && list != "[]") {
+                p.libShares = Secrets.mapSharePasswords(list) { Secrets.encrypt(it) }
+                old.edit().clear().apply()
+            }
+        }
     }
 
     /** 夸克网盘这个「共享」：登录后自动有 */
@@ -165,9 +179,11 @@ object NetFs {
     /* ---------------------------------------------------------------- 共享列表 */
 
     fun shares(): List<NetShare> {
-        if (!::sp.isInitialized) return emptyList()
-        val arr = runCatching { JSONArray(sp.getString("list", "[]")) }.getOrDefault(JSONArray())
-        return (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(NetShare::fromJson) }
+        val p = prefs ?: return emptyList()
+        val arr = runCatching { JSONArray(p.libShares.ifEmpty { "[]" }) }.getOrDefault(JSONArray())
+        return (0 until arr.length()).mapNotNull { i ->
+            arr.optJSONObject(i)?.let(NetShare::fromJson)?.let { s -> s.copy(password = Secrets.decrypt(s.password)) }
+        }
     }
 
     fun share(id: String): NetShare? = shares().firstOrNull { it.id == id }
@@ -185,8 +201,13 @@ object NetFs {
 
     private fun writeShares(list: List<NetShare>) {
         val arr = JSONArray()
-        list.forEach { arr.put(it.toJson()) }
-        sp.edit().putString("list", arr.toString()).apply()
+        list.forEach { arr.put(it.copy(password = Secrets.encrypt(it.password)).toJson()) }
+        prefs?.libShares = arr.toString()
+    }
+
+    /** 同步把共享改了（手机 ⇄ 电视）：已建立的连接全部作废，下次用新配置重连 */
+    fun dropAll() {
+        pool.keys.toList().forEach { drop(it) }
     }
 
     fun newId(): String = java.util.UUID.randomUUID().toString().replace("-", "").take(10)

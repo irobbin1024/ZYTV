@@ -877,6 +877,9 @@ class HongguoDataSource(private val fallback: DataSource.Factory) : DataSource {
             // 清单里的音视频分片：换回真实地址，带 B 站要求的 Referer / UA
             source = biliHttp()
             spec = dataSpec.buildUpon().setUri(Bili.realCdnUrl(uri)).build()
+        } else if (uri.scheme == "file") {
+            // 下载到本机的在线字幕
+            source = androidx.media3.datasource.FileDataSource()
         } else if (uri.scheme == NetFs.SCHEME) {
             // 局域网 / 网络共享（SMB、WebDAV、FTP、SFTP）：按偏移直接读文件
             source = NasDataSource()

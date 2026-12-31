@@ -92,6 +92,8 @@ class Prefs(ctx: Context) {
             "danmaku_opacity" to 'I', "danmaku_speed" to 'I',
             "home_bar_order" to 'S', "home_bar_hidden" to 'S',
             "quark_cookie" to 'S', "quark_name" to 'S', "quark_subs" to 'S',
+            // 媒体库：共享（密码本机加密，同步时解密传输）、加入库的文件夹、刮削设置、收藏 / 手动匹配
+            "lib_shares" to 'S', "lib_folders" to 'S', "lib_conf" to 'S', "lib_marks" to 'S',
         )
     }
 
@@ -568,6 +570,36 @@ class Prefs(ctx: Context) {
         get() = sp.getString("skipped_update_tag", "") ?: ""
         set(v) = sp.edit().putString("skipped_update_tag", v).apply()
 
+    /* ------------------------------------------------------------ 媒体库（同步） */
+
+    /** 网络共享列表（JSON 数组，password 字段已用 [Secrets] 加密） */
+    var libShares: String
+        get() = sp.getString("lib_shares", "") ?: ""
+        set(v) {
+            if (v != libShares) sp.edit().putString("lib_shares", v).stamp("lib_shares").apply()
+        }
+
+    /** 加入媒体库 / 夸克页的文件夹（JSON 数组） */
+    var libFolders: String
+        get() = sp.getString("lib_folders", "") ?: ""
+        set(v) {
+            if (v != libFolders) sp.edit().putString("lib_folders", v).stamp("lib_folders").apply()
+        }
+
+    /** 刮削设置（TMDB Key、反代地址、在线字幕 Key …，JSON 对象） */
+    var libConf: String
+        get() = sp.getString("lib_conf", "") ?: ""
+        set(v) {
+            if (v != libConf) sp.edit().putString("lib_conf", v).stamp("lib_conf").apply()
+        }
+
+    /** 每部片的收藏 / 锁定 / 手动匹配（JSON 对象，键是片的 id） */
+    var libMarks: String
+        get() = sp.getString("lib_marks", "") ?: ""
+        set(v) {
+            if (v != libMarks) sp.edit().putString("lib_marks", v).stamp("lib_marks").apply()
+        }
+
     /** 远端最新 tag（空表示已是最新或还没检查过） */
     var latestTag: String
         get() = sp.getString("latest_tag", "") ?: ""
@@ -878,7 +910,7 @@ class Prefs(ctx: Context) {
                 'B' -> sp.getBoolean(key, false)
                 'I' -> sp.getInt(key, 0)
                 'F' -> sp.getFloat(key, 0f).toDouble()
-                else -> sp.getString(key, "") ?: ""
+                else -> (sp.getString(key, "") ?: "").let { if (key == "lib_shares") Secrets.mapSharePasswords(it) { p -> Secrets.decrypt(p) } else it }
             }
             settings.put(key, JSONObject().put("v", v).put("t", sp.getLong("mt:$key", 0L)))
         }
@@ -948,7 +980,10 @@ class Prefs(ctx: Context) {
                         'B' -> e.putBoolean(key, r.optBoolean("v"))
                         'I' -> e.putInt(key, r.optInt("v"))
                         'F' -> e.putFloat(key, r.optDouble("v", 1.0).toFloat())
-                        else -> e.putString(key, r.optString("v", ""))
+                        else -> e.putString(
+                            key,
+                            r.optString("v", "").let { if (key == "lib_shares") Secrets.mapSharePasswords(it) { p -> Secrets.encrypt(p) } else it },
+                        )
                     }
                     e.putLong("mt:$key", rt)
                     changed = true
