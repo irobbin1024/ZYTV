@@ -73,20 +73,19 @@ object QuarkShares {
     }
 
     /**
-     * 添加订阅并第一次转存（阻塞）。返回订阅和转存后在媒体库里能直接打开的条目。
+     * 添加订阅并第一次转存（阻塞）。返回订阅；整理进夸克页由调用方触发媒体库扫描。
      */
-    fun add(ctx: Context, prefs: Prefs, quark: QuarkApi, url: String, progress: (String) -> Unit): Pair<Sub, List<QuarkLibrary.Entry>> {
+    fun add(ctx: Context, prefs: Prefs, quark: QuarkApi, url: String, progress: (String) -> Unit): Sub {
         val link = quark.parseShare(url) ?: throw QuarkApi.QuarkException("这不是夸克分享链接（应该形如 https://pan.quark.cn/s/xxxx）")
         list(prefs).firstOrNull { quark.parseShare(it.url)?.pwdId == link.pwdId }?.let { existing ->
             progress("这个分享已经订阅过，检查更新…")
             check(ctx, prefs, quark, existing)
-            val entries = QuarkLibrary.entries(ctx).filter { it.path.startsWith(existing.dirPath) }
-            return existing to entries
+            return existing
         }
         progress("正在打开分享…")
         val stoken = quark.shareToken(link)
         val (rawTitle, _, items) = shareRoot(quark, link, stoken)
-        val title = QuarkLibrary.cleanTitle(rawTitle).ifEmpty { rawTitle }.ifEmpty { "分享-${link.pwdId}" }
+        val title = MediaLibrary.parseName(rawTitle).title.ifEmpty { rawTitle }.ifEmpty { "分享-${link.pwdId}" }
             .replace('/', ' ').take(60)
         val dirPath = "/ZYTV/$title"
         progress("正在网盘里建目录 $dirPath …")
@@ -102,12 +101,11 @@ object QuarkShares {
             addedAt = System.currentTimeMillis(), lastCheck = System.currentTimeMillis(), lastNew = toSave.size,
         )
         save(prefs, list(prefs).filterNot { it.id == sub.id } + sub)
-        progress("正在整理到媒体库…")
-        val entries = QuarkLibrary.refreshDir(ctx, quark, dirFid, title, dirPath, "ZYTV")
-        return sub to entries
+        return sub
     }
 
     /** 检查一个订阅有没有更新，有就转存；返回新转存的文件数（阻塞） */
+    @Suppress("UNUSED_PARAMETER")
     fun check(ctx: Context, prefs: Prefs, quark: QuarkApi, sub: Sub): Int {
         val now = System.currentTimeMillis()
         val result = runCatching {
@@ -133,7 +131,6 @@ object QuarkShares {
                     saved += innerMissing.size
                 }
             }
-            if (saved > 0) QuarkLibrary.refreshDir(ctx, quark, sub.dirFid, sub.title, sub.dirPath, "ZYTV")
             saved
         }
         val updated = sub.copy(

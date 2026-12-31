@@ -2172,7 +2172,7 @@ class LibraryActivity : Activity() {
             prompt("夸克分享链接", "", hint = "https://pan.quark.cn/s/xxxx（带提取码的话一起贴上）") { url ->
                 if (url.isBlank()) return@prompt
                 quarkTask(status) { progress ->
-                    val (sub, _) = QuarkShares.add(this, prefs, Quark.api, url.trim(), progress)
+                    val sub = QuarkShares.add(this, prefs, Quark.api, url.trim(), progress)
                     progress("正在整理到夸克页…")
                     runOnUiThread { MediaLibrary.scan(listOf(MediaLibrary.ensureQuarkFolder().id), api = api) }
                     "已转存到 ${sub.dirPath}，正在整理（右上角看进度）"
@@ -2318,7 +2318,7 @@ class LibraryActivity : Activity() {
         val sameAccount = name.isNotEmpty() && name == prefs.quarkName
         if (!sameAccount) {
             // 换了账号：旧账号的片单清掉
-            QuarkLibrary.clear(this)
+            Quark.dropLegacyCache(this)
             MediaLibrary.removeShareData(NetFs.QUARK_ID)
             prefs.quarkScanAt = 0L
         }

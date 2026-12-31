@@ -298,10 +298,7 @@ class MainActivity : Activity() {
         foreground = true
         hideSystemUi()
         // 刚去系统设置里允许了「安装未知应用」：接着下载安装
-        if (updateAfterPermission && ::prefs.isInitialized) {
-            updateAfterPermission = false
-            if (Updater.canInstall(this)) root.post { startUpdate() } else toast("还没允许安装未知应用，更新已取消")
-        }
+        if (::prefs.isInitialized) updateFlow.onResume()
         // 手机：回到前台就和电视同步一次（看完一集回来，进度马上到电视上）
         if (::prefs.isInitialized) autoSync()
         // 从播放器回来：把「看到哪了」刷新到当前界面上
@@ -337,7 +334,6 @@ class MainActivity : Activity() {
         when (currentScreen) {
             "recommend" -> showRecommend(autoFocus = false)
             "hongguo" -> showHongguo()
-            "quark" -> showQuark()
             "bili" -> showBili()
             "browse" -> showBrowse()
             "history" -> showHistoryCards()
@@ -372,6 +368,7 @@ class MainActivity : Activity() {
      * BACK 的层级回退：详情/片源/设置/直播 都退回上一层，
      * 只有最外层（推荐首页）才真的退出。以前任何界面按返回都直接杀掉应用。
      */
+    @Deprecated("Deprecated in Java")
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
         when (currentScreen) {
@@ -383,7 +380,6 @@ class MainActivity : Activity() {
             "detail" -> backFromDetail()
             "browse" -> showRecommend()
             "hongguo" -> showRecommend()
-            "quark" -> if (qkFromSetup) { qkFromSetup = false; showSetup() } else showRecommend()
             "bili" -> if (blFromSetup) { blFromSetup = false; showSetup() } else showRecommend()
             "bilivideo" -> backFromBiliVideo()
             "biliseason" -> backFromBiliSeason()
@@ -590,7 +586,7 @@ class MainActivity : Activity() {
                 et.requestFocus()
                 et.postDelayed({
                     (getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager)
-                        ?.showSoftInput(et, InputMethodManager.SHOW_FORCED)
+                        ?.showSoftInput(et, 0) // 用户主动选的系统输入法：显式请求即可（SHOW_FORCED 已废弃）
                 }, 120)
             },
         ).also { tvKeyboard = it }
@@ -1516,10 +1512,6 @@ class MainActivity : Activity() {
     @Deprecated("系统文件选择器仍走 startActivityForResult")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == REQ_QUARK_LOGIN) {
-            if (resultCode == RESULT_OK) onQuarkLogin(data)
-            return
-        }
         if (requestCode == REQ_SCAN) {
             if (resultCode == RESULT_OK) data?.getStringExtra(ScanActivity.EXTRA_TEXT)?.let { onScanned(it) }
             return
@@ -1545,7 +1537,6 @@ class MainActivity : Activity() {
     private fun showSetup() {
         currentScreen = "setup"
         blFromSetup = false
-        qkFromSetup = false
         val hasServer = prefs.serverUrl.isNotEmpty()
         if (prefs.serverUrl.isNotEmpty()) showSetupCompact() else showServerSettings()
     }
@@ -1614,115 +1605,13 @@ class MainActivity : Activity() {
             refreshUpdateHints()
         }
     }
-    /* --------------------------------------------------------- 应用内更新 */
+    /* --------------------------------------------------------- 应用内更新（见 UpdateFlow.kt） */
 
-    /** 这次启动已经弹过更新提示（每次启动最多弹一次） */
-    private var updatePrompted = false
-    /** 去系统设置里允许「安装未知应用」了：回来后接着装 */
-    private var updateAfterPermission = false
-    @Volatile
-    private var updateCancelled = false
+    private val updateFlow by lazy { UpdateFlow(this, prefs) { showUpdateDetail() } }
 
-    private fun promptUpdate(tag: String) {
-        if (updatePrompted || isFinishing) return
-        if (!UpdateChecker.isNewer(tag, BuildConfig.VERSION_NAME)) return
-        if (prefs.skippedUpdateTag == tag) return
-        updatePrompted = true
-        val notes = prefs.latestNotes.trim().ifEmpty { "（这个版本没有写更新说明）" }.let { if (it.length > 1200) it.take(1200) + "…" else it }
-        val size = prefs.latestApkSize.takeIf { it > 0 }?.let { " · 安装包 %.1f MB".format(it / 1048576.0) }.orEmpty()
-        AlertDialog.Builder(this)
-            .setTitle("发现新版本 $tag")
-            .setMessage("当前 ${BuildConfig.VERSION_NAME}$size\n\n$notes")
-            .setPositiveButton("立即更新") { _, _ -> startUpdate() }
-            .setNeutralButton("跳过这个版本") { _, _ ->
-                prefs.skippedUpdateTag = tag
-                toast("不再提醒 $tag（首页右上角仍可更新）")
-            }
-            .setNegativeButton("稍后", null)
-            .show()
-    }
+    private fun promptUpdate(tag: String) = updateFlow.prompt(tag)
 
-    /** 下载最新 APK 并安装；没有 APK 附件时退回扫码下载 */
-    private fun startUpdate() {
-        val url = prefs.latestApkUrl
-        val tag = prefs.latestTag
-        if (url.isEmpty() || tag.isEmpty()) {
-            showUpdateDetail()
-            return
-        }
-        if (!Updater.canInstall(this)) {
-            AlertDialog.Builder(this)
-                .setTitle("需要允许安装更新")
-                .setMessage("第一次应用内更新，需要在接下来的系统页面里允许 ZYTV「安装未知应用」，然后按返回键回到 ZYTV，会自动继续。")
-                .setPositiveButton("去允许") { _, _ ->
-                    updateAfterPermission = true
-                    Updater.openInstallPermission(this)
-                }
-                .setNegativeButton("取消", null)
-                .show()
-            return
-        }
-        val bar = android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 1000
-            isIndeterminate = true
-        }
-        val label = TextView(this).apply {
-            setTextColor(Ui.TEXT_DIM)
-            setTextSize(14f)
-            text = "正在连接 GitHub…"
-            setPadding(0, dp(10), 0, 0)
-        }
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(24), dp(16), dp(24), dp(4))
-            addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(16)))
-            addView(label)
-        }
-        updateCancelled = false
-        val dlg = AlertDialog.Builder(this)
-            .setTitle("下载 ZYTV $tag")
-            .setView(box)
-            .setCancelable(false)
-            .setNegativeButton("取消") { _, _ -> updateCancelled = true }
-            .show()
-        scope.launch {
-            val r = withContext(Dispatchers.IO) {
-                runCatching {
-                    Updater.download(this@MainActivity, url, tag, prefs.latestApkSize, { done, total ->
-                        runOnUiThread {
-                            if (total > 0) {
-                                bar.isIndeterminate = false
-                                bar.progress = (done * 1000 / total).toInt()
-                                label.text = "%.1f / %.1f MB".format(done / 1048576.0, total / 1048576.0)
-                            } else {
-                                label.text = "%.1f MB".format(done / 1048576.0)
-                            }
-                        }
-                    }, { updateCancelled })
-                }
-            }
-            runCatching { dlg.dismiss() }
-            val apk = r.getOrNull()
-            if (apk == null) {
-                if (!updateCancelled) {
-                    AlertDialog.Builder(this@MainActivity)
-                        .setTitle("下载失败")
-                        .setMessage((r.exceptionOrNull()?.message ?: "未知错误") + "\n\n可以稍后再试，或用手机扫码下载后用 U 盘安装。")
-                        .setPositiveButton("重试") { _, _ -> startUpdate() }
-                        .setNeutralButton("扫码下载") { _, _ -> showUpdateDetail() }
-                        .setNegativeButton("取消", null)
-                        .show()
-                }
-                return@launch
-            }
-            try {
-                toast("下载完成，正在安装…")
-                Updater.install(this@MainActivity, apk)
-            } catch (e: Exception) {
-                toast("安装失败：${e.message ?: e.javaClass.simpleName}")
-            }
-        }
-    }
+    private fun startUpdate() = updateFlow.start()
 
     /* --------------------------------------------------------- 更新提示 */
 
@@ -6598,544 +6487,6 @@ class MainActivity : Activity() {
         blBackToPrevious()
     }
 
-    /* --------------------------------------------------------------- 夸克网盘 */
-
-    private val REQ_QUARK_LOGIN = 1004
-    /** 从设置页的「账号」进来：返回 / 登录成功后都回到设置页 */
-    private var qkFromSetup = false
-    /** 左栏页签：all / 某个分类名 / search / share / account */
-    private var qkTab = "all"
-    private var qkQuery = ""
-    private var qkSelection = 0
-    private var qkCards = ArrayList<View>()
-    private var qkStatus: TextView? = null
-    /** 后台任务（扫描、豆瓣分类、转存分享）：一次只跑一个 */
-    private var qkJob: Job? = null
-    private var qkProgress = ""
-    private var qkError = ""
-
-    /**
-     * 夸克网盘页：和红果短剧页同一套布局。左栏是分类（按豆瓣归类：电影 / 美剧 / 日剧 / 动漫……）、
-     * 搜索、分享链接、账号；右栏是海报网格。点海报进 ZYTV 的详情页，看过的会出现在首页最近观看 / 收藏 / 追剧。
-     */
-    private fun showQuark() {
-        currentScreen = "quark"
-        val phone = isPhone
-        val logged = Quark.loggedIn
-        val entries = if (logged) QuarkLibrary.entries(this) else emptyList()
-        val cats = QuarkLibrary.categories(entries)
-        if (!logged) qkTab = "account"
-        else if (qkTab !in setOf("all", "search", "share", "account") && qkTab !in cats) qkTab = "all"
-
-        val rowRoot = LinearLayout(this).apply {
-            orientation = if (phone) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
-            setPadding(dp(if (phone) 12 else 40), dp(if (phone) 12 else 22), dp(if (phone) 12 else 40), dp(16))
-            setBackgroundColor(Ui.BG)
-        }
-
-        /* ---- 左栏 ---- */
-        val left = LinearLayout(this).apply {
-            orientation = if (phone) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
-            gravity = if (phone) Gravity.CENTER_VERTICAL else Gravity.NO_GRAVITY
-        }
-        // 手机上有底部 Tab，不需要返回按钮
-        if (!phone) left.addView(button("返回") { showRecommend() }, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)))
-        if (!phone) left.addView(TextView(this).apply {
-            text = "夸克网盘"
-            setTextSize(24f)
-            setTextColor(TEXT_COLOR)
-            setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
-            setPadding(dp(4), dp(14), 0, dp(2))
-        })
-        if (!phone && logged && prefs.quarkName.isNotEmpty()) left.addView(TextView(this).apply {
-            text = prefs.quarkName
-            setTextSize(12f)
-            setTextColor(Ui.TEXT_FAINT)
-            setPadding(dp(4), 0, 0, dp(6))
-        })
-        val tabs = ArrayList<Pair<String, String>>()
-        if (logged) {
-            tabs += "all" to "全部 ${entries.size}"
-            cats.forEach { c -> tabs += c to "$c ${entries.count { it.displayCategory == c }}" }
-            tabs += "search" to "搜索"
-            tabs += "share" to "分享链接"
-            tabs += "account" to "账号 / 扫描"
-        } else {
-            tabs += "account" to "登录"
-        }
-        var activeRow: View? = null
-        val tabBox = LinearLayout(this).apply {
-            orientation = if (phone) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
-        }
-        tabs.forEach { (id, label) ->
-            val active = id == qkTab
-            val tv = TextView(this).apply {
-                text = label
-                setTextSize(16f)
-                isSingleLine = true
-                setPadding(dp(16), 0, dp(12), 0)
-                gravity = Gravity.CENTER_VERTICAL
-                isFocusable = true
-                isFocusableInTouchMode = true
-                setTextColor(if (active) TEXT_COLOR else Ui.TEXT_DIM)
-                if (active) setTypeface(typeface, Typeface.BOLD)
-                setOnClickListener { selectQuarkTab(id) }
-            }
-            applyFocusStyle(
-                tv,
-                if (active) Ui.SURFACE_HI else Color.TRANSPARENT,
-                tv,
-                if (active) TEXT_COLOR else Ui.TEXT_DIM,
-                Ui.FOCUS,
-                focusScale = 1.03f,
-                inset = 2,
-                focusedText = Ui.BG,
-            )
-            tabBox.addView(tv, if (phone) {
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(42)).apply { leftMargin = dp(4) }
-            } else {
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44))
-            })
-            if (active) activeRow = tv
-        }
-        if (phone) {
-            left.addView(tabBox)
-            rowRoot.addView(hScroll(left))
-        } else {
-            // 分类多的时候左栏也要能滚
-            left.addView(ScrollView(this).apply {
-                isVerticalScrollBarEnabled = false
-                isFocusable = false
-                addView(tabBox)
-            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-            rowRoot.addView(left, LinearLayout.LayoutParams(dp(190), ViewGroup.LayoutParams.MATCH_PARENT))
-        }
-
-        /* ---- 右栏 ---- */
-        val right = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(if (phone) 0 else 28), dp(if (phone) 8 else 0), 0, 0)
-        }
-        val status = TextView(this).apply {
-            setTextSize(13f)
-            setPadding(dp(4), dp(6), 0, dp(4))
-        }
-        qkStatus = status
-        var firstFocus: View? = null
-        qkCards = ArrayList()
-        when (qkTab) {
-            "account" -> {
-                right.addView(status)
-                firstFocus = buildQuarkAccount(right, logged)
-            }
-            "share" -> {
-                right.addView(status)
-                firstFocus = buildQuarkShares(right)
-            }
-            "search" -> {
-                val kw = field("按 OK 输入片名（只搜你网盘里扫到的）", qkQuery, autoIme = false)
-                (kw as? NoScrollEditText)?.kbSuggest = true
-                kw.imeOptions = EditorInfo.IME_ACTION_SEARCH or
-                    EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
-                val submit = {
-                    (getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager)
-                        ?.hideSoftInputFromWindow(root.windowToken, 0)
-                    qkQuery = kw.text.toString().trim()
-                    qkSelection = 0
-                    showQuark()
-                }
-                kw.setOnEditorActionListener { _, actionId, _ ->
-                    if (actionId == EditorInfo.IME_ACTION_SEARCH) {
-                        submit()
-                        true
-                    } else {
-                        false
-                    }
-                }
-                val row = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                }
-                row.addView(kw, LinearLayout.LayoutParams(0, dp(56), 1f))
-                val btn = button("搜索", primary = true) { submit() }
-                row.addView(btn, LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(56)).apply { leftMargin = dp(10) })
-                right.addView(row)
-                right.addView(status)
-                val hits = QuarkLibrary.search(entries, qkQuery)
-                right.addView(quarkGrid(hits, phone), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-                firstFocus = qkCards.getOrNull(qkSelection.coerceIn(0, (qkCards.size - 1).coerceAtLeast(0)))
-                    ?: if (qkQuery.isBlank()) kw else btn
-            }
-            else -> {
-                right.addView(status)
-                val list = if (qkTab == "all") entries else entries.filter { it.displayCategory == qkTab }
-                right.addView(quarkGrid(list.sortedByDescending { it.updatedAt }, phone),
-                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-                firstFocus = qkCards.getOrNull(qkSelection.coerceIn(0, (qkCards.size - 1).coerceAtLeast(0)))
-            }
-        }
-        rowRoot.addView(right, if (phone) {
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-        } else {
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
-        })
-
-        setScreen(rowRoot, focusFirst = false)
-        updateQuarkStatus()
-        val target = firstFocus ?: activeRow
-        rowRoot.post { target?.requestFocus() }
-
-        // 登录后第一次进来：自动扫一遍网盘；之后 12 小时自动重扫一次（顺带检查分享订阅的更新）
-        if (logged && qkJob?.isActive != true) {
-            val age = System.currentTimeMillis() - prefs.quarkScanAt
-            if (prefs.quarkScanAt == 0L || age > 12 * 60 * 60_000L) startQuarkScan(quiet = entries.isNotEmpty())
-        }
-    }
-
-    private fun selectQuarkTab(id: String) {
-        if (id == qkTab) {
-            qkCards.getOrNull(0)?.requestFocus()
-            return
-        }
-        qkTab = id
-        qkSelection = 0
-        showQuark()
-    }
-
-    /** 海报网格（一次画完：网盘里的片子数量有限，不需要续页） */
-    private fun quarkGrid(list: List<QuarkLibrary.Entry>, phone: Boolean): ScrollView {
-        val dm = resources.displayMetrics
-        val rightDp = dm.widthPixels / dm.density - (if (phone) 40f else 80f + 190f + 28f)
-        val cols = ((rightDp + 22f) / 154f).toInt().coerceIn(3, 12)
-        val rowsBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            clipChildren = false
-            clipToPadding = false
-            setPadding(dp(8), dp(8), dp(8), dp(40))
-        }
-        val sc = ScrollView(this).apply {
-            isVerticalScrollBarEnabled = false
-            isFocusable = false
-            descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
-            addView(rowsBox)
-        }
-        var row: LinearLayout? = null
-        list.take(800).forEachIndexed { i, e ->
-            if (i % cols == 0) {
-                row = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    clipChildren = false
-                    clipToPadding = false
-                    setPadding(0, dp(14), 0, dp(10))
-                }
-                rowsBox.addView(row)
-            }
-            val card = posterCard(
-                cover = e.poster,
-                title = e.title,
-                rating = e.rating,
-                sub = if (e.series) "${e.displayCategory} · ${e.episodes.size} 集" else e.displayCategory + if (e.year.isNotEmpty()) " · ${e.year}" else "",
-                onFocus = { qkSelection = i },
-                onClick = {
-                    qkSelection = i
-                    openDetail(Quark.toSearchItem(e), from = "quark")
-                },
-            )
-            row?.addView(card)
-            qkCards.add(card)
-        }
-        val sel = qkSelection
-        if (sel > 0) sc.post {
-            val card = qkCards.getOrNull(sel) ?: return@post
-            (card.parent as? View)?.let { r -> sc.scrollTo(0, (r.top - dp(40)).coerceAtLeast(0)) }
-        }
-        return sc
-    }
-
-    private fun updateQuarkStatus() {
-        val st = qkStatus ?: return
-        val busy = qkJob?.isActive == true
-        val entries = if (Quark.loggedIn) QuarkLibrary.entries(this) else emptyList()
-        st.text = when {
-            busy && qkProgress.isNotEmpty() -> qkProgress
-            qkError.isNotEmpty() -> qkError
-            !Quark.loggedIn -> "还没登录夸克网盘"
-            qkTab == "search" -> when {
-                qkQuery.isBlank() -> "在网盘里已扫描到的 ${entries.size} 部里找"
-                else -> "「$qkQuery」：${QuarkLibrary.search(entries, qkQuery).size} 部"
-            }
-            qkTab == "share" -> "贴一个夸克分享链接：转存到你网盘的 /ZYTV 目录，之后分享里有新集会自动跟进"
-            qkTab == "account" -> if (prefs.quarkScanAt > 0) "上次扫描：${fmtTime(prefs.quarkScanAt)}" else "还没扫描过网盘"
-            entries.isEmpty() -> "网盘里还没扫到视频：到「账号 / 扫描」重新扫描，或在「分享链接」里转存"
-            else -> "共 ${entries.size} 部 · 上次扫描 ${fmtTime(prefs.quarkScanAt)}" +
-                QuarkLibrary.pendingLookups(this).let { if (it > 0) " · $it 部待查豆瓣分类" else "" }
-        }
-        st.setTextColor(if (qkError.isNotEmpty() && !busy) Ui.DANGER else Ui.TEXT_FAINT)
-    }
-
-    private fun fmtTime(t: Long): String =
-        if (t <= 0) "—" else java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.CHINA).format(java.util.Date(t))
-
-    private fun quarkProgress(msg: String) = runOnUiThread {
-        qkProgress = msg
-        if (currentScreen == "quark") updateQuarkStatus()
-    }
-
-    /** 跑一个夸克后台任务；结束后（还在夸克页的话）重画页面 */
-    private fun runQuarkTask(block: suspend () -> Unit) {
-        if (qkJob?.isActive == true) {
-            toast("夸克网盘还有任务在进行：${qkProgress.ifEmpty { "请稍等" }}")
-            return
-        }
-        qkError = ""
-        qkJob = scope.launch {
-            try {
-                block()
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                qkError = Quark.readableFailure(e, "操作")
-            }
-            qkProgress = ""
-            qkJob = null
-            if (currentScreen == "quark") showQuark()
-        }
-        updateQuarkStatus()
-    }
-
-    /** 扫描整个网盘 → 归类 → 查豆瓣分类。先把分享订阅的更新拉过来，扫描结果就是最新的 */
-    private fun startQuarkScan(quiet: Boolean = false) {
-        if (quiet && qkJob?.isActive == true) return
-        runQuarkTask {
-            val n = withContext(Dispatchers.IO) {
-                quarkProgress("检查分享订阅有没有更新…")
-                runCatching { QuarkShares.checkDue(this@MainActivity, prefs, Quark.api) }
-                QuarkLibrary.scan(this@MainActivity, Quark.api) { quarkProgress(it) }.size
-            }
-            prefs.quarkScanAt = System.currentTimeMillis()
-            if (!quiet && currentScreen != "quark") toast("夸克网盘扫描完成：$n 部")
-            if (currentScreen == "quark" && qkTab != "account") showQuark()
-            classifyQuark()
-        }
-    }
-
-    /** 给还没分类的条目查豆瓣（走 LibreTV 服务器的代理）；网络问题时留着下次再查 */
-    private suspend fun classifyQuark() {
-        if (QuarkLibrary.pendingLookups(this) == 0) return
-        try {
-            withContext(Dispatchers.IO) { QuarkLibrary.classify(this@MainActivity, api) { quarkProgress(it) } }
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            qkError = "豆瓣分类没查完（${describe(e)}），先按「电影 / 电视剧」显示，下次扫描时接着查"
-        }
-    }
-
-    /** 账号区：登录 / 当前账号、重新扫描、补豆瓣分类、退出 */
-    private fun buildQuarkAccount(right: LinearLayout, logged: Boolean): View? {
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(4), dp(10), dp(4), dp(24))
-        }
-        fun note(t: String) = box.addView(TextView(this).apply {
-            text = t
-            setTextSize(14f)
-            setTextColor(Ui.TEXT_DIM)
-            setPadding(0, dp(6), 0, dp(6))
-            setLineSpacing(0f, 1.25f)
-        })
-        fun btn(label: String, primary: Boolean = false, onClick: () -> Unit): View {
-            val b = button(label, primary) { onClick() }
-            box.addView(b, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(52)).apply { topMargin = dp(10) })
-            return b
-        }
-        val first: View
-        if (!logged) {
-            note(if (isPhone) "点下面的按钮，再点「打开夸克 App 授权」，在夸克 App 里确认登录后回到 ZYTV 即可。没装夸克 App 的话可以改用网页登录（手机号验证码）。"
-                else "会显示夸克官方的登录二维码，用手机夸克 App 扫一扫并确认即可；也可以改用网页登录。")
-            note("手机和电视已经配对同步的话，在任意一端登录，另一端会自动同步登录态。")
-            first = btn(if (isPhone) "用夸克 App 登录" else "扫码登录", primary = true) { openQuarkLogin() }
-        } else {
-            note("已登录：${prefs.quarkName.ifEmpty { "夸克用户" }}")
-            val entries = QuarkLibrary.entries(this)
-            note("媒体库：${entries.size} 部（剧 ${entries.count { it.series }} · 电影 ${entries.count { !it.series }}）" +
-                QuarkLibrary.pendingLookups(this).let { if (it > 0) "，$it 部还没查豆瓣分类" else "" })
-            first = btn("重新扫描网盘", primary = true) { startQuarkScan() }
-            if (QuarkLibrary.pendingLookups(this) > 0) btn("补查豆瓣分类") { runQuarkTask { classifyQuark() } }
-            btn("重新登录 / 换账号") { openQuarkLogin() }
-            btn("退出登录") {
-                AlertDialog.Builder(this)
-                    .setTitle("退出夸克网盘？")
-                    .setMessage("会清掉本机的登录态和媒体库（网盘里的文件不受影响）。配对的另一端同步后也会退出。")
-                    .setPositiveButton("退出") { _, _ ->
-                        qkJob?.cancel()
-                        qkJob = null
-                        Quark.logout(this)
-                        requestSync()
-                        showQuark()
-                    }
-                    .setNegativeButton("取消", null)
-                    .show()
-            }
-            note("扫描规则：一个文件夹里多数文件名带集数（S01E02、EP02、第2集、02）就当一部剧；「Season 2 / 第二季」这类文件夹按上一级的剧名 + 第 N 季；其余视频各算一部电影。分类按豆瓣：电影、国产剧、美剧、英剧、日剧、韩剧、港台剧、动漫、综艺、纪录片。")
-        }
-        right.addView(ScrollView(this).apply {
-            isVerticalScrollBarEnabled = false
-            isFocusable = false
-            addView(box)
-        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-        return first
-    }
-
-    private fun openQuarkLogin() {
-        startActivityForResult(Intent(this, QuarkLoginActivity::class.java), REQ_QUARK_LOGIN)
-    }
-
-    private fun onQuarkLogin(data: Intent?) {
-        val cookie = data?.getStringExtra(QuarkLoginActivity.EXTRA_COOKIE).orEmpty()
-        if (cookie.isEmpty()) return
-        val name = data?.getStringExtra(QuarkLoginActivity.EXTRA_NAME).orEmpty()
-        val sameAccount = name.isNotEmpty() && name == prefs.quarkName
-        if (!sameAccount) QuarkLibrary.clear(this)
-        prefs.quarkCookie = cookie
-        prefs.quarkName = name
-        if (!sameAccount) prefs.quarkScanAt = 0L
-        toast("已登录夸克：${name.ifEmpty { "夸克用户" }}")
-        requestSync()
-        qkTab = "all"
-        qkError = ""
-        if (qkFromSetup) {
-            qkFromSetup = false
-            showSetup()
-            return
-        }
-        // showQuark 发现还没扫描过会自动开始扫描
-        showQuark()
-    }
-
-    /** 分享链接区：输入框 + 订阅列表 */
-    private fun buildQuarkShares(right: LinearLayout): View? {
-        val kw = field("粘贴分享链接，例如 https://pan.quark.cn/s/abcd 提取码 1234", "", autoIme = false)
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        row.addView(kw, LinearLayout.LayoutParams(0, dp(56), 1f))
-        val add = button("转存并订阅", primary = true) { addQuarkShare(kw.text.toString()) }
-        row.addView(add, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(56)).apply { leftMargin = dp(10) })
-        if (isPhone) {
-            row.addView(button("扫码") { startScan() }, LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(56)).apply { leftMargin = dp(8) })
-        }
-        right.addView(row)
-
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(10), 0, dp(24))
-        }
-        val subs = QuarkShares.list(prefs).sortedByDescending { it.addedAt }
-        box.addView(sectionLabel(if (subs.isEmpty()) "还没有订阅的分享" else "已订阅 ${subs.size} 个分享（每 6 小时自动检查更新）"))
-        subs.forEach { s ->
-            val line = buildString {
-                append(s.title)
-                append("  ·  ")
-                append(if (s.lastCheck > 0) "检查于 ${fmtTime(s.lastCheck)}" else "未检查")
-                if (s.lastNew > 0) append("，新增 ${s.lastNew} 个")
-                if (s.error.isNotEmpty()) append("  ·  ⚠ ${s.error}")
-            }
-            box.addView(button(line) { quarkShareMenu(s) }, LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(52)).apply { topMargin = dp(8) })
-        }
-        if (subs.isNotEmpty()) {
-            box.addView(button("全部立即检查更新") {
-                runQuarkTask {
-                    val n = withContext(Dispatchers.IO) {
-                        quarkProgress("正在检查 ${subs.size} 个分享…")
-                        QuarkShares.checkDue(this@MainActivity, prefs, Quark.api, force = true)
-                    }
-                    toast(if (n > 0) "转存了 $n 个新文件" else "分享都没有更新")
-                    classifyQuark()
-                }
-            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(52)).apply { topMargin = dp(16) })
-        }
-        box.addView(TextView(this).apply {
-            text = "电视上输入链接不方便的话：在手机 ZYTV 里粘贴或扫码添加，配对同步后电视这边的媒体库会在下次扫描时出现。" +
-                "转存会占用你自己网盘的空间。"
-            setTextSize(12f)
-            setTextColor(Ui.TEXT_FAINT)
-            setPadding(0, dp(16), 0, 0)
-        })
-        right.addView(ScrollView(this).apply {
-            isVerticalScrollBarEnabled = false
-            isFocusable = false
-            addView(box)
-        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-        return kw
-    }
-
-    /** 从一段文字里取出分享链接和提取码（「链接 提取码：xxxx」「链接?pwd=xxxx」都行） */
-    private fun normalizeQuarkShare(raw: String): String? {
-        val url = Regex("https?://pan\\.quark\\.cn/s/[^\\s，。]+").find(raw)?.value ?: return null
-        if (url.contains("pwd=")) return url
-        val code = Regex("(?:提取码|密码|pwd|code)\\s*[:：=]?\\s*([A-Za-z0-9]{4})").find(raw)?.groupValues?.get(1)
-        return if (code == null) url else url + (if (url.contains('?')) "&" else "?") + "pwd=" + code
-    }
-
-    private fun addQuarkShare(raw: String) {
-        val url = normalizeQuarkShare(raw)
-        if (url == null) {
-            toast("没找到夸克分享链接（https://pan.quark.cn/s/…）")
-            return
-        }
-        if (!Quark.loggedIn) {
-            toast("先登录夸克网盘")
-            return
-        }
-        (getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager)
-            ?.hideSoftInputFromWindow(root.windowToken, 0)
-        runQuarkTask {
-            val (sub, list) = withContext(Dispatchers.IO) {
-                QuarkShares.add(this@MainActivity, prefs, Quark.api, url) { quarkProgress(it) }
-            }
-            requestSync()
-            toast("已转存到 ${sub.dirPath}" + if (list.isEmpty()) "（没找到视频文件）" else "，${list.size} 部")
-            classifyQuark()
-            if (list.size == 1 && currentScreen == "quark") {
-                val e = QuarkLibrary.entry(this@MainActivity, list[0].id) ?: list[0]
-                qkJob = null
-                openDetail(Quark.toSearchItem(e), from = "quark")
-            } else {
-                qkTab = "all"
-            }
-        }
-    }
-
-    private fun quarkShareMenu(s: QuarkShares.Sub) {
-        AlertDialog.Builder(this)
-            .setTitle(s.title)
-            .setItems(arrayOf("打开", "立即检查更新", "取消订阅（已转存的文件保留）")) { _, which ->
-                when (which) {
-                    0 -> {
-                        val e = QuarkLibrary.entries(this).firstOrNull { it.path.startsWith(s.dirPath) }
-                        if (e != null) openDetail(Quark.toSearchItem(e), from = "quark") else toast("媒体库里还没有，先检查更新或重新扫描")
-                    }
-                    1 -> runQuarkTask {
-                        quarkProgress("正在检查「${s.title}」…")
-                        val n = withContext(Dispatchers.IO) { QuarkShares.check(this@MainActivity, prefs, Quark.api, s) }
-                        toast(if (n > 0) "转存了 $n 个新文件" else "没有更新")
-                    }
-                    else -> {
-                        QuarkShares.remove(prefs, s.id)
-                        requestSync()
-                        showQuark()
-                    }
-                }
-            }
-            .show()
-    }
-
     /* --------------------------------------------------------------- 手机端 ⇄ 电视：配对、同步、遥控 */
 
     /**
@@ -7835,6 +7186,11 @@ class MainActivity : Activity() {
             }
             return
         }
+        // 夸克网盘的老条目（旧版夸克页的收藏 / 记录）：统一进新的夸克页
+        if (Quark.isQuarkItem(item)) {
+            openQuarkHome()
+            return
+        }
         if (from != null) detailFrom = from
         openItem = item
         lastDetail = null
@@ -7852,7 +7208,6 @@ class MainActivity : Activity() {
                     // 红果短剧不走 LibreTV / 采集站：直接用上游核心拿分集
                     when {
                         Hongguo.isHongguoItem(item) -> Hongguo.detail(item)
-                        Quark.isQuarkItem(item) -> Quark.detail(this@MainActivity, item)
                         Bili.isBiliItem(item) -> Bili.detail(item)
                         else -> api.detail(item.vodId, source)
                     }
@@ -8446,7 +7801,6 @@ class MainActivity : Activity() {
             "recommend" -> showRecommend()
             "browse" -> showBrowse()
             "hongguo" -> showHongguo()
-            "quark" -> showQuark()
             "bili" -> showBili()
             else -> if (lastResults.isNotEmpty()) showResults() else showRecommend()
         }
@@ -8854,63 +8208,11 @@ class MainActivity : Activity() {
      * 「最近播放」里接着放：一部剧带上整季进播放器，自动下一集、跳片头片尾都照常生效。
      * 上次那集已经看完的话，直接从下一集开始。老版本留下的单集记录按单个地址播。
      */
-    private fun scrapeSummary(): String {
-        val key = MediaLibrary.tmdbKey
-        return if (key.isEmpty()) "TMDB 未配置 · 本地 nfo + 豆瓣" else "TMDB 优先 · 豆瓣兜底"
-    }
+    private fun scrapeSummary(): String = ScrapeSettings.summary(this)
 
-    /** 刮削设置：媒体库和夸克网盘共用（本地 nfo → TMDB → 豆瓣） */
+    /** 刮削与在线字幕设置（见 ScrapeSettings.kt）；改完刷新设置页 */
     private fun showScrapeSettings() {
-        MediaLibrary.initSettings(this)
-        val key = MediaLibrary.tmdbKey
-        val rows = listOf(
-            "TMDB API Key：" + if (key.isEmpty()) "未填写" else key.take(6) + "…" + key.takeLast(4),
-            "TMDB 接口地址：" + MediaLibrary.tmdbApi,
-            "TMDB 图片地址：" + MediaLibrary.tmdbImage,
-            "有 nfo 时联网补齐缺的海报 / 简介：" + if (MediaLibrary.fillMissing) "开" else "关",
-            "在线字幕 OpenSubtitles API Key：" + MediaLibrary.osKey.let { if (it.isEmpty()) "未填写" else it.take(4) + "…" + it.takeLast(3) },
-            "在线字幕语言：" + MediaLibrary.osLangs,
-            "豆瓣兜底：" + if (prefs.serverUrl.isNotEmpty()) "走 LibreTV 服务器代理" else "没配置服务器，不可用",
-            "清空海报 / 背景图缓存",
-        )
-        fun back() {
-            showScrapeSettings()
-            if (currentScreen == "setup") showSetup()
-        }
-        fun edit(title: String, value: String, hint: String, onSet: (String) -> Unit) {
-            val et = EditText(this).apply {
-                setText(value)
-                setSelection(value.length)
-                setHint(hint)
-                setSingleLine(true)
-                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            }
-            AlertDialog.Builder(this)
-                .setTitle(title)
-                .setView(FrameLayout(this).apply { setPadding(dp(20), dp(8), dp(20), 0); addView(et) })
-                .setPositiveButton("确定") { _, _ -> onSet(et.text.toString()); back() }
-                .setNegativeButton("取消") { _, _ -> back() }
-                .show()
-        }
-        AlertDialog.Builder(this)
-            .setTitle("资料刮削与在线字幕（媒体库 / 夸克网盘）")
-            .setItems(rows.toTypedArray()) { _, which ->
-                when (which) {
-                    0 -> edit("TMDB API Key（v3 Key 或 v4 读取令牌）", MediaLibrary.tmdbKey, "themoviedb.org → 设置 → API") { MediaLibrary.tmdbKey = it }
-                    1 -> edit("TMDB 接口地址（国内可填反代）", MediaLibrary.tmdbApi, "https://api.themoviedb.org/3") { MediaLibrary.tmdbApi = it }
-                    2 -> edit("TMDB 图片地址（国内可填反代）", MediaLibrary.tmdbImage, "https://image.tmdb.org/t/p") {
-                        MediaLibrary.tmdbImage = it
-                        LibImages.clearDisk()
-                    }
-                    3 -> { MediaLibrary.fillMissing = !MediaLibrary.fillMissing; back() }
-                    4 -> edit("OpenSubtitles API Key（opensubtitles.com → API consumers 免费申请）", MediaLibrary.osKey, "") { MediaLibrary.osKey = it }
-                    5 -> edit("在线字幕语言（逗号分隔，按优先级）", MediaLibrary.osLangs, "zh-cn,zh-tw,en") { MediaLibrary.osLangs = it }
-                    6 -> back()
-                    else -> { LibImages.clearDisk(); toast("已清空"); back() }
-                }
-            }
-            .setNegativeButton("关闭", null)
-            .show()
+        ScrapeSettings.show(this, prefs.serverUrl.isNotEmpty()) { if (currentScreen == "setup") showSetup() }
     }
 
     /** 媒体库（局域网 SMB / WebDAV / FTP / SFTP 共享）：单独一个页面 */
@@ -9566,7 +8868,6 @@ class MainActivity : Activity() {
     private fun showRecommend(autoFocus: Boolean = true) {
         currentScreen = "recommend"
         blFromSetup = false
-        qkFromSetup = false
         val frame = FrameLayout(this)
         homeBackdrop = addBackdropLayers(frame)
         backdropUrl = ""
@@ -9924,13 +9225,7 @@ class MainActivity : Activity() {
                     runCatching { Hongguo.episodeCounts(hg.map { it.vodId }) }.getOrNull()
                         ?.forEach { (id, n) -> out["${Hongguo.SOURCE_URL}#$id"] = n }
                 }
-                // 夸克网盘：先把分享订阅的新集转存过来，再按网盘目录数集数
-                val qk = follows.filter { it.sourceUrl == Quark.SOURCE_URL }
-                if (qk.isNotEmpty() && Quark.loggedIn) {
-                    runCatching { QuarkShares.checkDue(this@MainActivity, prefs, Quark.api) }
-                    runCatching { Quark.episodeCounts(this@MainActivity, qk.map { it.vodId }) }.getOrNull()
-                        ?.forEach { (id, n) -> out["${Quark.SOURCE_URL}#$id"] = n }
-                }
+                // 夸克网盘的分享订阅在夸克页里跟进（转存后要接着扫描才看得到），这里不再数集数
                 val sources = prefs.sources()
                 // 采集站：4 部一组并发，单部失败不影响别的
                 follows.filter { it.sourceUrl != Hongguo.SOURCE_URL && it.sourceUrl != Quark.SOURCE_URL }.chunked(4).forEach { group ->

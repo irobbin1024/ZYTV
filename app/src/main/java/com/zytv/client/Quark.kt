@@ -30,6 +30,12 @@ object Quark {
         if (prefs != null) return
         appContext = ctx.applicationContext
         prefs = Prefs(ctx.applicationContext)
+        dropLegacyCache(ctx)
+    }
+
+    /** 旧版夸克页自己的片单缓存（现在夸克走媒体库的 quark 范围），留着只占空间 */
+    fun dropLegacyCache(ctx: Context) {
+        runCatching { java.io.File(ctx.applicationContext.filesDir, "quark_library.json").delete() }
     }
 
     private fun p(): Prefs = prefs ?: throw IllegalStateException("Quark.init 未调用")
@@ -46,7 +52,7 @@ object Quark {
         pr.quarkCookie = ""
         pr.quarkName = ""
         pr.quarkScanAt = 0L
-        QuarkLibrary.clear(ctx)
+        dropLegacyCache(ctx)
         playUrls.clear()
         runCatching { android.webkit.CookieManager.getInstance().removeAllCookies(null) }
     }
@@ -66,77 +72,6 @@ object Quark {
 
     /** 历史 / 收藏 / 追剧用的剧集 key：同一个条目 id 就是同一部 */
     fun seriesKey(entryId: String): String = "quark:$entryId"
-
-    fun toSearchItem(e: QuarkLibrary.Entry): SearchItem = SearchItem(
-        sourceName = SOURCE_NAME,
-        vodId = e.id,
-        name = e.title,
-        pic = e.poster,
-        typeName = e.displayCategory,
-        year = e.year,
-        remarks = listOf(
-            if (e.series) "${e.episodes.size} 集" else "",
-            if (e.rating.isNotEmpty()) "豆瓣 ${e.rating}" else "",
-        ).filter { it.isNotEmpty() }.joinToString(" · "),
-        sourceUrl = SOURCE_URL,
-    )
-
-    /** 详情页用：分集地址和集名 */
-    fun episodes(e: QuarkLibrary.Entry): List<Pair<String, String>> = e.episodes.mapIndexed { i, ep ->
-        val n = QuarkLibrary.episodeNumber(ep.name)
-        val label = when {
-            !e.series -> "正片"
-            n != null -> "第${n}集"
-            else -> ep.name.substringBeforeLast('.').take(16).ifEmpty { "第${i + 1}集" }
-        }
-        label to fileUrl(ep.fid, ep.name)
-    }
-
-    /**
-     * 详情（阻塞，放 IO 线程）。剧集先按网盘里现在的样子刷新一次集数（追更、分享转存的新集马上能看到）。
-     * 另一台设备同步过来的历史 / 收藏，本机媒体库里可能还没有这一条：按目录 fid 直接去网盘里列一次。
-     */
-    fun detail(ctx: Context, item: SearchItem): Detail {
-        val cached: QuarkLibrary.Entry? = QuarkLibrary.entry(ctx, item.vodId)
-        var found: QuarkLibrary.Entry? = cached
-        if (cached == null || cached.series) {
-            found = QuarkLibrary.refreshEntry(ctx, api, item.vodId)
-                ?: runCatching {
-                    QuarkLibrary.refreshDir(ctx, api, item.vodId, item.name, "/" + item.name, "")
-                        .firstOrNull { it.id == item.vodId }
-                }.getOrNull()
-                ?: cached
-        }
-        val e: QuarkLibrary.Entry = found
-            ?: throw QuarkApi.QuarkException("网盘里找不到这部了（可能已删除或移动），到「夸克网盘」页重新扫描")
-        val eps = episodes(e)
-        if (eps.isEmpty()) throw QuarkApi.QuarkException("这个目录里没有视频文件")
-        return Detail(
-            episodes = eps.map { it.second },
-            info = VideoInfo(
-                title = e.title,
-                cover = e.poster,
-                desc = "夸克网盘 · " + e.path.ifEmpty { "/" },
-                remarks = listOfNotNull(
-                    e.displayCategory,
-                    e.rating.takeIf { it.isNotEmpty() }?.let { "豆瓣 $it" },
-                    if (e.series) "${e.episodes.size} 集" else null,
-                ).joinToString(" · "),
-                year = e.year,
-                area = "",
-                actor = "",
-            ),
-        )
-    }
-
-    /** 追剧刷新：这些条目现在各有几集（阻塞） */
-    fun episodeCounts(ctx: Context, ids: List<String>): Map<String, Int> {
-        val out = HashMap<String, Int>()
-        ids.forEach { id ->
-            QuarkLibrary.refreshEntry(ctx, api, id)?.let { out[id] = it.episodes.size }
-        }
-        return out
-    }
 
     /* ------------------------------------------------------------ 播放地址 */
 

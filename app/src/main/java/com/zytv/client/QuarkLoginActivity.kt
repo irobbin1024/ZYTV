@@ -400,6 +400,7 @@ class QuarkLoginActivity : Activity() {
     }
 
     @Deprecated("Deprecated in Java")
+    @Suppress("DEPRECATION")
     override fun onBackPressed() {
         val w = web
         when {
