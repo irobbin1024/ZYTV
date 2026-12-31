@@ -81,6 +81,8 @@ data class LibFile(
     val clips: List<LibClip> = emptyList(),
     val tracks: List<LibTrack> = emptyList(),
     val tags: List<String> = emptyList(),
+    /** 原盘章节起点（毫秒） */
+    val chapters: List<Long> = emptyList(),
 ) {
     val isDisc: Boolean get() = clips.isNotEmpty()
 
@@ -92,6 +94,7 @@ data class LibFile(
         .put("clips", JSONArray().also { a -> clips.forEach { a.put(it.toJson()) } })
         .put("tracks", JSONArray().also { a -> tracks.forEach { a.put(it.toJson()) } })
         .put("tags", JSONArray(tags))
+        .put("chapters", JSONArray(chapters))
 
     companion object {
         fun fromJson(o: JSONObject) = LibFile(
@@ -100,6 +103,7 @@ data class LibFile(
             o.optJSONArray("clips").objects().map(LibClip::fromJson),
             o.optJSONArray("tracks").objects().map(LibTrack::fromJson),
             o.optJSONArray("tags").strings(),
+            o.optJSONArray("chapters")?.let { a -> (0 until a.length()).map { a.optLong(it) } }.orEmpty(),
         )
     }
 }
@@ -511,6 +515,9 @@ object MediaLibrary {
     /** 播放器：原盘正片由哪几段 m2ts 组成 */
     fun discClips(uri: String): List<LibClip> = if (!loaded) emptyList() else fileByUri(uri)?.clips.orEmpty()
 
+    /** 播放器：原盘章节 */
+    fun discChapters(uri: String): List<Long> = if (!loaded) emptyList() else fileByUri(uri)?.chapters.orEmpty()
+
     /** 播放器：原盘的音轨 / 字幕语言（按 PID） */
     fun discTracks(uri: String): List<LibTrack> = if (!loaded) emptyList() else fileByUri(uri)?.tracks.orEmpty()
 
@@ -624,17 +631,35 @@ object MediaLibrary {
         val images = ArrayList<NetEntry>()
         /** 蓝光原盘：盘根目录（BDMV 的上一级）→ 正片 */
         val discs = ArrayList<Disc>()
+        /** 大于 1 GB 的 .iso：扫完目录后按蓝光镜像试着解析 */
+        val isos = ArrayList<NetEntry>()
         /** 每个目录里有哪些文件名（小写） → 条目，找 poster.jpg 之类用 */
         val dirFiles = HashMap<String, MutableMap<String, NetEntry>>()
     }
 
-    private class Disc(val root: String, val mplsPath: String, val playlist: Bluray.Playlist?, val clips: List<Pair<NetEntry, Long>>)
+    private class Disc(
+        val root: String,
+        val mplsPath: String,
+        val playlist: Bluray.Playlist?,
+        val clips: List<Pair<NetEntry, Long>>,
+        /** 来自 ISO 镜像：镜像文件本身（路径都是镜像内的） */
+        val iso: NetEntry? = null,
+    )
 
     /**
      * BDMV 文件夹：读 PLAYLIST 里的播放列表挑正片；读不出来就退回 STREAM 里最大的 m2ts。
      * 夸克上每读一个文件都要换一次直链，播放列表最多读 80 个（大的优先）
      */
-    private fun scanDisc(fs: RemoteFs, bdmv: NetEntry, root: String, sc: Scan) {
+    /** 蓝光 ISO：读镜像里的 UDF 目录，里面有 BDMV 就按原盘处理 */
+    private fun scanIso(fs: RemoteFs, iso: NetEntry, sc: Scan) {
+        val udf = UdfIso.open(fs, iso.path)
+        val ifs = udf.asFs()
+        val top = ifs.list("")
+        val bdmv = top.firstOrNull { it.isDir && it.name.equals("BDMV", true) } ?: return
+        scanDisc(ifs, bdmv, NetFs.parentOf(iso.path), sc, iso)
+    }
+
+    private fun scanDisc(fs: RemoteFs, bdmv: NetEntry, root: String, sc: Scan, iso: NetEntry? = null) {
         val streams = runCatching { fs.list(NetFs.join(bdmv.path, "STREAM")) }.getOrDefault(emptyList())
             .filter { !it.isDir && (it.name.endsWith(".m2ts", true) || it.name.endsWith(".mts", true)) }
             .associateBy { it.name.substringBeforeLast('.').uppercase() }
@@ -651,16 +676,20 @@ object MediaLibrary {
         val main = Bluray.pickMain(parsed.map { it.second })
         if (main != null && main.durationMs > 0) {
             val mpls = parsed.first { it.second === main }.first
-            sc.discs += Disc(root, mpls.path, main, main.clips.map { streams.getValue(it.name.uppercase()) to it.durationMs })
+            sc.discs += Disc(root, mpls.path, main, main.clips.map { streams.getValue(it.name.uppercase()) to it.durationMs }, iso)
         } else {
             val big = streams.values.maxByOrNull { it.size } ?: return
-            sc.discs += Disc(root, big.path, null, listOf(big to 0L))
+            sc.discs += Disc(root, big.path, null, listOf(big to 0L), iso)
         }
     }
 
     private fun scanFolder(f: LibFolder) {
         val sc = Scan(f)
-        NetFs.withFs(f.shareId) { fs -> walk(fs, f.path, sc, 0) }
+        NetFs.withFs(f.shareId) { fs ->
+            walk(fs, f.path, sc, 0)
+            // 蓝光 ISO：镜像里有 BDMV 的按原盘收进来（DVD 镜像不支持）
+            for (iso in sc.isos) runCatching { scanIso(fs, iso, sc) }
+        }
         val existing = synchronized(lock) { titles.filter { it.folderId == f.id } }
         sc.prev = existing.associateBy { it.id }
         val built = group(sc)
@@ -763,6 +792,7 @@ object MediaLibrary {
                 }
                 ext in SUB_EXT -> sc.subs += e
                 ext == "nfo" -> sc.nfos[e.path.lowercase()] = e
+                ext == "iso" && e.size > (1L shl 30) -> sc.isos += e
                 ext in IMG_EXT -> sc.images += e
             }
         }
@@ -1019,27 +1049,36 @@ object MediaLibrary {
 
     private fun buildDisc(sc: Scan, d: Disc): LibTitle {
         val root = d.root
-        val rootName = root.substringAfterLast('/').ifEmpty { sc.folder.name }
+        val iso = d.iso
+        // 镜像：片名优先取镜像文件名（同一个文件夹里可能放了好几个 ISO）
+        val isoBase = iso?.name?.substringBeforeLast('.')
+        val rootName = isoBase?.takeIf { parseName(it).title.length >= 2 } ?: root.substringAfterLast('/').ifEmpty { sc.folder.name }
         val parsed = parseName(rootName)
+        fun clipUri(e: NetEntry) = if (iso != null) UdfIso.uri(sc.folder.shareId, iso.path, e.path) else mediaUri(sc, e)
         val pl = d.playlist
         val tags = ArrayList<String>()
-        tags += "原盘"
+        tags += if (iso != null) "ISO" else "原盘"
         when (pl?.videoFormat) {
             8 -> tags += "4K"
             6, 4 -> tags += "1080P"
         }
         pl?.streams?.firstOrNull { it.kind == "audio" }?.let { a -> Bluray.codecName(a.coding).takeIf { it.isNotEmpty() }?.let { tags += it } }
         val file = LibFile(
-            uri = if (pl != null) NetFs.uri(sc.folder.shareId, d.mplsPath) else mediaUri(sc, d.clips.first().first),
-            name = "$rootName（BDMV" + (pl?.let { " · " + it.file } ?: "") + "）",
-            size = d.clips.distinctBy { it.first.path }.sumOf { it.first.size },
-            mtime = d.clips.maxOf { it.first.mtime },
-            clips = if (pl != null) d.clips.map { (e, dur) -> LibClip(mediaUri(sc, e), dur) } else emptyList(),
+            uri = when {
+                pl != null && iso != null -> UdfIso.uri(sc.folder.shareId, iso.path, d.mplsPath)
+                pl != null -> NetFs.uri(sc.folder.shareId, d.mplsPath)
+                else -> clipUri(d.clips.first().first)
+            },
+            name = (iso?.name ?: "$rootName（BDMV") + (pl?.let { " · " + it.file } ?: "") + (if (iso == null) "）" else ""),
+            size = iso?.size ?: d.clips.distinctBy { it.first.path }.sumOf { it.first.size },
+            mtime = iso?.mtime ?: d.clips.maxOf { it.first.mtime },
+            clips = if (pl != null) d.clips.map { (e, dur) -> LibClip(clipUri(e), dur) } else emptyList(),
             tracks = pl?.streams?.map { LibTrack(it.pid, it.kind, it.lang, Bluray.codecName(it.coding)) }.orEmpty(),
             tags = tags,
+            chapters = pl?.chapters.orEmpty(),
         )
         val t = LibTitle(
-            id = idOf(sc.folder.id, "movie", root),
+            id = idOf(sc.folder.id, "movie", iso?.path ?: root),
             kind = "movie",
             title = parsed.title.ifEmpty { rootName },
             originalTitle = parsed.alt,
@@ -1051,7 +1090,8 @@ object MediaLibrary {
             runtime = ((pl?.durationMs ?: 0L) / 60_000L).toInt(),
         )
         reuse(sc, t)?.let { return it }
-        val nfo = sc.nfos[NetFs.join(root, "movie.nfo").lowercase()]
+        val nfo = (if (isoBase != null) sc.nfos[NetFs.join(root, "$isoBase.nfo").lowercase()] else null)
+            ?: sc.nfos[NetFs.join(root, "movie.nfo").lowercase()]
             ?: sc.nfos[NetFs.join(root, "$rootName.nfo").lowercase()]
         if (nfo != null) {
             NetFs.withFs(sc.folder.shareId) { it.readBytes(nfo.path, 4 * 1024 * 1024) }?.let { readMovieNfo(NetFs.decodeText(it), t) }

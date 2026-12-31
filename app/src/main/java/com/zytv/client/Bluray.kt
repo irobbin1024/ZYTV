@@ -44,6 +44,8 @@ object Bluray {
         /** 主视频格式：8 = 2160p，6 = 1080p，… */
         val videoFormat: Int,
         val videoCoding: Int,
+        /** 章节起点（毫秒，按整个播放列表的时间轴） */
+        val chapters: List<Long> = emptyList(),
     ) {
         val durationMs: Long get() = clips.sumOf { it.durationMs }
 
@@ -116,7 +118,29 @@ object Bluray {
             p = s + len
         }
         if (clips.isEmpty()) return null
-        return Playlist(file, clips, streams, vFormat, vCoding)
+        return Playlist(file, clips, streams, vFormat, vCoding, parseMarks(b, u32(12).toInt(), clips))
+    }
+
+    /** PlayListMark：类型 1 的是章节，时间换算到整个播放列表的时间轴 */
+    private fun parseMarks(b: ByteArray, start: Int, clips: List<Clip>): List<Long> {
+        if (start <= 0 || start + 6 > b.size) return emptyList()
+        fun u8(i: Int) = b[i].toInt() and 0xFF
+        fun u16(i: Int) = (u8(i) shl 8) or u8(i + 1)
+        fun u32(i: Int): Long = (u16(i).toLong() shl 16) or u16(i + 2).toLong()
+        val n = u16(start + 4)
+        val offsets = LongArray(clips.size)
+        for (i in 1 until clips.size) offsets[i] = offsets[i - 1] + clips[i - 1].durationMs
+        val out = ArrayList<Long>()
+        for (k in 0 until n) {
+            val m = start + 6 + k * 14
+            if (m + 14 > b.size) break
+            if (u8(m + 1) != 1) continue
+            val ref = u16(m + 2)
+            if (ref >= clips.size) continue
+            val t = offsets[ref] + (u32(m + 4) / 45 - clips[ref].inMs)
+            if (t >= 0 && out.none { kotlin.math.abs(it - t) < 1000 }) out += t
+        }
+        return out.sorted()
     }
 
     /** STN 表：主视频 / 音轨 / 图形字幕各自的 PID、语言、编码 */
@@ -186,7 +210,93 @@ class BdPayloadReaderFactory : TsPayloadReader.Factory {
         0x83, 0x84, 0xA1 -> base.createPayloadReader(TsExtractor.TS_STREAM_TYPE_AC3, esInfo)
         // DTS-HD HR / MA / 副音轨：DTS 核心
         0x85, 0x86, 0xA2 -> base.createPayloadReader(TsExtractor.TS_STREAM_TYPE_HDMV_DTS, esInfo)
+        // 原盘的图形字幕（PGS）
+        0x90 -> PgsPayloadReader(esInfo.language)
         else -> base.createPayloadReader(streamType, esInfo)
+    }
+}
+
+/**
+ * TS 里的 PGS 图形字幕：把一组「显示集」（PCS … END 段）拼成一个样本交给字幕解析（Media3 自带 PGS 解析器）。
+ * PES 头自己解析，拿 PTS 作为这组字幕的时间。
+ */
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+class PgsPayloadReader(private val language: String?) : TsPayloadReader {
+    private var output: androidx.media3.extractor.TrackOutput? = null
+    private var adjuster: androidx.media3.common.util.TimestampAdjuster? = null
+    private val buf = java.io.ByteArrayOutputStream()
+    private var setTimeUs = C.TIME_UNSET
+    private var pesTimeUs = C.TIME_UNSET
+
+    override fun init(
+        timestampAdjuster: androidx.media3.common.util.TimestampAdjuster,
+        extractorOutput: androidx.media3.extractor.ExtractorOutput,
+        idGenerator: TsPayloadReader.TrackIdGenerator,
+    ) {
+        adjuster = timestampAdjuster
+        idGenerator.generateNewId()
+        val out = extractorOutput.track(idGenerator.trackId, C.TRACK_TYPE_TEXT)
+        out.format(
+            androidx.media3.common.Format.Builder()
+                .setId(idGenerator.formatId)
+                .setSampleMimeType(androidx.media3.common.MimeTypes.APPLICATION_PGS)
+                .setLanguage(language)
+                .build(),
+        )
+        output = out
+    }
+
+    override fun seek() {
+        buf.reset()
+        setTimeUs = C.TIME_UNSET
+        pesTimeUs = C.TIME_UNSET
+    }
+
+    override fun consume(data: androidx.media3.common.util.ParsableByteArray, flags: Int) {
+        val n = data.bytesLeft()
+        if (n <= 0) return
+        val arr = ByteArray(n)
+        data.readBytes(arr, 0, n)
+        var off = 0
+        if ((flags and TsPayloadReader.FLAG_PAYLOAD_UNIT_START_INDICATOR) != 0) {
+            // PES 头：00 00 01 | stream_id | 长度(2) | 标志(2) | 头长 | [PTS 5 字节] …
+            if (n < 9 || arr[0].toInt() != 0 || arr[1].toInt() != 0 || arr[2].toInt() != 1) return
+            val ptsFlags = (arr[7].toInt() and 0xC0)
+            val headerLen = arr[8].toInt() and 0xFF
+            if (ptsFlags != 0 && n >= 14) {
+                val pts = ((arr[9].toLong() and 0x0E) shl 29) or
+                    ((arr[10].toLong() and 0xFF) shl 22) or
+                    ((arr[11].toLong() and 0xFE) shl 14) or
+                    ((arr[12].toLong() and 0xFF) shl 7) or
+                    ((arr[13].toLong() and 0xFE) shr 1)
+                pesTimeUs = adjuster?.adjustTsTimestamp(pts) ?: C.TIME_UNSET
+            }
+            off = 9 + headerLen
+            if (off > n) return
+            if (buf.size() == 0) setTimeUs = pesTimeUs
+        }
+        if (setTimeUs == C.TIME_UNSET) return
+        buf.write(arr, off, n - off)
+        flushIfComplete()
+    }
+
+    /** 缓冲里最后一个完整的段是 END（0x80）时，把整组作为一个样本输出 */
+    private fun flushIfComplete() {
+        val b = buf.toByteArray()
+        var p = 0
+        var lastType = -1
+        while (p + 3 <= b.size) {
+            val len = ((b[p + 1].toInt() and 0xFF) shl 8) or (b[p + 2].toInt() and 0xFF)
+            if (p + 3 + len > b.size) return
+            lastType = b[p].toInt() and 0xFF
+            p += 3 + len
+        }
+        if (lastType != 0x80 || p != b.size) return
+        val out = output ?: return
+        out.sampleData(androidx.media3.common.util.ParsableByteArray(b), b.size)
+        out.sampleMetadata(setTimeUs, C.BUFFER_FLAG_KEY_FRAME, b.size, 0, null)
+        buf.reset()
+        setTimeUs = C.TIME_UNSET
     }
 }
 

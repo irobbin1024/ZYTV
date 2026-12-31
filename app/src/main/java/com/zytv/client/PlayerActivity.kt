@@ -140,6 +140,10 @@ class PlayerActivity : Activity() {
     private var seriesKey = ""
     /** 播放列表里有红果短剧的分集（伪地址 hongguo://…）：要挂弹幕层、退出时释放片源会话 */
     private var hasHongguo = false
+    private var rootFrame: FrameLayout? = null
+    /** ↓ 键的 Infuse 式信息面板（媒体库 / 网络共享的片） */
+    private var infoPanel: View? = null
+
     /** 在线字幕等后台任务（退出播放页时取消） */
     private val uiScope = kotlinx.coroutines.MainScope()
     /** 播放列表里有媒体库 / 网络共享的文件 */
@@ -355,6 +359,7 @@ class PlayerActivity : Activity() {
         }
 
         val root = FrameLayout(this)
+        rootFrame = root
         root.setBackgroundColor(android.graphics.Color.BLACK)
         playerView = PlayerView(this).apply {
             useController = false
@@ -1974,6 +1979,8 @@ class PlayerActivity : Activity() {
                 showTrackMenu(androidx.media3.common.C.TRACK_TYPE_AUDIO, wasPlaying)
             }
         }
+        val chapters = if (hasNas) MediaLibrary.discChapters(currentUrl()) else emptyList()
+        if (chapters.size > 1) items += "章节（${chapters.size}）" to { showChapterMenu(chapters, wasPlaying) }
         items += "节目信息（画质 / 音频 / 文件）" to { showMediaInfo(wasPlaying) }
         items += "在线搜字幕（OpenSubtitles）" to { searchOnlineSubs(wasPlaying) }
         if (danmaku != null) {
@@ -1987,7 +1994,7 @@ class PlayerActivity : Activity() {
             .setItems(items.map { it.first }.toTypedArray()) { d, which ->
                 reopened = items[which].first.let {
                     it.startsWith("倍速") || it.startsWith("弹幕设置") || it.startsWith("字幕") ||
-                        it.startsWith("音轨") || it.startsWith("节目信息") || it.startsWith("在线搜字幕")
+                        it.startsWith("音轨") || it.startsWith("节目信息") || it.startsWith("在线搜字幕") || it.startsWith("章节")
                 }
                 items[which].second.invoke()
                 d.dismiss()
@@ -2128,6 +2135,236 @@ class PlayerActivity : Activity() {
                 showProgress()
             }
             .show()
+    }
+
+    private fun chapterIndexAt(chapters: List<Long>, pos: Long): Int = chapters.indexOfLast { it <= pos + 500 }.coerceAtLeast(0)
+
+    private fun showChapterMenu(chapters: List<Long>, resumeAfter: Boolean) {
+        val p = player ?: return
+        val now = chapterIndexAt(chapters, p.currentPosition)
+        val labels = chapters.mapIndexed { i, t -> "第 ${i + 1} 章  ·  ${formatTime(t)}" }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("章节")
+            .setSingleChoiceItems(labels.toTypedArray(), now) { d, i ->
+                p.seekTo(chapters[i])
+                d.dismiss()
+            }
+            .setNegativeButton("关闭", null)
+            .setOnDismissListener {
+                if (resumeAfter) player?.play()
+                showProgress()
+            }
+            .show()
+    }
+
+    private fun applyTrack(type: Int, opt: TrackOpt?) {
+        val p = player ?: return
+        val params = p.trackSelectionParameters.buildUpon()
+        if (opt == null) {
+            params.setTrackTypeDisabled(type, true)
+        } else {
+            params.setTrackTypeDisabled(type, false)
+                .setOverrideForType(androidx.media3.common.TrackSelectionOverride(opt.group.mediaTrackGroup, opt.index))
+        }
+        p.trackSelectionParameters = params.build()
+    }
+
+    /* ---- Infuse 式信息面板：顶部压暗的一条，页签 信息 / 字幕 / 音频 / 章节，焦点移到页签就切换 ---- */
+
+    private fun panelPill(label: String, selected: Boolean, onClick: () -> Unit): TextView = TextView(this).apply {
+        text = if (selected) "✓  $label" else label
+        textSize = 16f
+        setTypeface(typeface, android.graphics.Typeface.BOLD)
+        setTextColor(Ui.TEXT)
+        setPadding(dp(18), dp(10), dp(18), dp(10))
+        val normal = Ui.bg(this@PlayerActivity, if (selected) 0x40FFFFFF else 0x1FFFFFFF, Ui.R_PILL)
+        background = normal
+        isFocusable = true
+        isClickable = true
+        setOnClickListener { onClick() }
+        setOnFocusChangeListener { v, has ->
+            (v as TextView).background = if (has) Ui.bg(this@PlayerActivity, 0xFFFFFFFF.toInt(), Ui.R_PILL) else normal
+            v.setTextColor(if (has) 0xFF000000.toInt() else Ui.TEXT)
+        }
+    }
+
+    private fun showInfoPanel() {
+        val root = rootFrame ?: return
+        hideInfoPanel()
+        handler.removeCallbacks(hideUi)
+        val url = currentUrl()
+        val lib = MediaLibrary.titleForFile(url)
+        val chapters = MediaLibrary.discChapters(url)
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(56), dp(28), dp(56), dp(40))
+            background = android.graphics.drawable.GradientDrawable(
+                android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(0xF2000000.toInt(), 0xD9000000.toInt(), 0x00000000),
+            )
+            isClickable = true
+        }
+        val tabs = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val content = FrameLayout(this)
+        val names = arrayListOf("信息", "字幕", "音频")
+        if (chapters.size > 1) names += "章节"
+        var active = ""
+        fun render(name: String) {
+            active = name
+            content.removeAllViews()
+            when (name) {
+                "信息" -> content.addView(infoTab(lib))
+                "章节" -> content.addView(pillRow(chapters.mapIndexed { i, t ->
+                    panelPill("${i + 1}  ·  ${formatTime(t)}", i == chapterIndexAt(chapters, player?.currentPosition ?: 0)) {
+                        player?.seekTo(t)
+                        hideInfoPanel()
+                    }
+                }))
+                else -> {
+                    val type = if (name == "字幕") androidx.media3.common.C.TRACK_TYPE_TEXT else androidx.media3.common.C.TRACK_TYPE_AUDIO
+                    val opts = trackOptions(type)
+                    val pills = ArrayList<View>()
+                    if (type == androidx.media3.common.C.TRACK_TYPE_TEXT) {
+                        pills += panelPill("关闭", opts.none { it.group.isTrackSelected(it.index) }) {
+                            applyTrack(type, null)
+                            handler.postDelayed({ if (infoPanel != null && active == name) render(name) }, 300)
+                        }
+                    }
+                    opts.forEach { o ->
+                        pills += panelPill(o.label, o.group.isTrackSelected(o.index)) {
+                            applyTrack(type, o)
+                            handler.postDelayed({ if (infoPanel != null && active == name) render(name) }, 300)
+                        }
+                    }
+                    if (type == androidx.media3.common.C.TRACK_TYPE_TEXT) {
+                        pills += panelPill("在线搜索…", false) {
+                            hideInfoPanel()
+                            searchOnlineSubs(player?.isPlaying == true)
+                        }
+                    }
+                    if (pills.isEmpty()) {
+                        content.addView(TextView(this).apply {
+                            text = "没有可选的" + name
+                            setTextColor(Ui.TEXT_DIM)
+                            textSize = 15f
+                        })
+                    } else content.addView(pillRow(pills))
+                }
+            }
+        }
+        names.forEach { n ->
+            val tab = TextView(this).apply {
+                text = n
+                textSize = 18f
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setTextColor(Ui.TEXT_DIM)
+                setPadding(dp(18), dp(8), dp(18), dp(8))
+                isFocusable = true
+                isClickable = true
+                tag = "info_tab"
+                setOnFocusChangeListener { v, has ->
+                    (v as TextView).setTextColor(if (has) 0xFF000000.toInt() else if (active == n) Ui.TEXT else Ui.TEXT_DIM)
+                    v.background = if (has) Ui.bg(this@PlayerActivity, 0xFFFFFFFF.toInt(), Ui.R_PILL) else null
+                    if (has && active != n) {
+                        render(n)
+                        for (i in 0 until tabs.childCount) {
+                            val t = tabs.getChildAt(i) as TextView
+                            if (t !== v) t.setTextColor(if (t.text == n) Ui.TEXT else Ui.TEXT_DIM)
+                        }
+                    }
+                }
+            }
+            tabs.addView(tab)
+        }
+        panel.addView(tabs)
+        panel.addView(content, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(18) })
+        root.addView(panel, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP))
+        infoPanel = panel
+        render("信息")
+        tabs.getChildAt(0)?.requestFocus()
+    }
+
+    private fun pillRow(pills: List<View>): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            clipChildren = false
+            clipToPadding = false
+            setPadding(dp(4), dp(6), dp(4), dp(6))
+        }
+        pills.forEachIndexed { i, v ->
+            row.addView(v, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                if (i > 0) leftMargin = dp(12)
+            })
+        }
+        return HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            clipChildren = false
+            addView(row)
+        }
+    }
+
+    private fun infoTab(lib: LibTitle?): View {
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        if (lib != null && lib.poster.isNotEmpty()) {
+            val iv = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
+            row.addView(iv, LinearLayout.LayoutParams(dp(110), dp(165)).apply { rightMargin = dp(24) })
+            LibImages.load(lib.poster, dp(110), dp(165)) { b -> if (b != null) iv.setImageBitmap(b) }
+        }
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        col.addView(TextView(this).apply {
+            text = lib?.title ?: seriesTitle.ifEmpty { labelFor(currentIndex) }
+            textSize = 24f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setTextColor(Ui.TEXT)
+        })
+        val ep = lib?.episodes?.firstOrNull { it.file.uri == currentUrl() }
+        val meta = listOfNotNull(
+            ep?.let { "${it.code}  ${it.title}" },
+            lib?.year?.takeIf { it > 0 }?.toString(),
+            lib?.rating?.takeIf { it > 0 }?.let { "★ %.1f".format(it) },
+            lib?.genres?.take(3)?.joinToString(" / ")?.takeIf { it.isNotEmpty() },
+        ).joinToString("  ·  ")
+        if (meta.isNotEmpty()) col.addView(TextView(this).apply {
+            text = meta
+            textSize = 15f
+            setTextColor(Ui.TEXT_DIM)
+            setPadding(0, dp(6), 0, 0)
+        })
+        val overview = ep?.overview?.ifEmpty { null } ?: lib?.overview.orEmpty()
+        if (overview.isNotEmpty()) col.addView(TextView(this).apply {
+            text = overview
+            textSize = 15f
+            setTextColor(0xFFD4D4D8.toInt())
+            maxLines = 3
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setPadding(0, dp(10), 0, 0)
+        })
+        val tech = player?.videoFormat?.let { v ->
+            listOfNotNull(
+                if (v.width > 0) "${v.width}×${v.height}" else null,
+                when (v.colorInfo?.colorTransfer) {
+                    androidx.media3.common.C.COLOR_TRANSFER_ST2084 -> "HDR10"
+                    androidx.media3.common.C.COLOR_TRANSFER_HLG -> "HLG"
+                    else -> null
+                },
+            ).joinToString("  ·  ")
+        }.orEmpty()
+        val audio = selectedTrackLabel(androidx.media3.common.C.TRACK_TYPE_AUDIO)
+        col.addView(TextView(this).apply {
+            text = listOf(tech, "音频 $audio").filter { it.isNotEmpty() }.joinToString("    ")
+            textSize = 13f
+            setTextColor(Ui.TEXT_FAINT)
+            setPadding(0, dp(10), 0, 0)
+        })
+        row.addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        return row
+    }
+
+    private fun hideInfoPanel() {
+        val v = infoPanel ?: return
+        rootFrame?.removeView(v)
+        infoPanel = null
+        showProgress()
     }
 
     /** 在线搜字幕：媒体库里的片按 TMDB id（剧集带季集号）搜，其余按片名 */
@@ -2709,6 +2946,21 @@ class PlayerActivity : Activity() {
             return super.onKeyDown(keyCode, event)
         }
 
+        // 信息面板打开时：返回 / 菜单收起；在页签上按 ↑ 也收起；其余交给焦点导航
+        if (infoPanel != null) {
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_MENU || keyCode == KeyEvent.KEYCODE_M) {
+                    hideInfoPanel()
+                    return true
+                }
+                if (keyCode == KeyEvent.KEYCODE_DPAD_UP && currentFocus?.tag == "info_tab") {
+                    hideInfoPanel()
+                    return true
+                }
+            }
+            return super.onKeyDown(keyCode, event)
+        }
+
         val p = player ?: return super.onKeyDown(keyCode, event)
 
         // 「即将播放」倒计时出现时：OK = 立刻下一集，返回 = 这集放完就停
@@ -2763,7 +3015,8 @@ class PlayerActivity : Activity() {
                 true
             }
             KeyEvent.KEYCODE_DPAD_DOWN -> {
-                showActions()
+                // 媒体库 / 网络共享的片：↓ 是 Infuse 那样的信息面板（信息 / 字幕 / 音频 / 章节），操作栏用菜单键
+                if (!isLive && hasNas) showInfoPanel() else showActions()
                 true
             }
             KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_M -> {

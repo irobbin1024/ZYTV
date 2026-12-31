@@ -803,9 +803,21 @@ class NasDataSource : BaseDataSource(true) {
     override fun open(dataSpec: DataSpec): Long {
         uri = dataSpec.uri
         transferInitializing(dataSpec)
-        val (id, path) = NetFs.parse(dataSpec.uri.toString()) ?: throw IOException("网络共享地址无效")
+        val url = dataSpec.uri.toString()
+        // 蓝光 ISO 里的文件：nas://共享/镜像.iso!/BDMV/STREAM/00800.m2ts
+        val iso = UdfIso.parse(url)
+        val (id, path) = if (iso != null) iso.first to iso.second else NetFs.parse(url) ?: throw IOException("网络共享地址无效")
         val (total, s) = try {
-            NetFs.withFs(id) { fs -> fs.size(path) to fs.open(path, dataSpec.position) }
+            if (iso != null) {
+                try {
+                    UdfIso.cached(iso.first, iso.second).let { u -> u.size(iso.third) to u.open(iso.third, dataSpec.position) }
+                } catch (e: Exception) {
+                    // 连接断了：重新连、重新解析镜像，再试一次
+                    UdfIso.evict(iso.first)
+                    NetFs.drop(iso.first)
+                    UdfIso.cached(iso.first, iso.second).let { u -> u.size(iso.third) to u.open(iso.third, dataSpec.position) }
+                }
+            } else NetFs.withFs(id) { fs -> fs.size(path) to fs.open(path, dataSpec.position) }
         } catch (e: IOException) {
             throw IOException(NetFs.describe(e), e)
         } catch (e: Exception) {
