@@ -349,7 +349,6 @@ object MediaLibrary {
         return f
     }
 
-    @Volatile
     var lastScanAt: Long
         get() = if (::sp.isInitialized) sp.getLong("scan_at_quark", 0L) else 0L
         set(v) {
