@@ -284,6 +284,8 @@ class MainActivity : Activity() {
         }
         // 手机遥控服务常驻（不只在搜索页）：手机页开着时，在哪个界面都能遥控
         ensureRemoteServer()
+        // 遥控器语音键：说出来的指令交给 MCP 那套工具执行（所有页面共用）
+        Voice.exec = { name, args -> mcpServer.callTool(name, args) }
     }
 
     override fun onDestroy() {
@@ -321,6 +323,7 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         foreground = false
+        Voice.onPause(this)
         super.onPause()
     }
 
@@ -406,6 +409,8 @@ class MainActivity : Activity() {
      * 所以在派发之前判断：邻居不在同一个栏里，就直接吞掉按键。
      */
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // 遥控器语音键 / 语音界面开着时的按键
+        if (Voice.handleKey(this, event)) return true
         // 自带键盘开着：返回键收键盘，遥控器数字键 / 删除键直接输入
         if (tvKeyboard?.handleKey(event) == true) return true
         if (event.action == KeyEvent.ACTION_DOWN &&
@@ -1380,6 +1385,7 @@ class MainActivity : Activity() {
         grantResults: IntArray,
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (Voice.onPermissionResult(this, requestCode, grantResults)) return
         if (requestCode == REQ_STORAGE) {
             if (grantResults.firstOrNull() == android.content.pm.PackageManager.PERMISSION_GRANTED) {
                 showFileBrowser()
@@ -7227,6 +7233,8 @@ class MainActivity : Activity() {
         }
 
         override fun openLibrary(scope: String, titleId: String, play: Boolean, season: Int, episode: Int, fromStart: Boolean) {
+            // 正在播别的：先退出那个播放页，免得两个播放页叠在一起
+            if (play) runCatching { PlayerBridge.current?.command("stop", org.json.JSONObject()) }
             onMain {
                 startActivity(Intent(this@MainActivity, LibraryActivity::class.java).apply {
                     if (scope.isNotEmpty()) putExtra(LibraryActivity.EXTRA_SCOPE, scope)

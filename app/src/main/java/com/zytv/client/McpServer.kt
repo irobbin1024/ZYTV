@@ -36,6 +36,20 @@ class McpServer(ctx: android.content.Context, private val prefs: Prefs, host: Mc
             "集数、季数、音轨、字幕、章节编号都从 1 开始。修改设置、片源、服务器需要用户在电视上打开「允许修改配置」。"
     }
 
+    /**
+     * 本机直接调用一个工具（遥控器语音用）：不走 HTTP、不校验口令和 MCP 开关，
+     * 但「修改配置」类工具仍然要电视上允许。返回（是否成功，给用户看的一句话）。
+     */
+    fun callTool(name: String, args: JSONObject): Pair<Boolean, String> {
+        if (!tools.has(name)) return false to "不支持的操作：$name"
+        val r = tools.call(name, args)
+        val sc = r.optJSONObject("structuredContent")
+        val msg = sc?.optString("message").orEmpty().ifEmpty {
+            r.optJSONArray("content")?.optJSONObject(0)?.optString("text").orEmpty()
+        }
+        return !r.optBoolean("isError") to msg.removePrefix("出错了：")
+    }
+
     fun handle(method: String, headers: Map<String, String>, body: String, queryToken: String?): Response {
         val origin = headers["origin"]
         val cors = corsHeaders(origin)

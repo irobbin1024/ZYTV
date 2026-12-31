@@ -2164,6 +2164,11 @@ class PlayerActivity : Activity() {
                 showProgress()
                 return ok("跳到第 $n 章")
             }
+            "duck" -> {
+                // 语音输入时把声音压低（不暂停），说完恢复
+                p.volume = if (args.optBoolean("on")) 0.2f else 1f
+                return ok(if (args.optBoolean("on")) "已压低音量" else "已恢复音量")
+            }
             "danmaku" -> {
                 val on = args.optBoolean("on", !prefs.danmakuEnabled)
                 if (on != prefs.danmakuEnabled) toggleDanmaku()
@@ -3223,6 +3228,24 @@ class PlayerActivity : Activity() {
             }
             else -> super.onKeyDown(keyCode, event)
         }
+    }
+
+    /** 遥控器语音键：在播放页也能用，语音界面盖在视频上面，视频继续播 */
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (Voice.handleKey(this, event)) return true
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun onPause() {
+        Voice.onPause(this)
+        super.onPause()
+    }
+
+    @Deprecated("权限回调仍走 onRequestPermissionsResult")
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        @Suppress("DEPRECATION")
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        Voice.onPermissionResult(this, requestCode, grantResults)
     }
 
     override fun onStop() {

@@ -180,6 +180,18 @@ class LibraryActivity : Activity() {
         }
     }
 
+    override fun onPause() {
+        Voice.onPause(this)
+        super.onPause()
+    }
+
+    @Deprecated("权限回调仍走 onRequestPermissionsResult")
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        @Suppress("DEPRECATION")
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        Voice.onPermissionResult(this, requestCode, grantResults)
+    }
+
     override fun onResume() {
         super.onResume()
         // 手机 ⇄ 电视同步过来的共享 / 文件夹 / 收藏：新文件夹直接开扫
@@ -1497,6 +1509,7 @@ class LibraryActivity : Activity() {
     private var promptReturnFocus: View? = null
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (Voice.handleKey(this, event)) return true
         if (kb?.handleKey(event) == true) return true
         return super.dispatchKeyEvent(event)
     }

@@ -757,7 +757,8 @@ class McpTools(private val prefs: Prefs, private val host: McpHost) {
             if (a.has("danmaku")) run("danmaku", JSONObject().put("on", a.optBoolean("danmaku")))
             if (done.length() == 0 && errors.length() == 0) throw McpError("没有给要改的选项")
             if (done.length() == 0) throw McpError(errors.join("；").replace("\"", ""))
-            JSONObject().put("ok", true).put("done", done).put("errors", errors)
+            val msg = (0 until done.length()).joinToString("，") { done.optString(it) }
+            JSONObject().put("ok", true).put("message", msg).put("done", done).put("errors", errors)
         }
     }
 
@@ -783,7 +784,9 @@ class McpTools(private val prefs: Prefs, private val host: McpHost) {
                 return@tool ok("电视已打开${if (page == "quark") "夸克网盘" else "媒体库"}")
             }
             host.navigate(page, q)?.let { throw McpError(it) }
-            ok("电视已切到 $page")
+            val names = mapOf("home" to "首页", "search" to "搜索", "history" to "最近播放", "live" to "直播", "hongguo" to "红果短剧",
+                "bili" to "哔哩哔哩", "browse" to "片源浏览", "sources" to "片源管理", "settings" to "设置")
+            ok("已打开" + (names[page] ?: page))
         }
 
         tool("send_remote_key", "遥控器按键",
