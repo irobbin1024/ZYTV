@@ -326,7 +326,7 @@ class PlayerActivity : Activity() {
         if (!isLive && urls.any { Quark.isQuark(it) }) Quark.init(this)
         if (urls.any { Bili.isBili(it) || Bili.isLive(it) }) Bili.init(this)
         // 媒体库 / 网络共享：外挂字幕在库里；进程被回收后恢复时也要能读到共享配置
-        hasNas = urls.any { NetFs.isNas(it) }
+        hasNas = urls.any { NetFs.isNas(it) || Quark.isQuark(it) }
         if (hasNas) MediaLibrary.init(this)
         CrashLog.clearContext("")
         CrashLog.setContext("页面", "播放页")
@@ -1568,7 +1568,7 @@ class PlayerActivity : Activity() {
         // B 站分 P：数据源现场生成 DASH 清单（音视频分离、多清晰度自动切换）
         if (Bili.isBili(url)) builder.setMimeType(androidx.media3.common.MimeTypes.APPLICATION_MPD)
         // 媒体库：同目录的外挂字幕（xxx.chs.srt / xxx.ass）挂上去，中文优先作为默认
-        if (NetFs.isNas(url)) {
+        if (hasNas) {
             val subs = MediaLibrary.subtitlesFor(url)
                 .sortedBy { if (it.lang.startsWith("zh")) 0 else 1 }
             if (subs.isNotEmpty()) {
@@ -2111,7 +2111,7 @@ class PlayerActivity : Activity() {
         val url = currentUrl()
         val lines = ArrayList<String>()
         lines += labelFor(currentIndex)
-        val lib = if (NetFs.isNas(url)) MediaLibrary.titleForFile(url) else null
+        val lib = if (hasNas) MediaLibrary.titleForFile(url) else null
         if (lib != null) {
             val meta = listOfNotNull(
                 lib.year.takeIf { it > 0 }?.toString(),

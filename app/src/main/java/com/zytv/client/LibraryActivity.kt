@@ -39,6 +39,9 @@ import kotlinx.coroutines.withContext
  *   详情   —— 全屏背景、Logo 或大标题、年份 · 片长 · 评分 · 类型、画质徽标、简介、播放 / 继续、演员、文件信息
  *   剧集   —— 选季、剧照横排、每集进度与「看过」、焦点集的简介
  *   文件夹 —— 共享（SMB / WebDAV / FTP / SFTP）的添加与浏览，把文件夹加进库、重新扫描
+ *
+ * 夸克网盘页也是这个 Activity（[EXTRA_SCOPE] = "quark"）：同一套界面、刮削和播放，
+ * 数据只含网盘里的片；顶栏换成 首页 / 电影 / 剧集 / 分享链接 / 账号。刮削设置在 App 的「设置」里。
  */
 class LibraryActivity : Activity() {
 
@@ -46,13 +49,20 @@ class LibraryActivity : Activity() {
         const val EXTRA_TITLE_ID = "title_id"
         /** 从首页「最近播放」点进来：直接续播 */
         const val EXTRA_RESUME = "resume"
+        /** "quark" = 夸克网盘页；空 = 媒体库 */
+        const val EXTRA_SCOPE = "scope"
+        private const val REQ_QUARK_LOGIN = 31
     }
+
+    private var scope = ""
+    private val isQuark: Boolean get() = scope == "quark"
+    private fun lib(): List<LibTitle> = MediaLibrary.scoped(scope)
 
     private lateinit var prefs: Prefs
     private lateinit var root: FrameLayout
     private var api: Api? = null
     private val handler = Handler(Looper.getMainLooper())
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val cscope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val isPhone by lazy { Ui.isPhoneMode(this) }
 
     /** 返回栈：每一页是一个「重画这页」的函数 */
@@ -108,8 +118,15 @@ class LibraryActivity : Activity() {
         MediaLibrary.onChanged = { onLibraryChanged() }
         CrashLog.setContext("页面", "媒体库")
 
+        scope = intent.getStringExtra(EXTRA_SCOPE).orEmpty()
         val id = intent.getStringExtra(EXTRA_TITLE_ID)
         val t = id?.let { MediaLibrary.title(it) }
+        if (t != null) scope = if (MediaLibrary.inScope(t, "quark")) "quark" else ""
+        if (isQuark) {
+            Quark.init(this)
+            CrashLog.setContext("页面", "夸克网盘")
+            if (Quark.loggedIn) quarkAutoScan()
+        }
         if (t != null) {
             if (intent.getBooleanExtra(EXTRA_RESUME, false)) {
                 // 续播完回到详情页
@@ -120,8 +137,24 @@ class LibraryActivity : Activity() {
             } else {
                 navigate { showDetail(t) }
             }
+        } else if (isQuark && !Quark.loggedIn) {
+            navigate { showQuarkAccount() }
         } else {
             navigate { showHome() }
+        }
+    }
+
+    /** 夸克：第一次进来、或距上次扫描超过 12 小时，先跟进分享订阅的新集，再扫一遍网盘 */
+    private fun quarkAutoScan(force: Boolean = false) {
+        if (MediaLibrary.scanning) return
+        val folder = MediaLibrary.ensureQuarkFolder()
+        val age = System.currentTimeMillis() - MediaLibrary.lastScanAt
+        val empty = lib().isEmpty()
+        if (!force && !empty && age < 12 * 60 * 60_000L) return
+        cscope.launch {
+            withContext(Dispatchers.IO) { runCatching { QuarkShares.checkDue(this@LibraryActivity, prefs, Quark.api) } }
+            MediaLibrary.scan(listOf(folder.id), api = api)
+            onLibraryChanged()
         }
     }
 
@@ -138,7 +171,7 @@ class LibraryActivity : Activity() {
         super.onDestroy()
         if (MediaLibrary.onChanged != null) MediaLibrary.onChanged = null
         handler.removeCallbacksAndMessages(null)
-        scope.cancel()
+        cscope.cancel()
     }
 
     private fun navigate(render: () -> Unit) {
@@ -178,7 +211,7 @@ class LibraryActivity : Activity() {
             v.visibility = if (s.isEmpty()) View.GONE else View.VISIBLE
         }
         // 空库正在扫：扫出东西就重画首页；扫完也重画一次
-        if (screen == "home" && (emptyShown && MediaLibrary.snapshot().isNotEmpty() || !MediaLibrary.scanning)) {
+        if (screen == "home" && (emptyShown && lib().isNotEmpty() || !MediaLibrary.scanning)) {
             if (!MediaLibrary.scanning || emptyShown) {
                 emptyShown = false
                 current?.invoke()
@@ -508,8 +541,12 @@ class LibraryActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(sidePad), dp(if (isPhone) 14 else 24), dp(sidePad), dp(8))
         }
-        bar.addView(text("媒体库", if (isPhone) 20f else 24f, Ui.TEXT, bold = true).apply { setPadding(0, 0, dp(24), 0) })
-        val tabs = listOf("home" to "首页", "movie" to "电影", "tv" to "剧集", "folders" to "文件夹", "settings" to "设置")
+        bar.addView(text(if (isQuark) "夸克网盘" else "媒体库", if (isPhone) 20f else 24f, Ui.TEXT, bold = true).apply { setPadding(0, 0, dp(24), 0) })
+        val tabs = if (isQuark) {
+            listOf("home" to "首页", "movie" to "电影", "tv" to "剧集", "share" to "分享链接", "account" to "账号")
+        } else {
+            listOf("home" to "首页", "movie" to "电影", "tv" to "剧集", "folders" to "文件夹")
+        }
         val tabRow = hRow().apply { gravity = Gravity.CENTER_VERTICAL }
         tabs.forEach { (id, label) ->
             val on = id == active
@@ -538,7 +575,8 @@ class LibraryActivity : Activity() {
                         "movie" -> { { showGrid("movie") } }
                         "tv" -> { { showGrid("tv") } }
                         "folders" -> { { showFolders() } }
-                        else -> { { showSettings() } }
+                        "share" -> { { showQuarkShares() } }
+                        else -> { { showQuarkAccount() } }
                     }
                     current?.invoke()
                 }
@@ -562,8 +600,36 @@ class LibraryActivity : Activity() {
     /* ================================================================ 首页 */
 
     private fun showHome() {
-        val all = MediaLibrary.snapshot()
+        val all = lib()
         val page = FrameLayout(this)
+        if (isQuark && !Quark.loggedIn) {
+            showQuarkAccount()
+            return
+        }
+        if (all.isEmpty() && isQuark) {
+            emptyShown = true
+            val col = vCol()
+            col.addView(navBar("home"))
+            val box = vCol().apply {
+                gravity = Gravity.CENTER
+                setPadding(dp(sidePad), dp(60), dp(sidePad), dp(40))
+            }
+            box.addView(text(if (MediaLibrary.scanning) "正在整理网盘…" else "网盘里还没扫到视频", 30f, Ui.TEXT, bold = true).apply { gravity = Gravity.CENTER })
+            box.addView(text(
+                if (MediaLibrary.scanning) MediaLibrary.scanStatus.ifEmpty { "正在扫描…" }
+                else "把视频放进夸克网盘，或在「分享链接」里转存别人的分享，\n这里会自动整理成电影和剧集，并配上海报和简介。",
+                16f, Ui.TEXT_DIM,
+            ).apply { gravity = Gravity.CENTER; setPadding(0, dp(14), 0, dp(28)); setLineSpacing(0f, 1.3f) })
+            val b1 = pill(if (MediaLibrary.scanning) "扫描中…" else "重新扫描网盘", primary = true) { quarkAutoScan(force = true) }
+            box.addView(b1)
+            box.addView(gap(h = 14))
+            box.addView(pill("转存分享链接") { navigate { showQuarkShares() } })
+            col.addView(box)
+            page.addView(col)
+            setScreen("home", page)
+            b1.requestFocus()
+            return
+        }
         if (all.isEmpty()) {
             emptyShown = true
             val col = vCol()
@@ -580,7 +646,7 @@ class LibraryActivity : Activity() {
             ).apply { gravity = Gravity.CENTER; setPadding(0, dp(14), 0, dp(28)); setLineSpacing(0f, 1.3f) })
             val add = pill("＋ 添加共享", primary = true) { navigate { showShareForm(null) } }
             box.addView(add, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-            if (NetFs.shares().isNotEmpty()) {
+            if (NetFs.userShares().isNotEmpty()) {
                 box.addView(gap(h = 14))
                 box.addView(pill("管理文件夹") { navigate { showFolders() } })
             }
@@ -653,7 +719,7 @@ class LibraryActivity : Activity() {
                 navigate { showGrid("all") }
             }))
         }
-        val genres = MediaLibrary.genres().take(14)
+        val genres = MediaLibrary.genres(all).take(14)
         if (genres.isNotEmpty()) {
             rows.addView(shelf("类型", genres.map { g -> genreTile(g, all.filter { g in it.genres }) }, cardGap = 14))
         }
@@ -676,6 +742,7 @@ class LibraryActivity : Activity() {
         for (h in prefs.history()) {
             if (h.sourceName != MediaLibrary.SOURCE_NAME) continue
             val t = MediaLibrary.title(h.vodId) ?: continue
+            if (!MediaLibrary.inScope(t, scope)) continue
             if (!seen.add(t.id)) continue
             if (t.isTv) {
                 val ep = nextUp(t) ?: continue
@@ -804,9 +871,9 @@ class LibraryActivity : Activity() {
 
     private fun showGrid(kind: String) {
         val all = when (kind) {
-            "movie" -> MediaLibrary.movies()
-            "tv" -> MediaLibrary.shows()
-            else -> MediaLibrary.snapshot()
+            "movie" -> lib().filter { !it.isTv }
+            "tv" -> lib().filter { it.isTv }
+            else -> lib()
         }
         var list = all
         if (gridGenre.isNotEmpty()) list = list.filter { gridGenre in it.genres }
@@ -1214,7 +1281,7 @@ class LibraryActivity : Activity() {
 
     /** 点演员：库里还有哪些片有这个人 */
     private fun personMenu(c: LibCast) {
-        val films = MediaLibrary.snapshot().filter { t -> t.cast.any { it.name == c.name } }
+        val films = lib().filter { t -> t.cast.any { it.name == c.name } }
         if (films.size <= 1) {
             toast("媒体库里没有 ${c.name} 的其他作品")
             return
@@ -1340,7 +1407,7 @@ class LibraryActivity : Activity() {
 
     private fun rescrape(t: LibTitle) {
         toast("正在获取资料…")
-        scope.launch {
+        cscope.launch {
             val ok = withContext(Dispatchers.IO) {
                 runCatching { MediaLibrary.scrape(t, api, force = true) }.getOrDefault(false)
             }
@@ -1357,7 +1424,7 @@ class LibraryActivity : Activity() {
         }
         prompt("搜索 TMDB", t.originalTitle.ifEmpty { t.title }) { q ->
             if (q.isBlank()) return@prompt
-            scope.launch {
+            cscope.launch {
                 val list = withContext(Dispatchers.IO) {
                     runCatching { MediaLibrary.tmdbCandidates(if (t.isTv) "tv" else "movie", q.trim()) }
                 }
@@ -1373,7 +1440,7 @@ class LibraryActivity : Activity() {
                 AlertDialog.Builder(this@LibraryActivity)
                     .setTitle("选择匹配")
                     .setItems(cands.map { "${it.second}" + if (it.third.isNotEmpty()) "（${it.third}）" else "" }.toTypedArray()) { _, i ->
-                        scope.launch {
+                        cscope.launch {
                             t.tmdbId = 0
                             val ok = withContext(Dispatchers.IO) {
                                 runCatching { MediaLibrary.scrape(t, api, force = true, tmdbOverride = cands[i].first) }.getOrDefault(false)
@@ -1463,11 +1530,12 @@ class LibraryActivity : Activity() {
         val addBtn = pill("＋ 添加共享", primary = true) { navigate { showShareForm(null) } }
         actions.addView(addBtn)
         first = addBtn
-        if (MediaLibrary.folders.isNotEmpty()) {
+        val myFolders = MediaLibrary.foldersOf("")
+        if (myFolders.isNotEmpty()) {
             actions.addView(gap(12))
             actions.addView(pill(if (MediaLibrary.scanning) "扫描中…" else "全部重新扫描") {
                 if (MediaLibrary.scanning) return@pill
-                MediaLibrary.scan(api = api)
+                MediaLibrary.scan(myFolders.map { it.id }, api = api)
                 toast("开始扫描，可以先去看别的")
                 current?.invoke()
             })
@@ -1475,10 +1543,10 @@ class LibraryActivity : Activity() {
         body.addView(actions)
 
         body.addView(sectionTitle("媒体库文件夹"))
-        if (MediaLibrary.folders.isEmpty()) {
+        if (myFolders.isEmpty()) {
             body.addView(text("还没有。先添加共享，再在共享里选文件夹加入媒体库。", 15f, Ui.TEXT_DIM))
         }
-        MediaLibrary.folders.forEach { f ->
+        myFolders.forEach { f ->
             val share = NetFs.share(f.shareId)
             val kind = when (f.kind) { "movie" -> "电影"; "tv" -> "剧集"; else -> "自动识别" }
             val count = MediaLibrary.snapshot().count { it.folderId == f.id }
@@ -1490,10 +1558,28 @@ class LibraryActivity : Activity() {
         }
 
         body.addView(sectionTitle("共享"))
-        val shares = NetFs.shares()
+        val shares = NetFs.userShares()
         if (shares.isEmpty()) body.addView(text("还没有添加共享。", 15f, Ui.TEXT_DIM))
         shares.forEach { s ->
             body.addView(listRow(s.name, s.protocolLabel + " · " + s.display, icon = "⇄") { shareMenu(s) })
+        }
+        if (myFolders.isNotEmpty()) {
+            body.addView(sectionTitle("维护"))
+            body.addView(listRow("清空媒体库", "共享和文件夹保留，影片列表清空后重新扫描；观看进度保留") {
+                AlertDialog.Builder(this)
+                    .setTitle("清空媒体库？")
+                    .setMessage("清空后会重新扫描所有文件夹。")
+                    .setPositiveButton("清空") { _, _ ->
+                        MediaLibrary.clearScope("")
+                        MediaLibrary.scan(myFolders.map { it.id }, api = api)
+                        current?.invoke()
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+            })
+            body.addView(text("刮削（TMDB Key、反代地址等）在 App 的「设置 → 媒体库与刮削」里。", 13f, Ui.TEXT_FAINT).apply {
+                setPadding(0, dp(16), 0, 0)
+            })
         }
         col.addView(ScrollView(this).apply { addView(body) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         page.addView(col)
@@ -1699,7 +1785,7 @@ class LibraryActivity : Activity() {
         val d = d0.copy(name = d0.name.ifBlank { d0.host + (if (d0.share.isNotBlank()) "/" + d0.share.trim('/') else "") })
         status.text = "正在连接 ${d.display} …"
         status.setTextColor(Ui.TEXT_DIM)
-        scope.launch {
+        cscope.launch {
             val r = withContext(Dispatchers.IO) { runCatching { NetFs.test(d) } }
             val list = r.getOrNull()
             if (list == null) {
@@ -1769,7 +1855,7 @@ class LibraryActivity : Activity() {
         setScreen("browse", page)
         addBtn.requestFocus()
 
-        scope.launch {
+        cscope.launch {
             val r = withContext(Dispatchers.IO) { runCatching { NetFs.withFs(shareId) { it.list(path) } } }
             if (screen != "browse") return@launch
             list.removeAllViews()
@@ -1805,76 +1891,210 @@ class LibraryActivity : Activity() {
         })
     }
 
-    /* ================================================================ 设置 */
+    /* ================================================================ 夸克：分享链接 */
 
-    private fun showSettings() {
+    private var quarkBusy = false
+
+    /** 跑一个夸克后台操作（转存、检查更新）：进度写在页面状态行 */
+    private fun quarkTask(status: TextView?, block: ((String) -> Unit) -> String) {
+        if (quarkBusy) {
+            toast("还有夸克操作在进行，请稍等")
+            return
+        }
+        quarkBusy = true
+        cscope.launch {
+            val msg = withContext(Dispatchers.IO) {
+                try {
+                    block { p -> runOnUiThread { status?.text = p } }
+                } catch (e: Exception) {
+                    Quark.readableFailure(e, "操作")
+                }
+            }
+            quarkBusy = false
+            toast(msg)
+            if (screen == "qshare" || screen == "qaccount") current?.invoke()
+        }
+    }
+
+    private fun showQuarkShares() {
+        if (!Quark.loggedIn) {
+            showQuarkAccount()
+            return
+        }
         val page = FrameLayout(this)
         val col = vCol()
-        col.addView(navBar("settings"))
+        col.addView(navBar("share"))
         val body = vCol().apply { setPadding(dp(sidePad), dp(10), dp(sidePad), dp(48)) }
-        body.addView(sectionTitle("资料刮削"))
-        val key = MediaLibrary.tmdbKey
-        body.addView(listRow("TMDB API Key", if (key.isEmpty()) "未填写（只能用本地 nfo 和豆瓣）" else key.take(6) + "…" + key.takeLast(4)) {
-            prompt("TMDB API Key（v3 Key 或 v4 读取令牌）", MediaLibrary.tmdbKey, hint = "themoviedb.org → 设置 → API") { v ->
-                MediaLibrary.tmdbKey = v
-                current?.invoke()
+        body.addView(text("分享链接", if (isPhone) 22f else 28f, Ui.TEXT, bold = true))
+        body.addView(text("贴一个夸克分享链接：转存到你网盘的 /ZYTV 目录并整理进这里；之后分享里有新集会自动跟进。", 14f, Ui.TEXT_DIM).apply {
+            setPadding(0, dp(8), 0, dp(18))
+            setLineSpacing(0f, 1.3f)
+        })
+        val status = text(if (quarkBusy) "正在处理…" else "", 14f, Ui.TEXT_DIM).apply { setPadding(0, 0, 0, dp(10)) }
+        val actions = hRow()
+        val add = pill("＋ 贴分享链接", primary = true) {
+            prompt("夸克分享链接", "", hint = "https://pan.quark.cn/s/xxxx（带提取码的话一起贴上）") { url ->
+                if (url.isBlank()) return@prompt
+                quarkTask(status) { progress ->
+                    val (sub, _) = QuarkShares.add(this, prefs, Quark.api, url.trim(), progress)
+                    progress("正在整理到夸克页…")
+                    runOnUiThread { MediaLibrary.scan(listOf(MediaLibrary.ensureQuarkFolder().id), api = api) }
+                    "已转存到 ${sub.dirPath}，正在整理（右上角看进度）"
+                }
             }
-        })
-        body.addView(listRow("TMDB 接口地址", MediaLibrary.tmdbApi) {
-            prompt("TMDB 接口地址（国内可填反代）", MediaLibrary.tmdbApi) { v ->
-                MediaLibrary.tmdbApi = v
-                current?.invoke()
+        }
+        actions.addView(add)
+        val subs = QuarkShares.list(prefs).sortedByDescending { it.addedAt }
+        if (subs.isNotEmpty()) {
+            actions.addView(gap(12))
+            actions.addView(pill("全部检查更新") {
+                quarkTask(status) { progress ->
+                    progress("正在检查分享更新…")
+                    val n = QuarkShares.checkDue(this, prefs, Quark.api, force = true)
+                    if (n > 0) runOnUiThread { MediaLibrary.scan(listOf(MediaLibrary.ensureQuarkFolder().id), api = api) }
+                    if (n > 0) "转存了 $n 个新文件，正在整理" else "都是最新的"
+                }
+            })
+        }
+        body.addView(actions)
+        body.addView(status)
+        body.addView(sectionTitle("已订阅的分享（${subs.size}）"))
+        if (subs.isEmpty()) body.addView(text("还没有。", 15f, Ui.TEXT_DIM))
+        subs.forEach { sub ->
+            val state = when {
+                sub.error.isNotEmpty() -> "⚠ " + sub.error
+                sub.lastCheck > 0 -> "上次检查 " + java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.CHINA).format(java.util.Date(sub.lastCheck)) +
+                    if (sub.lastNew > 0) " · 新增 ${sub.lastNew}" else ""
+                else -> ""
             }
-        })
-        body.addView(listRow("TMDB 图片地址", MediaLibrary.tmdbImage) {
-            prompt("TMDB 图片地址（国内可填反代）", MediaLibrary.tmdbImage) { v ->
-                MediaLibrary.tmdbImage = v
-                LibImages.clearDisk()
-                current?.invoke()
-            }
-        })
-        body.addView(listRow("有 nfo 时联网补齐缺的海报 / 简介", if (MediaLibrary.fillMissing) "开" else "关") {
-            MediaLibrary.fillMissing = !MediaLibrary.fillMissing
-            current?.invoke()
-        })
-        body.addView(listRow("豆瓣（TMDB 找不到时用）", if (api != null) "走 LibreTV 服务器代理" else "没配置服务器，不可用") {})
-        body.addView(sectionTitle("维护"))
-        body.addView(listRow("重新获取全部资料", "已手动匹配 / 改过片名的不动") {
-            if (MediaLibrary.scanning) {
-                toast("正在扫描")
-                return@listRow
-            }
-            MediaLibrary.scan(rescrape = true, api = api)
-            toast("开始，进度在右上角")
-            current?.invoke()
-        })
-        body.addView(listRow("清空图片缓存", "海报、背景图会重新下载") {
-            LibImages.clearDisk()
-            toast("已清空")
-        })
-        body.addView(listRow("清空媒体库", "共享和文件夹保留，影片列表清空后重新扫描") {
-            AlertDialog.Builder(this)
-                .setTitle("清空媒体库？")
-                .setMessage("观看进度保留。清空后会重新扫描所有文件夹。")
-                .setPositiveButton("清空") { _, _ ->
-                    MediaLibrary.clearAll()
-                    MediaLibrary.scan(api = api)
+            body.addView(listRow(sub.title, listOf(sub.dirPath, state).filter { it.isNotEmpty() }.joinToString(" · "), icon = "⇩") {
+                val opened = lib().firstOrNull { t -> (NetFs.parse(t.dirUri)?.second ?: "").let { "/$it".startsWith(sub.dirPath) } }
+                val items = ArrayList<Pair<String, () -> Unit>>()
+                if (opened != null) items += "打开" to { navigate { showDetail(opened) } }
+                items += "检查更新" to {
+                    quarkTask(status) { progress ->
+                        progress("正在检查「${sub.title}」…")
+                        val n = QuarkShares.check(this, prefs, Quark.api, sub)
+                        if (n > 0) runOnUiThread { MediaLibrary.scan(listOf(MediaLibrary.ensureQuarkFolder().id), api = api) }
+                        if (n > 0) "转存了 $n 个新文件" else "没有更新"
+                    }
+                }
+                items += "取消订阅（网盘里已转存的不删）" to {
+                    QuarkShares.remove(prefs, sub.id)
                     current?.invoke()
                 }
-                .setNegativeButton("取消", null)
-                .show()
-        })
-        body.addView(text(
-            "整理建议（和 Infuse / Emby 一样）：\n" +
-                "· 电影：一部一个文件夹，比如「流浪地球2 (2023)/流浪地球2.2023.2160p.mkv」\n" +
-                "· 剧集：「剧名/Season 1/剧名 S01E01.mkv」\n" +
-                "· 外挂字幕和视频同名放一起：「xxx.chs.srt」「xxx.eng.ass」\n" +
-                "· 已经用 Emby / Jellyfin 刮削过的目录，nfo 和海报会直接用上",
-            13f, Ui.TEXT_FAINT,
-        ).apply { setPadding(0, dp(28), 0, 0); setLineSpacing(0f, 1.4f) })
+                AlertDialog.Builder(this)
+                    .setTitle(sub.title)
+                    .setItems(items.map { it.first }.toTypedArray()) { _, i -> items[i].second() }
+                    .show()
+            })
+        }
         col.addView(ScrollView(this).apply { addView(body) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         page.addView(col)
-        setScreen("settings", page)
-        (body.getChildAt(1) as? ViewGroup)?.getChildAt(0)?.requestFocus()
+        setScreen("qshare", page)
+        add.requestFocus()
     }
+
+    /* ================================================================ 夸克：账号 */
+
+    private fun showQuarkAccount() {
+        val page = FrameLayout(this)
+        val col = vCol()
+        col.addView(navBar("account"))
+        val body = vCol().apply { setPadding(dp(sidePad), dp(10), dp(sidePad), dp(48)) }
+        val first: View
+        if (!Quark.loggedIn) {
+            body.addView(text("登录夸克网盘", if (isPhone) 22f else 28f, Ui.TEXT, bold = true))
+            body.addView(text(
+                if (isPhone) "点下面的按钮，在夸克 App 里确认登录后回到 ZYTV。没装夸克 App 也可以用网页登录。"
+                else "会显示夸克官方的登录二维码，用手机夸克 App 扫码并确认即可。\n登录后自动扫描网盘，整理成电影和剧集。",
+                15f, Ui.TEXT_DIM,
+            ).apply { setPadding(0, dp(10), 0, dp(24)); setLineSpacing(0f, 1.35f) })
+            first = pill(if (isPhone) "用夸克 App 登录" else "扫码登录", primary = true) { openQuarkLogin() }
+            body.addView(first)
+        } else {
+            body.addView(text(prefs.quarkName.ifEmpty { "夸克用户" }, if (isPhone) 22f else 28f, Ui.TEXT, bold = true))
+            val all = lib()
+            val last = MediaLibrary.lastScanAt
+            body.addView(text(
+                "电影 ${all.count { !it.isTv }} 部 · 剧集 ${all.count { it.isTv }} 部" +
+                    if (last > 0) " · 上次扫描 " + java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.CHINA).format(java.util.Date(last)) else "",
+                15f, Ui.TEXT_DIM,
+            ).apply { setPadding(0, dp(10), 0, dp(20)) })
+            first = listRowView("重新扫描网盘", if (MediaLibrary.scanning) MediaLibrary.scanStatus.ifEmpty { "扫描中…" } else "跟进分享订阅的新集，再整理一遍网盘") {
+                if (MediaLibrary.scanning) {
+                    toast("正在扫描")
+                } else {
+                    quarkAutoScan(force = true)
+                    toast("开始扫描，进度在右上角")
+                }
+            }
+            body.addView(first)
+            body.addView(listRow("重新获取全部资料", "海报、简介、演员重新刮削（手动匹配过的不动）") {
+                if (MediaLibrary.scanning) return@listRow
+                MediaLibrary.scan(listOf(MediaLibrary.ensureQuarkFolder().id), rescrape = true, api = api)
+                toast("开始，进度在右上角")
+            })
+            body.addView(listRow("重新登录 / 换账号", "") { openQuarkLogin() })
+            body.addView(listRow("退出登录", "清掉本机的登录态和这里的片单（网盘里的文件不受影响）") {
+                AlertDialog.Builder(this)
+                    .setTitle("退出夸克网盘？")
+                    .setMessage("配对的手机 / 电视同步后也会退出。")
+                    .setPositiveButton("退出") { _, _ ->
+                        Quark.logout(this)
+                        MediaLibrary.removeShareData(NetFs.QUARK_ID)
+                        NetFs.drop(NetFs.QUARK_ID)
+                        stack.clear()
+                        current = { showQuarkAccount() }
+                        current?.invoke()
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+            })
+            body.addView(text(
+                "整理规则和媒体库一样：「剧名/Season 1/剧名 S01E01.mkv」认作剧集，其余视频各算一部电影；" +
+                    "网盘里有 Emby / Jellyfin 的 nfo 和海报就直接用，没有的用 TMDB 刮削（设置 → 媒体库与刮削）、豆瓣兜底。",
+                13f, Ui.TEXT_FAINT,
+            ).apply { setPadding(0, dp(24), 0, 0); setLineSpacing(0f, 1.4f) })
+        }
+        col.addView(ScrollView(this).apply { addView(body) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        page.addView(col)
+        setScreen("qaccount", page)
+        first.requestFocus()
+    }
+
+    /** listRow 的外层是留间距的 FrameLayout；要拿到能聚焦的那一行用这个 */
+    private fun listRowView(title: String, sub: String, onClick: () -> Unit): View = listRow(title, sub, onClick = onClick)
+
+    private fun openQuarkLogin() {
+        @Suppress("DEPRECATION")
+        startActivityForResult(Intent(this, QuarkLoginActivity::class.java), REQ_QUARK_LOGIN)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_QUARK_LOGIN || resultCode != RESULT_OK) return
+        val cookie = data?.getStringExtra(QuarkLoginActivity.EXTRA_COOKIE).orEmpty()
+        if (cookie.isEmpty()) return
+        val name = data?.getStringExtra(QuarkLoginActivity.EXTRA_NAME).orEmpty()
+        val sameAccount = name.isNotEmpty() && name == prefs.quarkName
+        if (!sameAccount) {
+            // 换了账号：旧账号的片单清掉
+            QuarkLibrary.clear(this)
+            MediaLibrary.removeShareData(NetFs.QUARK_ID)
+            prefs.quarkScanAt = 0L
+        }
+        prefs.quarkCookie = cookie
+        prefs.quarkName = name
+        NetFs.drop(NetFs.QUARK_ID)
+        toast("已登录夸克：${name.ifEmpty { "夸克用户" }}")
+        returnedFromPlayer = false
+        quarkAutoScan(force = !sameAccount)
+        stack.clear()
+        current = { showHome() }
+        current?.invoke()
+    }
+
 }

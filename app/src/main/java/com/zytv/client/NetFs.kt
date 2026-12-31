@@ -29,6 +29,9 @@ import java.util.concurrent.TimeUnit
  * 所以拖动进度就是「从新的偏移重新读」，四种协议都支持。
  *
  * AFP 没做：安卓上没有可用的实现，苹果自己也已弃用（macOS 文件共享只走 SMB）。
+ *
+ * 夸克网盘也实现成一个 [RemoteFs]（协议 quark，固定 id [NetFs.QUARK_ID]），好让夸克页用同一套
+ * 扫描 / 刮削 / Infuse 式界面；它的数据只在夸克页出现，不进「媒体库」。
  */
 data class NetShare(
     val id: String,
@@ -46,6 +49,8 @@ data class NetShare(
     /** WebDAV 用 https；FTP 用 FTPS（显式 TLS） */
     val secure: Boolean = false,
 ) {
+    val isQuark: Boolean get() = protocol == "quark"
+
     val defaultPort: Int
         get() = when (protocol) {
             "smb" -> 445
@@ -62,12 +67,14 @@ data class NetShare(
             "webdav" -> if (secure) "WebDAV (HTTPS)" else "WebDAV"
             "ftp" -> if (secure) "FTPS" else "FTP"
             "sftp" -> "SFTP"
+            "quark" -> "夸克网盘"
             else -> protocol.uppercase()
         }
 
     /** 给人看的地址：smb://192.168.1.2/video */
     val display: String
         get() {
+            if (isQuark) return "夸克网盘"
             val scheme = when (protocol) {
                 "webdav" -> if (secure) "https" else "http"
                 "ftp" -> if (secure) "ftps" else "ftp"
@@ -110,6 +117,8 @@ data class NetEntry(
     val isDir: Boolean,
     val size: Long,
     val mtime: Long,
+    /** 夸克：文件 fid（播放走 quark:// 地址）；其它协议为空 */
+    val id: String = "",
 )
 
 interface RemoteFs : Closeable {
@@ -131,13 +140,27 @@ interface RemoteFs : Closeable {
 
 object NetFs {
     const val SCHEME = "nas"
+    const val QUARK_ID = "quark"
 
     private lateinit var sp: android.content.SharedPreferences
+    private var app: Context? = null
     private val pool = ConcurrentHashMap<String, RemoteFs>()
 
     fun init(ctx: Context) {
         if (!::sp.isInitialized) sp = ctx.applicationContext.getSharedPreferences("netshares", Context.MODE_PRIVATE)
+        if (app == null) app = ctx.applicationContext
     }
+
+    /** 夸克网盘这个「共享」：登录后自动有 */
+    fun ensureQuarkShare(): NetShare {
+        share(QUARK_ID)?.let { return it }
+        val s = NetShare(id = QUARK_ID, protocol = "quark", name = "夸克网盘", host = "pan.quark.cn")
+        saveShare(s)
+        return s
+    }
+
+    /** 媒体库里列出的共享（不含夸克） */
+    fun userShares(): List<NetShare> = shares().filter { !it.isQuark }
 
     /* ---------------------------------------------------------------- 共享列表 */
 
@@ -187,6 +210,11 @@ object NetFs {
         "webdav" -> WebDavFs(s)
         "ftp" -> FtpFs(s)
         "sftp" -> SftpFs(s)
+        "quark" -> {
+            app?.let { Quark.init(it) }
+            if (!Quark.loggedIn) throw IOException("夸克网盘还没登录")
+            QuarkFs()
+        }
         else -> throw IOException("不支持的协议：${s.protocol}")
     }
 
@@ -666,6 +694,78 @@ private class SftpFs(private val s: NetShare) : RemoteFs {
     override fun close() {
         runCatching { ctl.disconnect() }
         runCatching { session.disconnect() }
+    }
+}
+
+/* ====================================================================== 夸克 */
+
+/**
+ * 夸克网盘按路径访问：列目录时把「路径 → fid」记下来，打开文件时用 fid 换原画直链、带 Range 读。
+ * 视频本身播放走 quark:// 地址（播放器里有直链过期重取、转码兜底），这里主要给扫描读 nfo / 海报 / 字幕用。
+ */
+private class QuarkFs : RemoteFs {
+    private val fids = ConcurrentHashMap<String, String>().apply { put("", "0") }
+    private val sizes = ConcurrentHashMap<String, Long>()
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .build()
+
+    private fun fid(path: String): String {
+        val p = path.trim('/')
+        fids[p]?.let { return it }
+        // 没列过父目录：从上往下逐级列
+        val parent = NetFs.parentOf(p)
+        if (!fids.containsKey(parent)) fid(parent)
+        list(parent)
+        return fids[p] ?: throw IOException("夸克网盘里找不到：/$p")
+    }
+
+    override fun list(path: String): List<NetEntry> {
+        val p = path.trim('/')
+        return Quark.api.list(fid(p)).map { f ->
+            val cp = NetFs.join(p, f.name)
+            fids[cp] = f.fid
+            if (!f.dir) sizes[cp] = f.size
+            NetEntry(f.name, cp, f.dir, f.size, f.updatedAt, f.fid)
+        }
+    }
+
+    override fun size(path: String): Long {
+        val p = path.trim('/')
+        sizes[p]?.let { return it }
+        list(NetFs.parentOf(p))
+        return sizes[p] ?: -1L
+    }
+
+    override fun open(path: String, offset: Long): InputStream {
+        val id = fid(path)
+        var lastError: IOException? = null
+        repeat(2) { attempt ->
+            if (attempt > 0) Quark.evict(id)
+            val b = Request.Builder().url(Quark.playUrl(id))
+            Quark.headers().forEach { (k, v) -> b.header(k, v) }
+            if (offset > 0) b.header("Range", "bytes=$offset-")
+            val resp = http.newCall(b.build()).execute()
+            if (resp.isSuccessful) {
+                val stream = resp.body?.byteStream() ?: run { resp.close(); throw IOException("空响应") }
+                return object : InputStream() {
+                    override fun read(): Int = stream.read()
+                    override fun read(b: ByteArray, off: Int, len: Int): Int = stream.read(b, off, len)
+                    override fun close() {
+                        runCatching { stream.close() }
+                        resp.close()
+                    }
+                }
+            }
+            lastError = IOException("HTTP ${resp.code}")
+            resp.close()
+        }
+        throw lastError ?: IOException("夸克读取失败")
+    }
+
+    override fun close() {
+        http.connectionPool.evictAll()
     }
 }
 

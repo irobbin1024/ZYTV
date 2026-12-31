@@ -500,7 +500,7 @@ class MainActivity : Activity() {
         when (id) {
             "recommend" -> showRecommend()
             "hongguo" -> showHongguo()
-            "quark" -> { qkFromSetup = false; showQuark() }
+            "quark" -> openQuarkHome()
             "home" -> showHome()
             "setup" -> showSetup()
         }
@@ -2096,9 +2096,12 @@ class MainActivity : Activity() {
 
     /** 设置页 → 夸克网盘账号：打开「账号 / 扫描」页签 */
     private fun openQuarkAccount() {
-        qkFromSetup = true
-        qkTab = "account"
-        showQuark()
+        openQuarkHome()
+    }
+
+    /** 夸克网盘：和媒体库同一套 Infuse 式界面（LibraryActivity 的夸克页），登录 / 分享链接也在那里 */
+    private fun openQuarkHome() {
+        startActivity(Intent(this, LibraryActivity::class.java).putExtra(LibraryActivity.EXTRA_SCOPE, "quark"))
     }
 
     private fun showSetupCompact() {
@@ -2173,6 +2176,14 @@ class MainActivity : Activity() {
             showSetup()
         })
         col.addView(interfaceCard)
+
+        col.addView(sectionLabel("媒体库与刮削"))
+        col.addView(card().apply {
+            MediaLibrary.initSettings(this@MainActivity)
+            addView(settingRow("资料刮削", scrapeSummary()) { showScrapeSettings() })
+            addView(divider())
+            addView(settingRow("局域网媒体库", "SMB / WebDAV / FTP / SFTP 共享") { openLibrary() })
+        })
 
         col.addView(sectionLabel("服务器"))
         val server = card()
@@ -8715,6 +8726,61 @@ class MainActivity : Activity() {
      * 「最近播放」里接着放：一部剧带上整季进播放器，自动下一集、跳片头片尾都照常生效。
      * 上次那集已经看完的话，直接从下一集开始。老版本留下的单集记录按单个地址播。
      */
+    private fun scrapeSummary(): String {
+        val key = MediaLibrary.tmdbKey
+        return if (key.isEmpty()) "TMDB 未配置 · 本地 nfo + 豆瓣" else "TMDB 优先 · 豆瓣兜底"
+    }
+
+    /** 刮削设置：媒体库和夸克网盘共用（本地 nfo → TMDB → 豆瓣） */
+    private fun showScrapeSettings() {
+        MediaLibrary.initSettings(this)
+        val key = MediaLibrary.tmdbKey
+        val rows = listOf(
+            "TMDB API Key：" + if (key.isEmpty()) "未填写" else key.take(6) + "…" + key.takeLast(4),
+            "TMDB 接口地址：" + MediaLibrary.tmdbApi,
+            "TMDB 图片地址：" + MediaLibrary.tmdbImage,
+            "有 nfo 时联网补齐缺的海报 / 简介：" + if (MediaLibrary.fillMissing) "开" else "关",
+            "豆瓣兜底：" + if (prefs.serverUrl.isNotEmpty()) "走 LibreTV 服务器代理" else "没配置服务器，不可用",
+            "清空海报 / 背景图缓存",
+        )
+        fun back() {
+            showScrapeSettings()
+            if (currentScreen == "setup") showSetup()
+        }
+        fun edit(title: String, value: String, hint: String, onSet: (String) -> Unit) {
+            val et = EditText(this).apply {
+                setText(value)
+                setSelection(value.length)
+                setHint(hint)
+                setSingleLine(true)
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            }
+            AlertDialog.Builder(this)
+                .setTitle(title)
+                .setView(FrameLayout(this).apply { setPadding(dp(20), dp(8), dp(20), 0); addView(et) })
+                .setPositiveButton("确定") { _, _ -> onSet(et.text.toString()); back() }
+                .setNegativeButton("取消") { _, _ -> back() }
+                .show()
+        }
+        AlertDialog.Builder(this)
+            .setTitle("资料刮削（媒体库 / 夸克网盘）")
+            .setItems(rows.toTypedArray()) { _, which ->
+                when (which) {
+                    0 -> edit("TMDB API Key（v3 Key 或 v4 读取令牌）", MediaLibrary.tmdbKey, "themoviedb.org → 设置 → API") { MediaLibrary.tmdbKey = it }
+                    1 -> edit("TMDB 接口地址（国内可填反代）", MediaLibrary.tmdbApi, "https://api.themoviedb.org/3") { MediaLibrary.tmdbApi = it }
+                    2 -> edit("TMDB 图片地址（国内可填反代）", MediaLibrary.tmdbImage, "https://image.tmdb.org/t/p") {
+                        MediaLibrary.tmdbImage = it
+                        LibImages.clearDisk()
+                    }
+                    3 -> { MediaLibrary.fillMissing = !MediaLibrary.fillMissing; back() }
+                    4 -> back()
+                    else -> { LibImages.clearDisk(); toast("已清空"); back() }
+                }
+            }
+            .setNegativeButton("关闭", null)
+            .show()
+    }
+
     /** 媒体库（局域网 SMB / WebDAV / FTP / SFTP 共享）：单独一个页面 */
     private fun openLibrary(titleId: String = "", resume: Boolean = false) {
         startActivity(Intent(this, LibraryActivity::class.java).apply {
@@ -9426,7 +9492,7 @@ class MainActivity : Activity() {
                 "anime" -> bar.addView(navTab("动漫", mediaType == "anime") { switchCategory("anime") })
                 "show" -> bar.addView(navTab("综艺", mediaType == "show") { switchCategory("show") })
                 "hongguo" -> bar.addView(navTab("红果短剧", false) { showHongguo() })
-                "quark" -> bar.addView(navTab("夸克网盘", false) { qkFromSetup = false; showQuark() })
+                "quark" -> bar.addView(navTab("夸克网盘", false) { openQuarkHome() })
                 "bili" -> bar.addView(navTab("哔哩哔哩", false) { blFromSetup = false; showBili() })
                 "search" -> bar.addView(navTab("搜索", false) { showHome() })
                 "browse" -> bar.addView(navTab("片源", false) { showBrowse() })

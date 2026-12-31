@@ -227,6 +227,11 @@ object MediaLibrary {
     /** 数据变了（扫描完成 / 刮削到一部）：界面刷新 */
     var onChanged: (() -> Unit)? = null
 
+    /** 只读写刮削设置（App 设置页用），不加载片库 */
+    fun initSettings(ctx: Context) {
+        if (!::sp.isInitialized) sp = ctx.applicationContext.getSharedPreferences("library", Context.MODE_PRIVATE)
+    }
+
     fun init(ctx: Context) {
         if (::app.isInitialized && loaded) return
         app = ctx.applicationContext
@@ -290,11 +295,37 @@ object MediaLibrary {
 
     fun snapshot(): List<LibTitle> = synchronized(lock) { titles.toList() }
 
-    fun movies(): List<LibTitle> = snapshot().filter { !it.isTv }
-    fun shows(): List<LibTitle> = snapshot().filter { it.isTv }
+    /* 两个「库」共用一套数据和界面：scope = "quark" 是夸克网盘页，其余是媒体库（局域网共享） */
 
-    fun genres(): List<String> = snapshot().flatMap { it.genres }.groupingBy { it }.eachCount()
+    fun shareOfFolder(folderId: String): String? = synchronized(lock) { folders.firstOrNull { it.id == folderId }?.shareId }
+
+    fun inScope(t: LibTitle, scope: String): Boolean = (shareOfFolder(t.folderId) == NetFs.QUARK_ID) == (scope == "quark")
+
+    fun scoped(scope: String): List<LibTitle> = snapshot().filter { inScope(it, scope) }
+
+    fun foldersOf(scope: String): List<LibFolder> = synchronized(lock) {
+        folders.filter { (it.shareId == NetFs.QUARK_ID) == (scope == "quark") }
+    }
+
+    fun genres(list: List<LibTitle>): List<String> = list.flatMap { it.genres }.groupingBy { it }.eachCount()
         .entries.sortedByDescending { it.value }.map { it.key }
+
+    /** 夸克页：整个网盘作为一个文件夹（自动识别电影 / 剧集），第一次进来自动加上 */
+    fun ensureQuarkFolder(): LibFolder {
+        synchronized(lock) { folders.firstOrNull { it.shareId == NetFs.QUARK_ID }?.let { return it } }
+        NetFs.ensureQuarkShare()
+        val f = LibFolder(NetFs.newId(), NetFs.QUARK_ID, "", "auto", "夸克网盘")
+        synchronized(lock) { folders += f }
+        save()
+        return f
+    }
+
+    @Volatile
+    var lastScanAt: Long
+        get() = if (::sp.isInitialized) sp.getLong("scan_at_quark", 0L) else 0L
+        set(v) {
+            if (::sp.isInitialized) sp.edit().putLong("scan_at_quark", v).apply()
+        }
 
     /** 播放器：这个文件的外挂字幕 */
     fun subtitlesFor(uri: String): List<LibSub> {
@@ -335,6 +366,14 @@ object MediaLibrary {
     fun removeShareData(shareId: String) {
         val ids = synchronized(lock) { folders.filter { it.shareId == shareId }.map { it.id } }
         ids.forEach { removeFolder(it) }
+    }
+
+    /** 清空一个「库」的片单（媒体库 / 夸克），文件夹和共享保留 */
+    fun clearScope(scope: String) {
+        val ids = foldersOf(scope).map { it.id }.toSet()
+        synchronized(lock) { titles.removeAll { it.folderId in ids } }
+        save()
+        onChanged?.invoke()
     }
 
     fun clearAll() {
@@ -382,6 +421,7 @@ object MediaLibrary {
                 }
                 save()
                 notifyChanged()
+                if (targets.any { it.shareId == NetFs.QUARK_ID }) lastScanAt = System.currentTimeMillis()
                 scrapeAll(rescrape, api)
             } finally {
                 scanning = false
@@ -397,6 +437,8 @@ object MediaLibrary {
     }
 
     private class Scan(val folder: LibFolder) {
+        /** 夸克：视频 / 字幕用 quark:// 地址播放（直链过期重取、转码兜底都在那条路上） */
+        val quark = folder.shareId == NetFs.QUARK_ID
         val videos = ArrayList<NetEntry>()
         val subs = ArrayList<NetEntry>()
         val nfos = HashMap<String, NetEntry>()
@@ -678,12 +720,15 @@ object MediaLibrary {
                 "ttml" -> "application/ttml+xml"
                 else -> "application/x-subrip"
             }
-            LibSub(NetFs.uri(sc.folder.shareId, s.path), label, lang, mime)
+            LibSub(mediaUri(sc, s), label, lang, mime)
         }.filter { it.mime != "" && !it.uri.endsWith(".sub") && !it.uri.endsWith(".smi") }
     }
 
+    private fun mediaUri(sc: Scan, e: NetEntry): String =
+        if (sc.quark && e.id.isNotEmpty()) Quark.fileUrl(e.id, e.name) else NetFs.uri(sc.folder.shareId, e.path)
+
     private fun fileOf(sc: Scan, e: NetEntry) =
-        LibFile(NetFs.uri(sc.folder.shareId, e.path), e.name, e.size, e.mtime, subsFor(sc, e))
+        LibFile(mediaUri(sc, e), e.name, e.size, e.mtime, subsFor(sc, e))
 
     /** 同目录里按名字找图：先找「文件名-poster.jpg」，再找通用的 poster.jpg / folder.jpg … */
     private fun findImage(sc: Scan, dir: String, base: String?, vararg names: String): String {
