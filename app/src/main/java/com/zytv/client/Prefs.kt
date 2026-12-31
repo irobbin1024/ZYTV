@@ -554,6 +554,20 @@ class Prefs(ctx: Context) {
     var latestUrl: String
         get() = sp.getString("latest_url", "") ?: ""
         set(v) = sp.edit().putString("latest_url", v).apply()
+    /** 最新版本 APK 的下载地址与大小（Release 附件） */
+    var latestApkUrl: String
+        get() = sp.getString("latest_apk_url", "") ?: ""
+        set(v) = sp.edit().putString("latest_apk_url", v).apply()
+
+    var latestApkSize: Long
+        get() = sp.getLong("latest_apk_size", 0L)
+        set(v) = sp.edit().putLong("latest_apk_size", v).apply()
+
+    /** 用户选了「跳过这个版本」的 tag：启动时不再弹窗（首页胶囊仍在） */
+    var skippedUpdateTag: String
+        get() = sp.getString("skipped_update_tag", "") ?: ""
+        set(v) = sp.edit().putString("skipped_update_tag", v).apply()
+
     /** 远端最新 tag（空表示已是最新或还没检查过） */
     var latestTag: String
         get() = sp.getString("latest_tag", "") ?: ""

@@ -252,6 +252,7 @@ class MainActivity : Activity() {
         CrashLog.install(this)
         CrashLog.setContext("页面", "主界面")
         checkLastCrash()
+        Updater.cleanup(this)
         maybeCheckUpdate()
 
         // 电视横屏不变；手机竖屏用（清单里不再写死横屏）
@@ -296,6 +297,11 @@ class MainActivity : Activity() {
         super.onResume()
         foreground = true
         hideSystemUi()
+        // 刚去系统设置里允许了「安装未知应用」：接着下载安装
+        if (updateAfterPermission && ::prefs.isInitialized) {
+            updateAfterPermission = false
+            if (Updater.canInstall(this)) root.post { startUpdate() } else toast("还没允许安装未知应用，更新已取消")
+        }
         // 手机：回到前台就和电视同步一次（看完一集回来，进度马上到电视上）
         if (::prefs.isInitialized) autoSync()
         // 从播放器回来：把「看到哪了」刷新到当前界面上
@@ -1575,9 +1581,10 @@ class MainActivity : Activity() {
      * 不因后面一次断网就把提示抹掉。
      */
     private fun maybeCheckUpdate() {
-        // ZYTV 是二次发行版，上游 DpadTV 的 Release 不适用于本包（包名、签名都不同），
-        // 检查到「新版本」只会把用户引去装另一个 App。没有自己的发布渠道之前先关掉。
-        if (BuildConfig.APPLICATION_ID != "com.dpadtv.client") return  // 上游 DpadTV 的包名，ZYTV 不走上游更新
+        // 上次检查已经知道有新版本：这次启动先弹出来（检查本身有节流，不一定会再发请求）
+        if (UpdateChecker.isNewer(prefs.latestTag, BuildConfig.VERSION_NAME)) {
+            root.post { promptUpdate(prefs.latestTag) }
+        }
         val now = System.currentTimeMillis()
         // 拿到结果后 30 分钟内不再请求；请求失败（断网/被墙/限流）只等 10 分钟，
         // 免得一次网络抖动就把更新提示压掉半天。
@@ -1592,17 +1599,131 @@ class MainActivity : Activity() {
                 prefs.latestTag = info.tag
                 prefs.latestNotes = info.notes
                 prefs.latestUrl = info.url
-                if (firstSeen) toast("发现新版本 ${info.tag}，首页右上角可查看")
+                prefs.latestApkUrl = info.apkUrl
+                prefs.latestApkSize = info.apkSize
+                if (firstSeen) promptUpdate(info.tag)
             } else {
                 prefs.latestTag = ""
                 prefs.latestNotes = ""
                 prefs.latestUrl = ""
+                prefs.latestApkUrl = ""
+                prefs.latestApkSize = 0L
             }
             // 检查是异步的：首页早就画好了，光把 latestTag 写进 prefs 不会自己长出胶囊。
             // 以前只有进一次设置再回来（首页被重建）才看得到提示，现在就地补一次。
             refreshUpdateHints()
         }
     }
+    /* --------------------------------------------------------- 应用内更新 */
+
+    /** 这次启动已经弹过更新提示（每次启动最多弹一次） */
+    private var updatePrompted = false
+    /** 去系统设置里允许「安装未知应用」了：回来后接着装 */
+    private var updateAfterPermission = false
+    @Volatile
+    private var updateCancelled = false
+
+    private fun promptUpdate(tag: String) {
+        if (updatePrompted || isFinishing) return
+        if (!UpdateChecker.isNewer(tag, BuildConfig.VERSION_NAME)) return
+        if (prefs.skippedUpdateTag == tag) return
+        updatePrompted = true
+        val notes = prefs.latestNotes.trim().ifEmpty { "（这个版本没有写更新说明）" }.let { if (it.length > 1200) it.take(1200) + "…" else it }
+        val size = prefs.latestApkSize.takeIf { it > 0 }?.let { " · 安装包 %.1f MB".format(it / 1048576.0) }.orEmpty()
+        AlertDialog.Builder(this)
+            .setTitle("发现新版本 $tag")
+            .setMessage("当前 ${BuildConfig.VERSION_NAME}$size\n\n$notes")
+            .setPositiveButton("立即更新") { _, _ -> startUpdate() }
+            .setNeutralButton("跳过这个版本") { _, _ ->
+                prefs.skippedUpdateTag = tag
+                toast("不再提醒 $tag（首页右上角仍可更新）")
+            }
+            .setNegativeButton("稍后", null)
+            .show()
+    }
+
+    /** 下载最新 APK 并安装；没有 APK 附件时退回扫码下载 */
+    private fun startUpdate() {
+        val url = prefs.latestApkUrl
+        val tag = prefs.latestTag
+        if (url.isEmpty() || tag.isEmpty()) {
+            showUpdateDetail()
+            return
+        }
+        if (!Updater.canInstall(this)) {
+            AlertDialog.Builder(this)
+                .setTitle("需要允许安装更新")
+                .setMessage("第一次应用内更新，需要在接下来的系统页面里允许 ZYTV「安装未知应用」，然后按返回键回到 ZYTV，会自动继续。")
+                .setPositiveButton("去允许") { _, _ ->
+                    updateAfterPermission = true
+                    Updater.openInstallPermission(this)
+                }
+                .setNegativeButton("取消", null)
+                .show()
+            return
+        }
+        val bar = android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 1000
+            isIndeterminate = true
+        }
+        val label = TextView(this).apply {
+            setTextColor(Ui.TEXT_DIM)
+            setTextSize(14f)
+            text = "正在连接 GitHub…"
+            setPadding(0, dp(10), 0, 0)
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(16), dp(24), dp(4))
+            addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(16)))
+            addView(label)
+        }
+        updateCancelled = false
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("下载 ZYTV $tag")
+            .setView(box)
+            .setCancelable(false)
+            .setNegativeButton("取消") { _, _ -> updateCancelled = true }
+            .show()
+        scope.launch {
+            val r = withContext(Dispatchers.IO) {
+                runCatching {
+                    Updater.download(this@MainActivity, url, tag, prefs.latestApkSize, { done, total ->
+                        runOnUiThread {
+                            if (total > 0) {
+                                bar.isIndeterminate = false
+                                bar.progress = (done * 1000 / total).toInt()
+                                label.text = "%.1f / %.1f MB".format(done / 1048576.0, total / 1048576.0)
+                            } else {
+                                label.text = "%.1f MB".format(done / 1048576.0)
+                            }
+                        }
+                    }, { updateCancelled })
+                }
+            }
+            runCatching { dlg.dismiss() }
+            val apk = r.getOrNull()
+            if (apk == null) {
+                if (!updateCancelled) {
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle("下载失败")
+                        .setMessage((r.exceptionOrNull()?.message ?: "未知错误") + "\n\n可以稍后再试，或用手机扫码下载后用 U 盘安装。")
+                        .setPositiveButton("重试") { _, _ -> startUpdate() }
+                        .setNeutralButton("扫码下载") { _, _ -> showUpdateDetail() }
+                        .setNegativeButton("取消", null)
+                        .show()
+                }
+                return@launch
+            }
+            try {
+                toast("下载完成，正在安装…")
+                Updater.install(this@MainActivity, apk)
+            } catch (e: Exception) {
+                toast("安装失败：${e.message ?: e.javaClass.simpleName}")
+            }
+        }
+    }
+
     /* --------------------------------------------------------- 更新提示 */
 
     /** 检测结果回来后，就地刷新首页胶囊与设置页页脚（不重建整页，免得焦点和滚动位置被重置） */
@@ -1639,7 +1760,7 @@ class MainActivity : Activity() {
 
     private fun showUpdateDetail() {
         val notes = prefs.latestNotes.ifEmpty { "（这个版本没有提供更新说明）" }
-        val url = prefs.latestUrl.ifEmpty { "https://github.com/AresCNZJ/DpadTV/releases" }
+        val url = prefs.latestUrl.ifEmpty { UpdateChecker.RELEASES_PAGE }
 
         // 左栏：更新说明，内容长时可滚动
         val notesView = TextView(this).apply {
@@ -1695,7 +1816,14 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this)
             .setTitle("新版本 " + prefs.latestTag + "（当前 " + BuildConfig.VERSION_NAME + "）")
             .setView(row)
-            .setPositiveButton("知道了") { _, _ -> showRecommend() }
+            .apply {
+                if (prefs.latestApkUrl.isNotEmpty()) {
+                    setPositiveButton("立即更新") { _, _ -> startUpdate() }
+                    setNegativeButton("稍后", null)
+                } else {
+                    setPositiveButton("知道了") { _, _ -> showRecommend() }
+                }
+            }
             .show()
     }
 

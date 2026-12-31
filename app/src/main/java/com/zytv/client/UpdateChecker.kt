@@ -7,19 +7,24 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * 检查 GitHub Releases 的最新版本。
+ * 检查 ZYTV 自己仓库（github.com/irobbin1024/ZYTV）Releases 的最新版本，顺带拿到 APK 的下载地址。
  *
  * 只请求 `/releases/latest`（一次），拿 tag 名、更新说明和页面地址；
  * 失败（断网、被墙、限流、仓库没发 Release）静默返回 null，不影响使用。
  */
 object UpdateChecker {
 
-    private const val API = "https://api.github.com/repos/AresCNZJ/DpadTV/releases/latest"
+    const val REPO = "irobbin1024/ZYTV"
+    const val RELEASES_PAGE = "https://github.com/$REPO/releases"
+    private const val API = "https://api.github.com/repos/$REPO/releases/latest"
 
     data class ReleaseInfo(
         val tag: String,
         val notes: String,
         val url: String,
+        /** Release 附件里的 .apk（没有就为空，只能扫码去网页下） */
+        val apkUrl: String = "",
+        val apkSize: Long = 0L,
     )
 
     fun check(onResult: (ReleaseInfo?) -> Unit) {
@@ -37,10 +42,25 @@ object UpdateChecker {
                     if (tag.isEmpty()) {
                         null
                     } else {
+                        val assets = o.optJSONArray("assets")
+                        var apkUrl = ""
+                        var apkSize = 0L
+                        if (assets != null) {
+                            for (i in 0 until assets.length()) {
+                                val a = assets.optJSONObject(i) ?: continue
+                                if (a.optString("name").endsWith(".apk", true)) {
+                                    apkUrl = a.optString("browser_download_url")
+                                    apkSize = a.optLong("size")
+                                    break
+                                }
+                            }
+                        }
                         ReleaseInfo(
                             tag = tag,
                             notes = o.optString("body", ""),
                             url = o.optString("html_url", ""),
+                            apkUrl = apkUrl,
+                            apkSize = apkSize,
                         )
                     }
                 } else {
