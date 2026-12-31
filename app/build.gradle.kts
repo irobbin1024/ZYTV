@@ -99,6 +99,11 @@ android {
         }
     }
 
+    testOptions {
+        // 单元测试在 JVM 上跑：android.* 的桩方法返回默认值，不抛「not mocked」
+        unitTests.isReturnDefaultValues = true
+    }
+
     lint {
         abortOnError = false
         checkReleaseBuilds = false
@@ -130,4 +135,9 @@ dependencies {
     implementation("com.hierynomus:smbj:0.14.0")          // SMB 2/3
     implementation("commons-net:commons-net:3.11.1")      // FTP / FTPS
     implementation("com.github.mwiede:jsch:0.2.22")       // SFTP（JSch 的维护分支）
+    // FFmpeg 音频软解：DTS / DTS-HD / TrueHD / AC3 等电视解不了、又不能直出时由 App 自己解（Jellyfin 打包的 Media3 扩展）
+    implementation("org.jellyfin.media3:media3-ffmpeg-decoder:1.9.0+1")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }

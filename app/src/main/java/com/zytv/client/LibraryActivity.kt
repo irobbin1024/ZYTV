@@ -142,6 +142,13 @@ class LibraryActivity : Activity() {
         } else {
             navigate { showHome() }
         }
+        // 媒体库：距上次扫描超过 6 小时，进来时后台增量重扫（文件没变的片不会重新读 nfo）
+        if (!isQuark && !MediaLibrary.scanning) {
+            val mine = MediaLibrary.foldersOf("")
+            if (mine.isNotEmpty() && System.currentTimeMillis() - MediaLibrary.lastMediaScanAt > 6 * 60 * 60_000L) {
+                MediaLibrary.scan(mine.map { it.id }, api = api)
+            }
+        }
     }
 
     /** 夸克：第一次进来、或距上次扫描超过 12 小时，先跟进分享订阅的新集，再扫一遍网盘 */
@@ -543,9 +550,9 @@ class LibraryActivity : Activity() {
         }
         bar.addView(text(if (isQuark) "夸克网盘" else "媒体库", if (isPhone) 20f else 24f, Ui.TEXT, bold = true).apply { setPadding(0, 0, dp(24), 0) })
         val tabs = if (isQuark) {
-            listOf("home" to "首页", "movie" to "电影", "tv" to "剧集", "share" to "分享链接", "account" to "账号")
+            listOf("home" to "首页", "movie" to "电影", "tv" to "剧集", "search" to "搜索", "share" to "分享链接", "account" to "账号")
         } else {
-            listOf("home" to "首页", "movie" to "电影", "tv" to "剧集", "folders" to "文件夹")
+            listOf("home" to "首页", "movie" to "电影", "tv" to "剧集", "search" to "搜索", "folders" to "文件夹")
         }
         val tabRow = hRow().apply { gravity = Gravity.CENTER_VERTICAL }
         tabs.forEach { (id, label) ->
@@ -576,6 +583,7 @@ class LibraryActivity : Activity() {
                         "tv" -> { { showGrid("tv") } }
                         "folders" -> { { showFolders() } }
                         "share" -> { { showQuarkShares() } }
+                        "search" -> { { showSearch() } }
                         else -> { { showQuarkAccount() } }
                     }
                     current?.invoke()
@@ -1515,6 +1523,77 @@ class LibraryActivity : Activity() {
             putExtra(PlayerActivity.EXTRA_SOURCE_NAME, MediaLibrary.SOURCE_NAME)
             putExtra(PlayerActivity.EXTRA_VOD_ID, t.id)
         })
+    }
+
+    /* ================================================================ 搜索 */
+
+    private var searchQuery = ""
+
+    /** 按片名 / 原名 / 演员 / 导演 / 类型 / 年份 / 分集标题搜 */
+    private fun searchHits(q: String): List<LibTitle> {
+        val k = q.trim().lowercase()
+        if (k.isEmpty()) return emptyList()
+        val parts = k.split(Regex("\\s+")).filter { it.isNotEmpty() }
+        return lib().map { t ->
+            val fields = listOf(t.title, t.originalTitle, t.director, t.year.takeIf { it > 0 }?.toString().orEmpty()) +
+                t.cast.map { it.name } + t.genres + t.episodes.map { it.title }
+            val hay = fields.joinToString("\u0001").lowercase()
+            val score = when {
+                t.title.lowercase() == k -> 0
+                t.title.lowercase().startsWith(k) -> 1
+                t.title.lowercase().contains(k) || t.originalTitle.lowercase().contains(k) -> 2
+                parts.all { hay.contains(it) } -> 3
+                else -> -1
+            }
+            t to score
+        }.filter { it.second >= 0 }.sortedWith(compareBy({ it.second }, { it.first.sortTitle })).map { it.first }
+    }
+
+    private fun showSearch() {
+        val page = FrameLayout(this)
+        val col = vCol()
+        col.addView(navBar("search"))
+        val head = hRow().apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(sidePad), dp(10), dp(sidePad), dp(14))
+        }
+        val ask = pill(if (searchQuery.isEmpty()) "🔍  输入片名、演员、导演…" else "🔍  $searchQuery", primary = true) {
+            prompt("搜索", searchQuery, hint = "片名、原名、演员、导演、类型都可以") { q ->
+                searchQuery = q.trim()
+                current?.invoke()
+            }
+        }
+        head.addView(ask)
+        val hits = searchHits(searchQuery)
+        if (searchQuery.isNotEmpty()) head.addView(text("   ${hits.size} 部", 15f, Ui.TEXT_DIM))
+        col.addView(head)
+        val grid = vCol().apply { setPadding(dp(sidePad), dp(8), dp(sidePad), dp(48)) }
+        val cardDp = if (isPhone) 100 else 150
+        val gapDp = if (isPhone) 12 else 26
+        val usable = screenW - dp(sidePad) * 2
+        val cols = ((usable + dp(gapDp)) / (dp(cardDp) + dp(gapDp))).coerceAtLeast(2)
+        var row: LinearLayout? = null
+        hits.forEachIndexed { i, t ->
+            if (i % cols == 0) {
+                row = hRow().apply { setPadding(0, 0, 0, dp(22)) }
+                grid.addView(row)
+            }
+            if (i % cols != 0) row?.addView(gap(gapDp))
+            row?.addView(posterCard(t, cardDp))
+        }
+        if (searchQuery.isNotEmpty() && hits.isEmpty()) {
+            grid.addView(text("没有找到「$searchQuery」", 18f, Ui.TEXT_DIM).apply { setPadding(0, dp(40), 0, 0) })
+        }
+        col.addView(ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            clipChildren = false
+            addView(grid)
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        page.addView(col)
+        setScreen("search", page)
+        ask.requestFocus()
+        // 第一次进来直接弹出输入
+        if (searchQuery.isEmpty()) ask.post { ask.performClick() }
     }
 
     /* ================================================================ 文件夹 */

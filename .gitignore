@@ -39,3 +39,5 @@ Claude outputs/
 
 # tools/tv-crash.sh 从电视拉下来的闪退记录
 crash-logs/
+# install-tv.sh 记录最近一次装到电视上的提交
+.last-install

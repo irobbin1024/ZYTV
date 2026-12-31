@@ -7,6 +7,7 @@
 #   bash tools/release.sh patch      # 修订号 +1（2.1.0 → 2.1.1）
 #   bash tools/release.sh major      # 主版本号 +1（2.1.0 → 3.0.0）
 #   bash tools/release.sh 2.3.0      # 指定版本号
+#   加 --force：跳过「这个提交在电视上装过没有」的检查
 #
 # 做的事：改 versionName / versionCode → 编译（不带「测试版」字样）→ 提交并打 tag
 #        → 推到 origin 的 main → 创建 Release、上传 dist/ZYTV-<版本>.apk，更新说明取上次发布以来的提交标题
@@ -25,9 +26,29 @@ die()  { printf "\n\033[31m✗ %s\033[0m\n" "$*"; exit 1; }
 REPO="irobbin1024/ZYTV"
 GRADLE="app/build.gradle.kts"
 
+FORCE=0
+ARG="minor"
+for a in "$@"; do
+  case "$a" in
+    --force|-f) FORCE=1 ;;
+    *) ARG="$a" ;;
+  esac
+done
+
 command -v gh >/dev/null 2>&1 || die "没装 gh：brew install gh，然后 gh auth login"
 gh auth status >/dev/null 2>&1 || die "gh 还没登录：先执行 gh auth login"
 [ -z "$(git status --porcelain --untracked-files=no)" ] || die "有未提交的改动，先提交再发布"
+
+# 发布前先在电视上试过：install-tv.sh 装成功后会把提交号写进 .last-install
+HEAD_SHA="$(git rev-parse HEAD)"
+TESTED="$(cat .last-install 2>/dev/null || true)"
+if [ "$FORCE" != 1 ] && [ "$TESTED" != "$HEAD_SHA" ]; then
+  printf "\n\033[33m!! 当前提交 %s 还没在电视上装过（上次装的是 %s）。\033[0m\n" "${HEAD_SHA:0:7}" "${TESTED:0:7}"
+  echo "   建议先：bash tools/install-tv.sh  在电视上试一遍，再来发布。"
+  printf "   仍然发布？(y/N) "
+  read -r yn
+  case "$yn" in y|Y|yes) ;; *) die "已取消" ;; esac
+fi
 
 CUR="$(grep -m1 -E 'versionName *= *"' "$GRADLE" | sed -E 's/.*"([^"]+)".*/\1/')"
 CODE="$(grep -m1 -E 'versionCode *= *[0-9]+' "$GRADLE" | sed -E 's/[^0-9]*([0-9]+).*/\1/')"
@@ -35,7 +56,6 @@ CODE="$(grep -m1 -E 'versionCode *= *[0-9]+' "$GRADLE" | sed -E 's/[^0-9]*([0-9]
 MA="$(echo "$CUR" | cut -d. -f1)"; MI="$(echo "$CUR" | cut -d. -f2)"; PA="$(echo "$CUR" | cut -d. -f3)"
 MI="${MI:-0}"; PA="${PA:-0}"
 
-ARG="${1:-minor}"
 case "$ARG" in
   major) NEW="$((MA + 1)).0.0" ;;
   minor) NEW="${MA}.$((MI + 1)).0" ;;
@@ -75,6 +95,22 @@ OUT="dist/ZYTV-${NEW}.apk"
 cp "$APK" "$OUT"
 trap - ERR
 
+# 更新检查的备用通道：仓库里的 release/latest.json（App 连不上 GitHub API 时经 jsDelivr 读它）
+APK_SIZE="$(stat -f%z "$OUT" 2>/dev/null || wc -c < "$OUT" | tr -d ' ')"
+mkdir -p release
+TAG="$TAG" APK_SIZE="$APK_SIZE" REPO="$REPO" NOTES="$NOTES" OUTNAME="$(basename "$OUT")" python3 - <<'PY' > release/latest.json || die "生成 release/latest.json 失败（需要 python3）"
+import json, os
+tag = os.environ["TAG"]; repo = os.environ["REPO"]
+print(json.dumps({
+    "tag": tag,
+    "notes": os.environ["NOTES"],
+    "url": f"https://github.com/{repo}/releases/tag/{tag}",
+    "apk": f"https://github.com/{repo}/releases/download/{tag}/{os.environ['OUTNAME']}",
+    "size": int(os.environ["APK_SIZE"]),
+}, ensure_ascii=False, indent=2))
+PY
+git add release/latest.json
+
 say "提交并打 tag ${TAG}"
 git commit -q -am "release: ${TAG}"
 git tag -a "$TAG" -m "ZYTV ${TAG}"
@@ -91,6 +127,8 @@ NOTES_FILE="$(mktemp -t zytv-notes)"
 } > "$NOTES_FILE"
 gh release create "$TAG" "$OUT" --repo "$REPO" --title "ZYTV ${TAG}" --notes-file "$NOTES_FILE"
 rm -f "$NOTES_FILE"
+# 让 jsDelivr 马上换成新的 latest.json（否则 CDN 缓存最多 12 小时）
+curl -s -m 15 "https://purge.jsdelivr.net/gh/${REPO}@main/release/latest.json" >/dev/null 2>&1 || true
 
 say "完成：https://github.com/${REPO}/releases/tag/${TAG}"
 echo "  安装包：${OUT}（$(du -h "$OUT" | cut -f1)）"

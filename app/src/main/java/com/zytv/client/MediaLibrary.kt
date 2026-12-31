@@ -349,6 +349,13 @@ object MediaLibrary {
         return f
     }
 
+    /** 媒体库（局域网）上次扫描时间：进媒体库时超过 6 小时自动后台重扫 */
+    var lastMediaScanAt: Long
+        get() = if (::sp.isInitialized) sp.getLong("scan_at_media", 0L) else 0L
+        set(v) {
+            if (::sp.isInitialized) sp.edit().putLong("scan_at_media", v).apply()
+        }
+
     var lastScanAt: Long
         get() = if (::sp.isInitialized) sp.getLong("scan_at_quark", 0L) else 0L
         set(v) {
@@ -464,6 +471,7 @@ object MediaLibrary {
                 save()
                 notifyChanged()
                 if (targets.any { it.shareId == NetFs.QUARK_ID }) lastScanAt = System.currentTimeMillis()
+                if (targets.any { it.shareId != NetFs.QUARK_ID }) lastMediaScanAt = System.currentTimeMillis()
                 scrapeAll(rescrape, api)
             } finally {
                 scanning = false
@@ -481,6 +489,8 @@ object MediaLibrary {
     private class Scan(val folder: LibFolder) {
         /** 夸克：视频 / 字幕用 quark:// 地址播放（直链过期重取、转码兜底都在那条路上） */
         val quark = folder.shareId == NetFs.QUARK_ID
+        /** 上次扫描的结果：文件没变的片直接沿用，不再读 nfo / 找图（增量扫描） */
+        var prev: Map<String, LibTitle> = emptyMap()
         val videos = ArrayList<NetEntry>()
         val subs = ArrayList<NetEntry>()
         val nfos = HashMap<String, NetEntry>()
@@ -525,6 +535,7 @@ object MediaLibrary {
         val sc = Scan(f)
         NetFs.withFs(f.shareId) { fs -> walk(fs, f.path, sc, 0) }
         val existing = synchronized(lock) { titles.filter { it.folderId == f.id } }
+        sc.prev = existing.associateBy { it.id }
         val built = group(sc)
         // 合并：同一个 id（同一部片）保留已经刮到的元数据和收藏状态，只更新文件
         val merged = built.map { n ->
@@ -855,6 +866,7 @@ object MediaLibrary {
             dirUri = NetFs.uri(sc.folder.shareId, dir),
             addedAt = files.maxOf { it.mtime }.takeIf { it > 0 } ?: System.currentTimeMillis(),
         )
+        reuse(sc, t)?.let { return it }
         // nfo：同名.nfo > movie.nfo（只有自己一部片的文件夹）
         val nfo = sc.nfos["${dir}/${base}.nfo".trim('/').lowercase()]
             ?: if (ownDir != null) sc.nfos[NetFs.join(dir, "movie.nfo").lowercase()] else null
@@ -907,6 +919,7 @@ object MediaLibrary {
             addedAt = file.mtime.takeIf { it > 0 } ?: System.currentTimeMillis(),
             runtime = ((pl?.durationMs ?: 0L) / 60_000L).toInt(),
         )
+        reuse(sc, t)?.let { return it }
         val nfo = sc.nfos[NetFs.join(root, "movie.nfo").lowercase()]
             ?: sc.nfos[NetFs.join(root, "$rootName.nfo").lowercase()]
         if (nfo != null) {
@@ -918,11 +931,27 @@ object MediaLibrary {
         return t
     }
 
+    /** 增量扫描：同一部片、文件（地址 / 大小 / 修改时间）都没变，而且上次已经有资料 → 沿用上次的 */
+    private fun reuse(sc: Scan, t: LibTitle): LibTitle? {
+        val old = sc.prev[t.id] ?: return null
+        if (old.source == "none") return null
+        fun sig(l: List<LibFile>) = l.map { it.uri + "|" + it.size + "|" + it.mtime }.toSet()
+        return if (sig(old.files) == sig(t.files)) old.copy(files = t.files) else null
+    }
+
     private fun buildShow(sc: Scan, showDirKey: String, eps: List<Pair<NetEntry, Pair<Int, Int>>>): LibTitle {
         val showDir = showDirKey.substringBefore('\u0000')
         val looseName = showDirKey.substringAfter('\u0000', "")
         val name = if (looseName.isNotEmpty()) parseName(eps.first().first.name) else parseName(showDir.substringAfterLast('/'))
         val id = idOf(sc.folder.id, "tv", showDirKey)
+        // 增量：这部剧的文件一个没变，沿用上次的结果（不再逐集读 nfo）
+        sc.prev[id]?.let { old ->
+            if (old.source != "none") {
+                val now = eps.map { mediaUri(sc, it.first) + "|" + it.first.size + "|" + it.first.mtime }.toSet()
+                val before = old.episodes.map { it.file.uri + "|" + it.file.size + "|" + it.file.mtime }.toSet()
+                if (now == before) return old
+            }
+        }
         val t = LibTitle(
             id = id,
             kind = "tv",

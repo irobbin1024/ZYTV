@@ -1514,7 +1514,10 @@ class PlayerActivity : Activity() {
 
     /** 解码方式：0 自动 / 1 强制软解 / 2 强制硬解 */
     private fun buildRenderers(): DefaultRenderersFactory {
-        val factory = DefaultRenderersFactory(this).setEnableDecoderFallback(true)
+        val factory = DefaultRenderersFactory(this)
+            .setEnableDecoderFallback(true)
+            // FFmpeg 扩展（DTS / TrueHD / AC3 …）：系统解码器不支持某条音轨时才用它
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
         val mode = prefs.decodeMode
         if (mode != 0) {
             factory.setMediaCodecSelector { mime, secure, tunneling ->

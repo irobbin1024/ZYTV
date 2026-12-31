@@ -100,6 +100,13 @@ if ! "$ADB" -s "$IP" install -r "$APK"; then
   "$ADB" -s "$IP" install "$APK"
 fi
 
+# 记下装到电视上的是哪个提交：release.sh 用它确认「发布的版本在电视上试过」
+if [ -z "$(git status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+  git rev-parse HEAD > "$ROOT/.last-install" 2>/dev/null || true
+else
+  echo "dirty" > "$ROOT/.last-install"
+fi
+
 say "启动"
 "$ADB" -s "$IP" shell am start -n com.zytv.client/com.zytv.client.MainActivity >/dev/null
 echo "    ZYTV 已在电视上打开。手机遥控：进「搜索」页扫右边的二维码。"

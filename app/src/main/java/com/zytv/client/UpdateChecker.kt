@@ -18,6 +18,15 @@ object UpdateChecker {
     const val RELEASES_PAGE = "https://github.com/$REPO/releases"
     private const val API = "https://api.github.com/repos/$REPO/releases/latest"
 
+    /**
+     * 国内电视经常连不上 api.github.com：发布脚本同时在仓库里写一份 release/latest.json，
+     * 走 jsDelivr 的 CDN 读（国内一般能访问）
+     */
+    private val FALLBACKS = listOf(
+        "https://cdn.jsdelivr.net/gh/$REPO@main/release/latest.json",
+        "https://fastly.jsdelivr.net/gh/$REPO@main/release/latest.json",
+    )
+
     data class ReleaseInfo(
         val tag: String,
         val notes: String,
@@ -68,9 +77,35 @@ object UpdateChecker {
                 }
             } catch (e: Exception) {
                 null
-            }
+            } ?: fallback()
             Handler(Looper.getMainLooper()).post { onResult(info) }
         }.start()
+    }
+
+    /** GitHub API 不通时读 jsDelivr 上的 release/latest.json */
+    private fun fallback(): ReleaseInfo? {
+        for (u in FALLBACKS) {
+            try {
+                val conn = URL(u + "?t=" + System.currentTimeMillis() / 600_000).openConnection() as HttpURLConnection
+                conn.connectTimeout = 8000
+                conn.readTimeout = 8000
+                conn.setRequestProperty("User-Agent", "ZYTV-Android")
+                if (conn.responseCode != 200) continue
+                val o = JSONObject(conn.inputStream.use { it.readBytes().toString(Charsets.UTF_8) })
+                val tag = o.optString("tag")
+                if (tag.isEmpty()) continue
+                return ReleaseInfo(
+                    tag = tag,
+                    notes = o.optString("notes"),
+                    url = o.optString("url", "$RELEASES_PAGE/tag/$tag"),
+                    apkUrl = o.optString("apk"),
+                    apkSize = o.optLong("size"),
+                )
+            } catch (e: Exception) {
+                // 换下一个
+            }
+        }
+        return null
     }
 
     /** 比较版本号：远端形如 v1.1.0，本地形如 1.0.0 */
