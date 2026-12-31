@@ -6608,7 +6608,10 @@ class MainActivity : Activity() {
     private fun onScanned(text: String) {
         // 夸克网盘页里扫的是分享链接二维码
         if (text.contains("pan.quark.cn/s/")) {
-            addQuarkShare(text)
+            // 交给夸克页转存（没登录会先进账号页）
+            startActivity(Intent(this, LibraryActivity::class.java)
+                .putExtra(LibraryActivity.EXTRA_SCOPE, "quark")
+                .putExtra(LibraryActivity.EXTRA_QUARK_SHARE, text.trim()))
             return
         }
         val pair = SyncClient.parsePair(text)

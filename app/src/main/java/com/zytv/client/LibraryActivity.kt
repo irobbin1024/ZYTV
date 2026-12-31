@@ -55,6 +55,8 @@ class LibraryActivity : Activity() {
         const val EXTRA_SEASON = "season"
         const val EXTRA_EPISODE = "episode"
         const val EXTRA_FROM_START = "from_start"
+        /** 夸克页：打开后直接转存这个分享链接（手机扫到夸克分享二维码时用） */
+        const val EXTRA_QUARK_SHARE = "quark_share"
         private const val REQ_QUARK_LOGIN = 31
     }
 
@@ -147,7 +149,11 @@ class LibraryActivity : Activity() {
                 navigate { showDetail(t) }
             }
         } else if (isQuark && !Quark.loggedIn) {
+            pendingShare = intent.getStringExtra(EXTRA_QUARK_SHARE)
             navigate { showQuarkAccount() }
+        } else if (isQuark && !intent.getStringExtra(EXTRA_QUARK_SHARE).isNullOrBlank()) {
+            pendingShare = intent.getStringExtra(EXTRA_QUARK_SHARE)
+            navigate { showQuarkShares() }
         } else {
             navigate { showHome() }
         }
@@ -2161,6 +2167,9 @@ class LibraryActivity : Activity() {
         }
     }
 
+    /** 待转存的分享链接（扫码进来时带的）；没登录的话登录完回到分享页再处理 */
+    private var pendingShare: String? = null
+
     private fun showQuarkShares() {
         if (!Quark.loggedIn) {
             showQuarkAccount()
@@ -2177,16 +2186,24 @@ class LibraryActivity : Activity() {
         })
         val status = text(if (quarkBusy) "正在处理…" else "", 14f, Ui.TEXT_DIM).apply { setPadding(0, 0, 0, dp(10)) }
         val actions = hRow()
+        fun addShare(url: String) {
+            quarkTask(status) { progress ->
+                val sub = QuarkShares.add(this, prefs, Quark.api, url.trim(), progress)
+                progress("正在整理到夸克页…")
+                runOnUiThread { MediaLibrary.scan(listOf(MediaLibrary.ensureQuarkFolder().id), api = api) }
+                "已转存到 ${sub.dirPath}，正在整理（右上角看进度）"
+            }
+        }
         val add = pill("＋ 贴分享链接", primary = true) {
             prompt("夸克分享链接", "", hint = "https://pan.quark.cn/s/xxxx（带提取码的话一起贴上）") { url ->
                 if (url.isBlank()) return@prompt
-                quarkTask(status) { progress ->
-                    val sub = QuarkShares.add(this, prefs, Quark.api, url.trim(), progress)
-                    progress("正在整理到夸克页…")
-                    runOnUiThread { MediaLibrary.scan(listOf(MediaLibrary.ensureQuarkFolder().id), api = api) }
-                    "已转存到 ${sub.dirPath}，正在整理（右上角看进度）"
-                }
+                addShare(url)
             }
+        }
+        // 从扫码进来的：页面画好后直接开始转存（只处理一次）
+        pendingShare?.let { url ->
+            pendingShare = null
+            if (!quarkBusy) body.post { addShare(url) }
         }
         actions.addView(add)
         val subs = QuarkShares.list(prefs).sortedByDescending { it.addedAt }
@@ -2338,7 +2355,8 @@ class LibraryActivity : Activity() {
         returnedFromPlayer = false
         quarkAutoScan(force = !sameAccount)
         stack.clear()
-        current = { showHome() }
+        // 扫分享码进来、先去登录的：登录完回到分享页接着转存
+        current = if (pendingShare != null) ({ showQuarkShares() }) else ({ showHome() })
         current?.invoke()
     }
 
