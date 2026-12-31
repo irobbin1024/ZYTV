@@ -722,11 +722,10 @@ class PlayerActivity : Activity() {
         // 表现出来就是正在看的时候突然 ERROR_CODE_IO_UNSPECIFIED
         // 红果分集（hongguo://）走 HongguoDataSource：加载线程里解析片源、读解密后的 MP4；
         // 其它地址原样交给 HTTP + 磁盘缓存
-        val mediaSourceFactory = androidx.media3.exoplayer.source.DefaultMediaSourceFactory(
-            HongguoDataSource.Factory(
-                if (isLive) MeteredDataSource.Factory(httpFactory, netSpeedMeter) else cacheFactory,
-            ),
-        ).apply {
+        val routedDataSource = HongguoDataSource.Factory(
+            if (isLive) MeteredDataSource.Factory(httpFactory, netSpeedMeter) else cacheFactory,
+        )
+        val defaultSourceFactory = androidx.media3.exoplayer.source.DefaultMediaSourceFactory(routedDataSource).apply {
             if (isLive) {
                 // HlsMediaSource 默认把播放起点放在「窗口最老端 + 3×分片时长」，
                 // 6 秒分片就是 18 秒 —— 恰好是短窗口的全部内容。一刷新清单就掉出窗口。
@@ -738,6 +737,9 @@ class PlayerActivity : Activity() {
                 setLiveMaxSpeed(1.5f)
             }
         }
+
+        // 蓝光原盘（.mpls 正片 = 几段 m2ts 接起来）和单个 m2ts 走专门的解析；其余照旧
+        val mediaSourceFactory = BdMediaSourceFactory(defaultSourceFactory, routedDataSource)
 
         player = ExoPlayer.Builder(this)
             .setLoadControl(loadControl)
@@ -2027,6 +2029,20 @@ class PlayerActivity : Activity() {
     }
 
     private fun trackLabel(f: androidx.media3.common.Format, type: Int, n: Int): String {
+        // 原盘：m2ts 里没有语言信息，按 PID 用播放列表里记下的语言 / 编码
+        if (hasNas) {
+            val pid = f.id?.split('/', ':')?.lastOrNull()?.toIntOrNull()
+            val dt = if (pid != null) MediaLibrary.discTracks(currentUrl()).firstOrNull { it.pid == pid } else null
+            if (dt != null) {
+                val core = when (dt.codec) {
+                    "TrueHD" -> "（AC3 核心）"
+                    "DTS-HD MA", "DTS-HD HR", "DTS-HD" -> "（DTS 核心）"
+                    else -> ""
+                }
+                return listOf(langName(dt.lang), dt.codec + core).filter { it.isNotEmpty() }.joinToString(" · ")
+                    .ifEmpty { (if (type == androidx.media3.common.C.TRACK_TYPE_AUDIO) "音轨 " else "字幕 ") + n }
+            }
+        }
         val parts = ArrayList<String>()
         f.label?.takeIf { it.isNotBlank() }?.let { parts += it }
         langName(f.language).takeIf { it.isNotEmpty() && parts.none { p -> p.contains(it) } }?.let { parts += it }
