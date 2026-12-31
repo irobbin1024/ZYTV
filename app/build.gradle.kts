@@ -23,8 +23,8 @@ android {
         // 上游自己也是 minSdk 26。所以这个分支最低 Android 8.0（主线仍是 23 / Android 6.0）
         minSdk = 26
         targetSdk = 37
-        versionCode = 200
-        versionName = "2.0.0"
+        versionCode = 201
+        versionName = "2.1.0"
     }
 
     // release 签名从 local.properties 读（keystore 与密码都不入库）；
