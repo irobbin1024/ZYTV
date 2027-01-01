@@ -1425,6 +1425,74 @@ object MediaLibrary {
         }
     }
 
+    /** 测试结果的一行：ok = 这项是否通过 */
+    data class TmdbCheck(val ok: Boolean, val text: String)
+
+    /**
+     * 设置页「测试 TMDB 连接」：
+     *  ① 接口地址 + 密钥：请求 /configuration（必须带有效密钥）
+     *  ② 图片地址：通过接口拿一张真实海报的路径，再下载它，确认返回的是图片
+     * 阻塞，在后台线程调用。
+     */
+    fun testTmdb(): List<TmdbCheck> {
+        val out = ArrayList<TmdbCheck>()
+        val key = tmdbKey
+        val official = tmdbApi.contains("api.themoviedb.org")
+        fun ms(t0: Long) = "${(System.nanoTime() - t0) / 1_000_000} ms"
+        fun reason(e: Exception): String = when (e) {
+            is java.net.UnknownHostException -> "域名解析失败"
+            is java.net.SocketTimeoutException -> "超时"
+            is java.net.ConnectException -> "连接被拒绝"
+            is javax.net.ssl.SSLException -> "HTTPS 握手失败"
+            else -> e.message ?: e.javaClass.simpleName
+        }
+        var posterPath = ""
+        if (key.isEmpty()) {
+            out += TmdbCheck(false, "接口：还没填 API Key（themoviedb.org → 设置 → API，免费申请）")
+        } else {
+            val bearer = key.startsWith("eyJ")
+            fun get(path: String): Pair<Int, String> {
+                val url = tmdbApi.trimEnd('/') + path + if (bearer) "" else (if (path.contains('?')) "&" else "?") + "api_key=" + enc(key)
+                val r = Request.Builder().url(url).apply {
+                    if (bearer) header("Authorization", "Bearer $key")
+                    header("Accept", "application/json")
+                }.build()
+                http.newCall(r).execute().use { return it.code to (it.body?.string().orEmpty()) }
+            }
+            val t0 = System.nanoTime()
+            try {
+                val (code, _) = get("/configuration")
+                out += when (code) {
+                    200 -> TmdbCheck(true, "接口：可用，密钥有效（${ms(t0)}）")
+                    401 -> TmdbCheck(false, "接口：连上了，但密钥无效（401），检查 API Key 有没有填错")
+                    404 -> TmdbCheck(false, "接口：地址不对（404），一般要以 /3 结尾，例如 https://api.themoviedb.org/3")
+                    429 -> TmdbCheck(false, "接口：请求太频繁被限流（429），过一会儿再试")
+                    else -> TmdbCheck(false, "接口：返回 HTTP $code（${ms(t0)}）")
+                }
+                // 拿一张真实海报路径给下一步用（550 是 TMDB 文档里常用的示例电影）
+                if (code == 200) posterPath = runCatching { JSONObject(get("/movie/550").second).optString("poster_path") }.getOrDefault("")
+            } catch (e: Exception) {
+                out += TmdbCheck(false, "接口：连不上（${reason(e)}）" + if (official) "。国内网络常连不上 api.themoviedb.org，可以填一个反代地址" else "")
+            }
+        }
+        val t1 = System.nanoTime()
+        val imgUrl = tmdbImage.trimEnd('/') + if (posterPath.startsWith("/")) "/w92$posterPath" else "/w92/"
+        try {
+            http.newCall(Request.Builder().url(imgUrl).build()).execute().use { resp ->
+                val type = resp.header("Content-Type").orEmpty()
+                out += when {
+                    posterPath.isEmpty() -> TmdbCheck(resp.code < 500, "图片：地址能连上（HTTP ${resp.code}，${ms(t1)}）；接口没通，没法用真实海报验证")
+                    resp.isSuccessful && type.startsWith("image/") -> TmdbCheck(true, "图片：可用（下载了一张海报，${ms(t1)}）")
+                    resp.isSuccessful -> TmdbCheck(false, "图片：连上了，但返回的不是图片（$type），检查图片地址是不是写错了")
+                    else -> TmdbCheck(false, "图片：返回 HTTP ${resp.code}，图片地址一般以 /t/p 结尾，例如 https://image.tmdb.org/t/p")
+                }
+            }
+        } catch (e: Exception) {
+            out += TmdbCheck(false, "图片：连不上（${reason(e)}）" + if (tmdbImage.contains("image.tmdb.org")) "。可以填一个图片反代地址" else "")
+        }
+        return out
+    }
+
     private fun img(path: String, size: String): String =
         if (path.isEmpty() || path == "null") "" else "tmdb:$size$path"
 

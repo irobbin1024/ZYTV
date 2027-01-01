@@ -863,6 +863,17 @@ class McpTools(private val prefs: Prefs, private val host: McpHost) {
     }
 
     private fun registerSettings() {
+        tool("test_tmdb", "测试 TMDB 连接",
+            "测试 TMDB 接口地址、API Key 和图片地址能不能用（和电视设置里的「测试 TMDB 连接」一样），返回每一项的结果和耗时。刮削不出海报 / 简介时先用它排查。",
+            readOnly = true, openWorld = true) { _ ->
+            val checks = MediaLibrary.testTmdb()
+            JSONObject().put("ok", checks.all { it.ok })
+                .put("message", checks.joinToString("；") { (if (it.ok) "✓ " else "✗ ") + it.text })
+                .put("checks", JSONArray(checks.map { JSONObject().put("ok", it.ok).put("result", it.text) }))
+                .put("api", MediaLibrary.tmdbApi).put("image", MediaLibrary.tmdbImage)
+                .put("key_configured", MediaLibrary.tmdbKey.isNotEmpty())
+        }
+
         tool("get_settings", "查看设置",
             "列出可以通过 update_settings 修改的设置项：当前值、类型、取值范围和说明。密钥类只显示打码后的值。",
             readOnly = true) { _ ->

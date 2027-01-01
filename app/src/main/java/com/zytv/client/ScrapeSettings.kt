@@ -25,6 +25,7 @@ object ScrapeSettings {
             "TMDB API Key：" + if (key.isEmpty()) "未填写" else key.take(6) + "…" + key.takeLast(4),
             "TMDB 接口地址：" + MediaLibrary.tmdbApi,
             "TMDB 图片地址：" + MediaLibrary.tmdbImage,
+            "▶ 测试 TMDB 连接（接口、密钥、图片）",
             "有 nfo 时联网补齐缺的海报 / 简介：" + if (MediaLibrary.fillMissing) "开" else "关",
             "在线字幕 OpenSubtitles API Key：" + MediaLibrary.osKey.let { if (it.isEmpty()) "未填写" else it.take(4) + "…" + it.takeLast(3) },
             "在线字幕语言：" + MediaLibrary.osLangs,
@@ -61,10 +62,11 @@ object ScrapeSettings {
                         MediaLibrary.tmdbImage = it
                         LibImages.clearDisk()
                     }
-                    3 -> { MediaLibrary.fillMissing = !MediaLibrary.fillMissing; back() }
-                    4 -> edit("OpenSubtitles API Key（opensubtitles.com → API consumers 免费申请）", MediaLibrary.osKey, "") { MediaLibrary.osKey = it }
-                    5 -> edit("在线字幕语言（逗号分隔，按优先级）", MediaLibrary.osLangs, "zh-cn,zh-tw,en") { MediaLibrary.osLangs = it }
-                    6 -> back()
+                    3 -> testTmdb(act) { show(act, hasServer, onChanged) }
+                    4 -> { MediaLibrary.fillMissing = !MediaLibrary.fillMissing; back() }
+                    5 -> edit("OpenSubtitles API Key（opensubtitles.com → API consumers 免费申请）", MediaLibrary.osKey, "") { MediaLibrary.osKey = it }
+                    6 -> edit("在线字幕语言（逗号分隔，按优先级）", MediaLibrary.osLangs, "zh-cn,zh-tw,en") { MediaLibrary.osLangs = it }
+                    7 -> back()
                     else -> {
                         LibImages.clearDisk()
                         Toast.makeText(act, "已清空", Toast.LENGTH_SHORT).show()
@@ -74,5 +76,31 @@ object ScrapeSettings {
             }
             .setNegativeButton("关闭", null)
             .show()
+    }
+
+    /** 测试 TMDB 连接：先显示「正在测试」，测完换成结果；[onDone] 回到设置弹窗 */
+    private fun testTmdb(act: Activity, onDone: () -> Unit) {
+        val waiting = AlertDialog.Builder(act)
+            .setTitle("测试 TMDB 连接")
+            .setMessage("正在测试接口和图片地址…（最多约 30 秒）")
+            .setCancelable(false)
+            .show()
+        kotlin.concurrent.thread(name = "tmdb-test") {
+            val checks = MediaLibrary.testTmdb()
+            act.runOnUiThread {
+                runCatching { waiting.dismiss() }
+                if (act.isFinishing) return@runOnUiThread
+                val allOk = checks.all { it.ok }
+                val text = checks.joinToString("\n\n") { (if (it.ok) "✓ " else "✗ ") + it.text } +
+                    "\n\n接口：" + MediaLibrary.tmdbApi + "\n图片：" + MediaLibrary.tmdbImage
+                AlertDialog.Builder(act)
+                    .setTitle(if (allOk) "TMDB 连接正常" else "TMDB 连接有问题")
+                    .setMessage(text)
+                    .setPositiveButton("好的") { _, _ -> onDone() }
+                    .setNeutralButton("再测一次") { _, _ -> testTmdb(act, onDone) }
+                    .setOnCancelListener { onDone() }
+                    .show()
+            }
+        }
     }
 }
