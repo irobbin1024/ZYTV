@@ -346,7 +346,7 @@ object Hongguo {
 
     private val websiteClient by lazy {
         com.hongguo.account.protocol.WebsiteCatalogClient(
-            okhttp3.OkHttpClient.Builder()
+            okhttp3.OkHttpClient.Builder().addInterceptor(RunLog.http("hongguo"))
                 .callTimeout(25, java.util.concurrent.TimeUnit.SECONDS)
                 .retryOnConnectionFailure(false)
                 .followRedirects(false)
@@ -396,7 +396,7 @@ object Hongguo {
 
     private val guessClient by lazy {
         com.hongguo.account.protocol.GuessFeedClient(
-            okhttp3.OkHttpClient.Builder()
+            okhttp3.OkHttpClient.Builder().addInterceptor(RunLog.http("hongguo"))
                 .callTimeout(25, java.util.concurrent.TimeUnit.SECONDS)
                 .retryOnConnectionFailure(false)
                 .build(),
@@ -535,7 +535,7 @@ object Hongguo {
 
     private val relatedClient by lazy {
         com.hongguo.account.protocol.RelatedWorksClient(
-            okhttp3.OkHttpClient.Builder()
+            okhttp3.OkHttpClient.Builder().addInterceptor(RunLog.http("hongguo"))
                 .callTimeout(25, java.util.concurrent.TimeUnit.SECONDS)
                 .retryOnConnectionFailure(false)
                 .followRedirects(false)
@@ -731,6 +731,7 @@ object Hongguo {
 
     /** 不把上游响应、签名地址、设备标识暴露给界面（文案取自上游 readableFailure） */
     fun readableFailure(error: Throwable, action: String): String {
+        RunLog.w("hongguo", "${action}失败", error)
         val chain = generateSequence(error) { it.cause }.take(8).toList()
         val hint = chain.joinToString(" ") { it.message.orEmpty() }.lowercase()
         if (chain.any { it is PublicEpisodeSource.GuestUnavailableException }) {

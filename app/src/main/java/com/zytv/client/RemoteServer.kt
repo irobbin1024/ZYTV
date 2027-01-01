@@ -70,8 +70,10 @@ class RemoteServer(
             }
             running = true
             thread(isDaemon = true, name = "zytv-remote") { acceptLoop() }
+            RunLog.i("remote", "手机遥控服务已启动：端口 $port")
             true
         } catch (e: Exception) {
+            RunLog.w("remote", "手机遥控服务启动失败：端口 $port", e)
             false
         }
     }
@@ -165,6 +167,13 @@ class RemoteServer(
             socket.soTimeout = 60_000
             val req = readRequest(socket.getInputStream()) ?: return
             val out = socket.getOutputStream()
+            val t0 = android.os.SystemClock.elapsedRealtime()
+            val peer = socket.inetAddress?.hostAddress.orEmpty()
+            // 轮询 / 图片 / 边打字边同步的请求太多，不记；其余记一行（口令会打码）
+            val noisy = req.path in setOf("/api/state", "/api/status", "/img", "/api/draft", "/", "/index.html") ||
+                (req.path == "/api/input" && req.params["done"] != "1")
+            if (!noisy && req.path != "/mcp") RunLog.d("remote", "$peer ${req.method} ${req.path}" +
+                req.params.filterKeys { it != "t" && it != "pwd" && it != "text" }.entries.joinToString("") { " ${it.key}=${it.value.take(60)}" })
             if (req.path == "/mcp") {
                 val m = mcp
                 if (m == null) {
@@ -186,9 +195,11 @@ class RemoteServer(
                 return
             }
             if (req.params["t"] != token) {
+                RunLog.w("remote", "$peer ${req.path}：口令不对（403）")
                 sendJson(out, JSONObject().put("ok", false).put("error", "口令不对：请重新扫描电视上的二维码"), 403)
                 return
             }
+            TvKeyboard.phoneSeenAt = android.os.SystemClock.uptimeMillis()
             try {
                 when (req.path) {
                     "/api/state" -> sendJson(out, handler.state())
@@ -221,6 +232,7 @@ class RemoteServer(
                     else -> sendJson(out, JSONObject().put("ok", false).put("error", "not found"), 404)
                 }
             } catch (e: Exception) {
+                RunLog.w("remote", "$peer ${req.path} 处理出错（${android.os.SystemClock.elapsedRealtime() - t0}ms）", e)
                 sendJson(out, JSONObject().put("ok", false).put("error", e.message ?: e.javaClass.simpleName), 500)
             }
         }

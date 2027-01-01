@@ -58,6 +58,7 @@ object CrashLog {
             installed = true
             val app = ctx.applicationContext
             appCtx = app
+            RunLog.init(app)
             val prefs = app.getSharedPreferences("crashlog", Context.MODE_PRIVATE)
             sp = prefs
             prevContext = prefs.getString("ctx", "").orEmpty()
@@ -70,7 +71,9 @@ object CrashLog {
             }
             val previous = Thread.getDefaultUncaughtExceptionHandler()
             Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+                runCatching { RunLog.e("crash", "未捕获异常（线程 ${thread.name}），程序即将退出", error) }
                 runCatching { writeJavaCrash(thread, error) }
+                runCatching { RunLog.flushSync() }
                 if (previous != null) {
                     previous.uncaughtException(thread, error)
                 } else {
@@ -85,6 +88,7 @@ object CrashLog {
 
     /** 记一条「最近操作」：打开了什么、播放器状态、出过什么错 */
     fun breadcrumb(msg: String) {
+        RunLog.i("op", msg)
         synchronized(this) {
             crumbs.addLast(clockFmt.format(Date()) + "  " + msg.take(300))
             while (crumbs.size > MAX_CRUMBS) crumbs.removeFirst()
@@ -94,6 +98,8 @@ object CrashLog {
 
     /** 更新现场（正在播的片名、地址、解码器、分辨率、进度……）；value 为空则删掉这一项 */
     fun setContext(key: String, value: String?) {
+        // 「进度」每 10 秒刷一次，太吵，不进运行日志（播放器自己会记关键节点）
+        if (key != "进度") RunLog.d("ctx", if (value.isNullOrEmpty()) "$key：（清除）" else "$key：${value.take(300)}")
         synchronized(this) {
             if (value.isNullOrEmpty()) context.remove(key) else context[key] = value.take(500)
         }
@@ -173,7 +179,8 @@ object CrashLog {
             "\n—— 异常 ——\n" +
             "线程：${thread.name}\n" +
             "已用内存：${(rt.totalMemory() - rt.freeMemory()) / 1024 / 1024} MB / ${rt.maxMemory() / 1024 / 1024} MB\n\n" +
-            sw.toString()
+            sw.toString() +
+            "\n—— 运行日志（闪退前最后 300 行，完整的在 files/logs/）——\n" + RunLog.recent(300) + "\n"
         val file = File(dir(ctx), "crash-${stampFmt.format(Date(now))}.txt")
         file.writeText(text)
         // 同步写：进程马上就没了。下次启动给这份报告补上系统退出原因和 logcat
@@ -232,7 +239,9 @@ object CrashLog {
                 }
                 val file = File(dir(ctx), "crash-${stampFmt.format(Date(info.timestamp))}-${info.reason}.txt")
                 if (file.exists()) continue
-                file.writeText(header(kind, info.timestamp, prevContext, prevCrumbs, prevVersion) + exitText)
+                val tail = RunLog.previousTailBlocking()
+                file.writeText(header(kind, info.timestamp, prevContext, prevCrumbs, prevVersion) + exitText +
+                    if (tail.isNotEmpty()) "\n—— 运行日志（上次进程最后 400 行）——\n$tail\n" else "")
                 found += file
             }
         }

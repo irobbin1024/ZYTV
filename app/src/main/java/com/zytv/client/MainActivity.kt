@@ -251,6 +251,9 @@ class MainActivity : Activity() {
         // 闪退记录：装上未捕获异常处理；后台看看上次是不是闪退了（有就弹提示）
         CrashLog.install(this)
         CrashLog.setContext("页面", "主界面")
+        // 其它页面（媒体库、夸克、红果）的自带键盘也显示手机扫码输入
+        TvKeyboard.remoteUrl = { ensureRemoteServer(); remoteUrl() }
+        TvKeyboard.remoteQr = { text, size -> qrBitmap(text, size) }
         checkLastCrash()
         Updater.cleanup(this)
         maybeCheckUpdate()
@@ -289,6 +292,8 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        TvKeyboard.remoteUrl = null
+        TvKeyboard.remoteQr = null
         qrServer?.stop()
         remoteServer?.stop()
         scope.cancel()
@@ -409,6 +414,8 @@ class MainActivity : Activity() {
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         // 遥控器语音键 / 语音界面开着时的按键
         if (Voice.handleKey(this, event)) return true
+        // 自带键盘的输入弹窗（刮削设置等）
+        if (TvPrompt.handleKey(this, event)) return true
         // 自带键盘开着：返回键收键盘，遥控器数字键 / 删除键直接输入
         if (tvKeyboard?.handleKey(event) == true) return true
         if (event.action == KeyEvent.ACTION_DOWN &&
@@ -598,6 +605,8 @@ class MainActivity : Activity() {
 
     /** 电视当前「正在输入」的输入框：自带键盘开着就是它的目标；否则焦点在输入框上也算 */
     private fun activeInputField(): EditText? {
+        // 任何页面开着的自带键盘优先（媒体库、夸克、红果页的也算）
+        TvKeyboard.active()?.target?.let { return it }
         if (!foreground) return null
         tvKeyboard?.let { if (it.isOpen) return it.target }
         return currentFocus as? EditText
@@ -612,7 +621,7 @@ class MainActivity : Activity() {
     private fun inputJson(): org.json.JSONObject {
         val f = activeInputField() ?: return org.json.JSONObject().put("active", false)
         val pwd = isPasswordField(f)
-        val label = tvKeyboard?.labelOf(f) ?: f.hint?.toString().orEmpty()
+        val label = (TvKeyboard.active() ?: tvKeyboard)?.labelOf(f) ?: f.hint?.toString().orEmpty()
         val hint = f.hint?.toString().orEmpty()
         return org.json.JSONObject()
             .put("active", true)
@@ -630,9 +639,9 @@ class MainActivity : Activity() {
             f.setText(text)
             f.setSelection(f.text?.length ?: 0)
         }
-        val kb = tvKeyboard
+        val kb = TvKeyboard.active() ?: tvKeyboard
         if (kb != null && kb.isOpen && kb.target === f) {
-            kb.refresh()
+            kb.noteRemoteTyping()
             if (done) kb.submit()
         } else if (done) {
             val action = f.imeOptions and EditorInfo.IME_MASK_ACTION
@@ -1580,23 +1589,44 @@ class MainActivity : Activity() {
         if (UpdateChecker.isNewer(prefs.latestTag, BuildConfig.VERSION_NAME)) {
             root.post { promptUpdate(prefs.latestTag) }
         }
+        // 设置里关了「启动时自动检查」：只在设置页手动检查
+        if (!prefs.autoCheckUpdate) {
+            RunLog.d("update", "启动时自动检查已关闭")
+            return
+        }
         val now = System.currentTimeMillis()
         // 拿到结果后 30 分钟内不再请求；请求失败（断网/被墙/限流）只等 10 分钟，
         // 免得一次网络抖动就把更新提示压掉半天。
         val gap = if (prefs.updateCheckFailed) 10 * 60_000L else 30 * 60_000L
         if (now - prefs.lastUpdateCheck < gap) return
+        runUpdateCheck { info, firstSeen -> if (info != null && firstSeen) promptUpdate(info.tag) }
+    }
+
+    /** 正在手动检查（设置页「检查更新」） */
+    private var updateChecking = false
+
+    /**
+     * 发一次更新检查并把结果存进 prefs（不看节流）。
+     * [done]：(结果 或 null = 失败，是不是第一次发现这个新版本)；结果是「已是最新」时 info 非空但不比当前新。
+     */
+    private fun runUpdateCheck(done: (UpdateChecker.ReleaseInfo?, Boolean) -> Unit) {
+        val now = System.currentTimeMillis()
         UpdateChecker.check { info ->
             prefs.lastUpdateCheck = now
             prefs.updateCheckFailed = info == null
-            if (info == null) return@check
+            if (info == null) {
+                done(null, false)
+                refreshUpdateHints()
+                return@check
+            }
+            var firstSeen = false
             if (UpdateChecker.isNewer(info.tag, BuildConfig.VERSION_NAME)) {
-                val firstSeen = prefs.latestTag != info.tag
+                firstSeen = prefs.latestTag != info.tag
                 prefs.latestTag = info.tag
                 prefs.latestNotes = info.notes
                 prefs.latestUrl = info.url
                 prefs.latestApkUrl = info.apkUrl
                 prefs.latestApkSize = info.apkSize
-                if (firstSeen) promptUpdate(info.tag)
             } else {
                 prefs.latestTag = ""
                 prefs.latestNotes = ""
@@ -1607,6 +1637,82 @@ class MainActivity : Activity() {
             // 检查是异步的：首页早就画好了，光把 latestTag 写进 prefs 不会自己长出胶囊。
             // 以前只有进一次设置再回来（首页被重建）才看得到提示，现在就地补一次。
             refreshUpdateHints()
+            done(info, firstSeen)
+        }
+    }
+
+    /* --------------------------------------------------------- 设置页：版本更新 */
+
+    /** 「检查更新」那一行的右侧状态文字（检查完就地刷新） */
+    private var updateStatusView: TextView? = null
+
+    private fun updateStatusText(): String {
+        val cur = "当前 v" + BuildConfig.VERSION_NAME + if (BuildConfig.TEST_BUILD) "（测试版）" else ""
+        val latest = prefs.latestTag
+        val state = when {
+            updateChecking -> "正在检查…"
+            UpdateChecker.isNewer(latest, BuildConfig.VERSION_NAME) -> "有新版本 $latest"
+            prefs.lastUpdateCheck <= 0L -> "还没检查过"
+            prefs.updateCheckFailed -> "上次检查失败"
+            else -> "已是最新"
+        }
+        val last = prefs.lastUpdateCheck.takeIf { it > 0L }?.let {
+            " · " + java.text.SimpleDateFormat(
+                if (System.currentTimeMillis() - it < 20 * 3600_000L) "HH:mm" else "M月d日 HH:mm", java.util.Locale.CHINA,
+            ).format(java.util.Date(it)) + " 检查"
+        }.orEmpty()
+        return "$cur · $state$last"
+    }
+
+    private fun updateCard(): LinearLayout = card().apply {
+        val hasNew = UpdateChecker.isNewer(prefs.latestTag, BuildConfig.VERSION_NAME)
+        val checkRow = settingRow("检查更新", updateStatusText()) { manualUpdateCheck() }
+        // 右侧的状态文字：检查完原地换掉，不重建整页（焦点不跳）
+        updateStatusView = (0 until checkRow.childCount).map { checkRow.getChildAt(it) }
+            .filterIsInstance<TextView>().getOrNull(1)
+        addView(checkRow)
+        if (hasNew) {
+            addView(divider())
+            val size = prefs.latestApkSize.takeIf { it > 0 }?.let { " · " + RunLog.size(it) }.orEmpty()
+            addView(settingRow("立即更新到 ${prefs.latestTag}", "下载后交给系统安装$size") { startUpdate() }.apply {
+                (getChildAt(0) as? TextView)?.setTextColor(ACCENT)
+            })
+            addView(divider())
+            addView(settingRow("更新说明", prefs.latestTag) { showUpdateDetail() })
+        }
+        addView(divider())
+        addView(settingRow("启动时自动检查", if (prefs.autoCheckUpdate) "开" else "关") {
+            prefs.autoCheckUpdate = !prefs.autoCheckUpdate
+            RunLog.i("update", "启动时自动检查：" + if (prefs.autoCheckUpdate) "开" else "关")
+            showSetup()
+        })
+        addView(divider())
+        addView(settingRow("首页显示新版本提示", if (prefs.updateBannerEnabled) "开" else "关") {
+            prefs.updateBannerEnabled = !prefs.updateBannerEnabled
+            showSetup()
+        })
+    }
+
+    /** 设置页「检查更新」：马上查（不看 30 分钟节流），有新版本直接打开更新说明（里面有「立即更新」） */
+    private fun manualUpdateCheck() {
+        if (updateChecking) {
+            toast("正在检查，稍等…")
+            return
+        }
+        updateChecking = true
+        updateStatusView?.text = updateStatusText()
+        RunLog.i("update", "手动检查更新")
+        runUpdateCheck { info, _ ->
+            updateChecking = false
+            when {
+                info == null -> toast("检查失败：连不上 GitHub 和备用地址，稍后再试")
+                UpdateChecker.isNewer(info.tag, BuildConfig.VERSION_NAME) -> {
+                    if (currentScreen == "setup") showSetup()
+                    showUpdateDetail()
+                }
+                else -> toast("已是最新版本 v" + BuildConfig.VERSION_NAME)
+            }
+            updateStatusView?.takeIf { it.isAttachedToWindow }?.text = updateStatusText()
         }
     }
     /* --------------------------------------------------------- 应用内更新（见 UpdateFlow.kt） */
@@ -2188,14 +2294,6 @@ class MainActivity : Activity() {
         interfaceCard.addView(settingRow("设备模式", deviceModeLabel()) { chooseDeviceMode() })
         interfaceCard.addView(divider())
         interfaceCard.addView(settingRow("首页按钮排序") { showHomeBarSettings() })
-        interfaceCard.addView(divider())
-        interfaceCard.addView(settingRow(
-            "首页更新提示",
-            if (prefs.updateBannerEnabled) "开" else "关",
-        ) {
-            prefs.updateBannerEnabled = !prefs.updateBannerEnabled
-            showSetup()
-        })
         col.addView(interfaceCard)
 
         col.addView(sectionLabel("媒体库与刮削"))
@@ -2221,6 +2319,9 @@ class MainActivity : Activity() {
         col.addView(card().apply {
             addView(settingRow("MCP 服务", if (prefs.mcpEnabled) "已开启 · " + mcpUrl() else "关闭（让 Claude 等 AI 助手查询和控制电视）") { showMcpSettings() })
         })
+
+        col.addView(sectionLabel("版本更新"))
+        col.addView(updateCard())
 
         col.addView(sectionLabel("诊断"))
         col.addView(card().apply {

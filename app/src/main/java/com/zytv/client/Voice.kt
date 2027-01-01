@@ -61,7 +61,9 @@ object Voice {
 
     fun start(act: Activity) {
         if (act.isFinishing) return
+        RunLog.i("voice", "按下语音键（页面 ${act.javaClass.simpleName}）")
         if (!SpeechRecognizer.isRecognitionAvailable(act)) {
+            RunLog.w("voice", "没有可用的语音识别服务")
             toast(act, "这台电视没有可用的语音识别服务。可以用手机遥控页的输入框，用手机输入法说话")
             return
         }
@@ -169,6 +171,7 @@ object Voice {
             try {
                 r.startListening(intent)
             } catch (e: Exception) {
+                RunLog.w("voice", "语音识别启动失败", e)
                 fail("语音识别启动失败：${e.message ?: e.javaClass.simpleName}", retry = false)
             }
         }
@@ -194,11 +197,14 @@ object Voice {
 
             override fun onResults(results: Bundle?) {
                 if (phase == "closed") return
-                val t = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty().trim()
+                val all = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+                val t = all.firstOrNull().orEmpty().trim()
+                RunLog.i("voice", "识别结果：" + if (all.isEmpty()) "（空）" else all.joinToString(" | "))
                 if (t.isEmpty()) fail("没听清，再说一次", retry = true) else understand(t)
             }
 
             override fun onError(error: Int) {
+                RunLog.w("voice", "识别出错：代码 $error（阶段 $phase，已重试 $retries 次）")
                 if (phase == "closed" || phase == "done") return
                 when (error) {
                     SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> fail("没听清，再说一次", retry = true)
@@ -227,6 +233,7 @@ object Voice {
             val playback = PlayerBridge.current?.status()?.takeIf { it.optBoolean("active") }
             val live = runCatching { Prefs(act).favorites().map { it.name } }.getOrDefault(emptyList())
             val intent = VoiceCommands.parse(text, playback, live)
+            RunLog.i("voice", "理解「$text」→ " + if (intent == null) "听不懂" else "${intent.tool} ${intent.args} · ${intent.label}")
             if (intent == null) {
                 fail("没听清，再说一次", retry = true)
                 return
@@ -252,8 +259,10 @@ object Voice {
                 val (ok, msg) = try {
                     runner(intent.tool, intent.args)
                 } catch (e: Exception) {
+                    RunLog.w("voice", "执行 ${intent.tool} 抛异常", e)
                     false to (e.message ?: "执行失败")
                 }
+                RunLog.log(if (ok) RunLog.I else RunLog.W, "voice", "执行 ${intent.tool} → ${if (ok) "成功" else "失败"}：$msg", null)
                 main.post { Voice.toast(appCtx, if (ok) msg.ifEmpty { "好了" } else "没办成：$msg") }
             }
         }

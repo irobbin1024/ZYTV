@@ -33,7 +33,7 @@ object HongguoAccount {
 
     /** 官网登录要自己处理跳转（只允许同站），所以不能让 OkHttp 自动跟随 */
     private val http: OkHttpClient by lazy {
-        OkHttpClient.Builder()
+        OkHttpClient.Builder().addInterceptor(RunLog.http("hongguo"))
             .callTimeout(25, TimeUnit.SECONDS)
             .retryOnConnectionFailure(false)
             .followRedirects(false)
@@ -221,6 +221,7 @@ object HongguoAccount {
 
     /** 失败原因：上游的账号异常消息本身就是给用户看的中文 */
     fun readableFailure(error: Throwable, action: String): String {
+        RunLog.w("hongguo", "${action}失败", error)
         val chain = generateSequence(error) { it.cause }.take(6).toList()
         return when {
             chain.any { it is java.net.UnknownHostException } -> "网络连接不可用"

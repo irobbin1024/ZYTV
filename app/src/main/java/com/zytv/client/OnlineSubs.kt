@@ -21,7 +21,7 @@ object OnlineSubs {
     data class Hit(val fileId: Int, val fileName: String, val lang: String, val release: String, val downloads: Int)
 
     private const val API = "https://api.opensubtitles.com/api/v1"
-    private val http = OkHttpClient.Builder()
+    private val http = OkHttpClient.Builder().addInterceptor(RunLog.http("subs"))
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
         .build()

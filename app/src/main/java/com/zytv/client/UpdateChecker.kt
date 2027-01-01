@@ -76,8 +76,11 @@ object UpdateChecker {
                     null
                 }
             } catch (e: Exception) {
+                RunLog.w("update", "GitHub 检查更新失败：" + RunLog.brief(e))
                 null
             } ?: fallback()
+            RunLog.i("update", "检查更新：" + if (info == null) "失败（GitHub 和备用地址都没拿到）" else
+                "最新 ${info.tag}（当前 ${BuildConfig.VERSION_NAME}）" + if (info.apkUrl.isEmpty()) " · 没有 APK 附件" else " · APK ${RunLog.size(info.apkSize)}")
             Handler(Looper.getMainLooper()).post { onResult(info) }
         }.start()
     }
@@ -102,7 +105,7 @@ object UpdateChecker {
                     apkSize = o.optLong("size"),
                 )
             } catch (e: Exception) {
-                // 换下一个
+                RunLog.d("update", "备用地址失败：${RunLog.url(u)} · ${RunLog.brief(e)}")
             }
         }
         return null

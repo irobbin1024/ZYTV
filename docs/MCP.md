@@ -31,7 +31,7 @@ Cursor / Cherry Studio（JSON）：
 npx -y mcp-remote http://<电视IP>:8766/mcp --header "Authorization: Bearer <口令>" --allow-http
 ```
 
-## 工具（39 个）
+## 工具（41 个）
 
 
 ### 状态
@@ -97,6 +97,8 @@ npx -y mcp-remote http://<电视IP>:8766/mcp --header "Authorization: Bearer <�
 
 | 工具 | 说明 |
 |---|---|
+| `get_logs` | **读运行日志**：读 ZYTV 这次运行以来的日志，可按级别、分类（player / net / lib / mcp / voice / perf …）、关键字筛选；`previous_session=true` 读上一次进程最后 400 行。分析卡顿、播放失败、闪退前发生了什么时先用它。 |
+| `get_crash_reports` | **读闪退报告**：列出闪退报告；给 `index` 返回那一份的全文。 |
 | `test_tmdb` | **测试 TMDB 连接**：测试 TMDB 接口地址、API Key 和图片地址能不能用，返回每一项的结果和耗时。刮削不出海报 / 简介时先用它排查。 |
 | `get_settings` | **查看设置**：列出可以通过 update_settings 修改的设置项：当前值、类型、取值范围和说明。密钥类只显示打码后的值。 |
 | `update_settings` 🔒 | **修改设置**：修改一项或多项设置，传 {\ |
@@ -111,3 +113,11 @@ npx -y mcp-remote http://<电视IP>:8766/mcp --header "Authorization: Bearer <�
 🔒 = 需要在电视上打开「允许修改配置」。
 
 另外提供资源 `zytv://status`、`zytv://playback`、`zytv://history`、`zytv://settings`，提示词 `watch`（找片并播放）、`whats_on`（电视在播什么）。
+
+## 运行日志
+
+ZYTV 一直在记运行日志（播放器起播耗时 / 卡顿 / 加载失败、网络请求、页面切换、主线程卡顿、内存、MCP 和语音调用……），地址里的口令和 Key 会打码。三种看法：
+
+- 让 AI 助手调用 `get_logs`，例如「看看刚才为什么卡」「最近有没有加载失败」
+- Mac 上 `bash tools/tv-logs.sh` 把日志文件拉到工程的 `run-logs/`；`bash tools/tv-logs.sh -f` 实时看
+- `adb logcat -s ZYTV`

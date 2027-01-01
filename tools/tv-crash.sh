@@ -120,3 +120,4 @@ fi
 
 say "完成：${ROOT}/${OUT}"
 echo "    把这个目录告诉 Claude 就能分析（工程文件夹已连接，直接能读到）"
+echo "    闪退前更完整的运行日志：bash tools/tv-logs.sh"

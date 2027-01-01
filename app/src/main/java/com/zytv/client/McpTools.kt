@@ -739,10 +739,14 @@ class McpTools(private val prefs: Prefs, private val host: McpHost) {
 
         tool("set_playback_options", "音轨 / 字幕 / 倍速 / 章节 / 弹幕",
             "调整正在播放的选项，可以一次给多个：speed 倍速（0.25 ~ 4）、audio_track 音轨序号、subtitle_track 字幕序号（0 = 关闭）、" +
-                "chapter 跳到第几章（原盘）、danmaku 弹幕开关。序号见 get_playback。",
+                "chapter 跳到第几章（原盘）、danmaku 弹幕开关、audio_delay_ms 音画同步（正 = 声音推后，负 = 声音提前，±2000；" +
+                "audio_delay_relative = true 时在当前值上加减；audio_delay_series_only = true 只对本剧生效）。序号见 get_playback。",
             obj("speed" to num("倍速，例如 1.5"), "audio_track" to int("音轨序号，从 1 开始", 1),
                 "subtitle_track" to int("字幕序号，从 1 开始；0 = 关闭字幕", 0),
-                "chapter" to int("章节序号，从 1 开始", 1), "danmaku" to bool("弹幕开 / 关"))) { a ->
+                "chapter" to int("章节序号，从 1 开始", 1), "danmaku" to bool("弹幕开 / 关"),
+                "audio_delay_ms" to int("音画同步（毫秒）：正 = 声音推后，负 = 声音提前", -2000, 2000),
+                "audio_delay_relative" to bool("audio_delay_ms 是在当前值上加减"),
+                "audio_delay_series_only" to bool("音画同步只对本剧生效（默认跟随当前设置）"))) { a ->
             val c = PlayerBridge.current ?: throw McpError("现在没有在播放")
             val done = JSONArray()
             val errors = JSONArray()
@@ -755,6 +759,10 @@ class McpTools(private val prefs: Prefs, private val host: McpHost) {
             if (a.has("subtitle_track")) run("subtitle", JSONObject().put("index", a.optInt("subtitle_track")))
             if (a.has("chapter")) run("chapter", JSONObject().put("chapter", a.optInt("chapter")))
             if (a.has("danmaku")) run("danmaku", JSONObject().put("on", a.optBoolean("danmaku")))
+            if (a.has("audio_delay_ms")) run("audio_delay", JSONObject().put("ms", a.optInt("audio_delay_ms"))
+                .put("relative", a.optBoolean("audio_delay_relative")).apply {
+                    if (a.has("audio_delay_series_only")) put("series_only", a.optBoolean("audio_delay_series_only"))
+                })
             if (done.length() == 0 && errors.length() == 0) throw McpError("没有给要改的选项")
             if (done.length() == 0) throw McpError(errors.join("；").replace("\"", ""))
             val msg = (0 until done.length()).joinToString("，") { done.optString(it) }
@@ -872,6 +880,50 @@ class McpTools(private val prefs: Prefs, private val host: McpHost) {
                 .put("checks", JSONArray(checks.map { JSONObject().put("ok", it.ok).put("result", it.text) }))
                 .put("api", MediaLibrary.tmdbApi).put("image", MediaLibrary.tmdbImage)
                 .put("key_configured", MediaLibrary.tmdbKey.isNotEmpty())
+        }
+
+        tool("get_logs", "读运行日志",
+            "读 ZYTV 这次运行以来的日志（新的在后），分析卡顿、播放失败、加载失败、闪退前发生了什么时先用它。" +
+                "分类：app 启动环境 / page 页面 / op 用户操作 / ctx 现场 / player 播放器 / net·server·hongguo·bili·quark·webdav·scrape·image 网络请求 / " +
+                "lib 媒体库 / mcp / voice 语音 / remote 手机遥控 / update 更新 / perf 卡顿和内存 / crash 闪退。" +
+                "地址里的口令、Key 已经打码。previous_session=true 读上一次进程最后 400 行（闪退 / 被系统杀掉后用）。",
+            obj(
+                "lines" to int("最多返回多少条（默认 200，最多 2000）", 1, 2000),
+                "level" to choice("最低级别（默认 debug = 全部）", "debug", "info", "warn", "error"),
+                "category" to str("只看这些分类，逗号分隔，例如 player,net"),
+                "contains" to str("只看包含这个关键字的（不分大小写）"),
+                "previous_session" to bool("读上一次进程最后的日志"),
+            ), readOnly = true) { a ->
+            if (a.optBoolean("previous_session")) {
+                val tail = RunLog.previousTailBlocking()
+                return@tool JSONObject().put("ok", true)
+                    .put("message", if (tail.isEmpty()) "没有上一次的日志" else "上一次进程最后 ${tail.lines().size} 行")
+                    .put("log", tail)
+            }
+            val n = (optInt(a, "lines") ?: 200).coerceIn(1, 2000)
+            val lv = when (a.optString("level")) { "info" -> RunLog.I; "warn" -> RunLog.W; "error" -> RunLog.E; else -> RunLog.D }
+            val rows = RunLog.query(n, lv, a.optString("category"), a.optString("contains"))
+            val files = appCtx?.let { RunLog.files(it) }.orEmpty()
+            JSONObject().put("ok", true)
+                .put("message", "${rows.size} 条" + if (rows.size >= n) "（还有更早的，调大 lines 或加筛选条件）" else "")
+                .put("log", rows.joinToString("\n"))
+                .put("files", JSONArray(files.take(8).map { it.name + " · " + RunLog.size(it.length()) }))
+        }
+
+        tool("get_crash_reports", "读闪退报告",
+            "列出电视上 ZYTV 的闪退报告（新的在前）；index 指定时返回那一份的全文（截到 60KB）。报告里有闪退现场、最近操作、调用栈、系统退出原因和闪退前的运行日志。",
+            obj("index" to int("要读全文的报告序号（从 0 开始，0 = 最新）", 0, 20)), readOnly = true) { a ->
+            val ctx = appCtx ?: return@tool JSONObject().put("ok", false).put("message", "ZYTV 还没准备好")
+            val list = CrashLog.reports(ctx)
+            val idx = optInt(a, "index")
+            if (idx != null) {
+                val f = list.getOrNull(idx) ?: return@tool JSONObject().put("ok", false).put("message", "没有第 $idx 份报告（一共 ${list.size} 份）")
+                val text = runCatching { f.readText() }.getOrDefault("")
+                return@tool JSONObject().put("ok", true).put("message", f.name)
+                    .put("report", if (text.length > 60_000) text.take(60_000) + "\n…（截断）" else text)
+            }
+            JSONObject().put("ok", true).put("message", if (list.isEmpty()) "没有闪退报告" else "${list.size} 份报告")
+                .put("reports", JSONArray(list.mapIndexed { i, f -> JSONObject().put("index", i).put("file", f.name).put("summary", CrashLog.summary(f)) }))
         }
 
         tool("get_settings", "查看设置",

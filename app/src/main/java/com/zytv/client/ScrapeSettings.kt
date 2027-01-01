@@ -37,6 +37,11 @@ object ScrapeSettings {
             show(act, hasServer, onChanged)
         }
         fun edit(title: String, value: String, hint: String, onSet: (String) -> Unit) {
+            // 电视：用自带键盘（不弹系统输入法），长 Key 可以用手机扫码粘贴
+            if (TvPrompt.isTv(act)) {
+                TvPrompt.show(act, title, value, hint, url = true, onCancel = { back() }) { v -> onSet(v.trim()); back() }
+                return
+            }
             val et = EditText(act).apply {
                 setText(value)
                 setSelection(value.length)

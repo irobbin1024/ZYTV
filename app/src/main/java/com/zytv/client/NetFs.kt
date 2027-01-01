@@ -438,7 +438,7 @@ private class SmbFs(private val s: NetShare) : RemoteFs {
 /* ===================================================================== WebDAV */
 
 private class WebDavFs(private val s: NetShare) : RemoteFs {
-    private val http = OkHttpClient.Builder()
+    private val http = OkHttpClient.Builder().addInterceptor(RunLog.http("webdav", quiet = true))
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .followRedirects(true)
@@ -727,7 +727,7 @@ private class SftpFs(private val s: NetShare) : RemoteFs {
 private class QuarkFs : RemoteFs {
     private val fids = ConcurrentHashMap<String, String>().apply { put("", "0") }
     private val sizes = ConcurrentHashMap<String, Long>()
-    private val http = OkHttpClient.Builder()
+    private val http = OkHttpClient.Builder().addInterceptor(RunLog.http("quark", quiet = true))
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .build()

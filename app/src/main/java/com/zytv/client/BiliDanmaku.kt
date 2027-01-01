@@ -223,7 +223,7 @@ internal class BiliLiveDanmaku(
 
     companion object {
         private val client: OkHttpClient by lazy {
-            OkHttpClient.Builder()
+            OkHttpClient.Builder().addInterceptor(RunLog.http("bili"))
                 .connectTimeout(15, TimeUnit.SECONDS)
                 .readTimeout(0, TimeUnit.MILLISECONDS)
                 .build()

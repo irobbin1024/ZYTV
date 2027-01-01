@@ -41,3 +41,5 @@ Claude outputs/
 crash-logs/
 # install-tv.sh 记录最近一次装到电视上的提交
 .last-install
+# tools/tv-logs.sh 从电视拉下来的运行日志
+run-logs/

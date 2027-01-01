@@ -564,9 +564,28 @@ class Prefs(ctx: Context) {
         set(v) = sp.edit().putInt("cache_limit_mb", v).apply()
 
     /** 首页右上角更新提示开关（关闭后只在设置页页脚显示红点） */
+    /** 音画同步：所有片子的默认值（毫秒，正 = 声音推后，负 = 声音提前），见 AvSync.kt */
+    var audioDelayGlobal: Int
+        get() = sp.getInt("avsync_global", 0)
+        set(v) = sp.edit().putInt("avsync_global", v).apply()
+
+    /** 某部剧单独记住的音画同步；null = 跟随默认值 */
+    fun audioDelayFor(seriesKey: String): Int? =
+        if (seriesKey.isNotEmpty() && sp.contains("avsync:$seriesKey")) sp.getInt("avsync:$seriesKey", 0) else null
+
+    fun setAudioDelayFor(seriesKey: String, ms: Int?) {
+        if (seriesKey.isEmpty()) return
+        if (ms == null) sp.edit().remove("avsync:$seriesKey").apply() else sp.edit().putInt("avsync:$seriesKey", ms).apply()
+    }
+
     var updateBannerEnabled: Boolean
         get() = sp.getBoolean("update_banner", true)
         set(v) = sp.edit().putBoolean("update_banner", v).apply()
+
+    /** 启动时自动检查新版本（关掉后只能在设置页手动检查） */
+    var autoCheckUpdate: Boolean
+        get() = sp.getBoolean("auto_check_update", true)
+        set(v) = sp.edit().putBoolean("auto_check_update", v).apply()
 
     /** 已经看过详情的版本 tag，用于把胶囊从"未读"变成普通状态 */
     var updateBannerSeen: String

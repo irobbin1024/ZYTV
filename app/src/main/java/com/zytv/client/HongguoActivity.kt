@@ -166,6 +166,7 @@ class HongguoActivity : Activity() {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (Voice.handleKey(this, event)) return true
+        if (TvPrompt.handleKey(this, event)) return true
         if (kb?.handleKey(event) == true) return true
         if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
             when {
@@ -577,6 +578,8 @@ class HongguoActivity : Activity() {
             true
         }
         et.setOnClickListener { if (!k.isOpen) k.open(et) }
+        // 键盘上按返回：连弹窗一起关掉（不用再按一次）
+        k.onClosed = { reason -> if (reason == "back") closePrompt() }
         k.open(et)
     }
 

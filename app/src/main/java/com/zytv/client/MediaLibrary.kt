@@ -591,12 +591,18 @@ object MediaLibrary {
         scanning = true
         scanStatus = "准备扫描…"
         scanExec.execute {
+            val t0 = android.os.SystemClock.elapsedRealtime()
             try {
                 val targets = synchronized(lock) { folders.filter { folderIds == null || it.id in folderIds } }
+                RunLog.i("lib", "开始扫描 ${targets.size} 个文件夹" + (if (rescrape) "（重新刮削）" else "") + "：" + targets.joinToString("、") { it.name })
                 targets.forEachIndexed { i, f ->
                     scanStatus = "扫描 ${f.name}（${i + 1}/${targets.size}）…"
                     notifyChanged()
-                    runCatching { scanFolder(f) }.onFailure { e ->
+                    val tf = android.os.SystemClock.elapsedRealtime()
+                    runCatching { scanFolder(f) }.onSuccess {
+                        RunLog.i("lib", "扫描完 ${f.name}：${synchronized(lock) { titles.count { it.folderId == f.id } }} 部 · ${android.os.SystemClock.elapsedRealtime() - tf}ms")
+                    }.onFailure { e ->
+                        RunLog.w("lib", "扫描 ${f.name}（${RunLog.url(f.path)}）失败", e)
                         scanStatus = "${f.name} 扫描失败：" + NetFs.describe(e)
                         notifyChanged()
                         Thread.sleep(1500)
@@ -607,6 +613,10 @@ object MediaLibrary {
                 if (targets.any { it.shareId == NetFs.QUARK_ID }) lastScanAt = System.currentTimeMillis()
                 if (targets.any { it.shareId != NetFs.QUARK_ID }) lastMediaScanAt = System.currentTimeMillis()
                 scrapeAll(rescrape, api)
+                RunLog.i("lib", "扫描 + 刮削结束：一共 ${android.os.SystemClock.elapsedRealtime() - t0}ms，媒体库现有 ${synchronized(lock) { titles.size }} 部")
+            } catch (e: Throwable) {
+                RunLog.e("lib", "扫描中断", e)
+                throw e
             } finally {
                 scanning = false
                 scanStatus = ""
@@ -1365,7 +1375,7 @@ object MediaLibrary {
 
     /* ---------------------------------------------------------------- 刮削 */
 
-    private val http = OkHttpClient.Builder()
+    private val http = OkHttpClient.Builder().addInterceptor(RunLog.http("scrape"))
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .build()
@@ -1385,24 +1395,31 @@ object MediaLibrary {
     private fun scrapeAll(force: Boolean, api: Api?) {
         val todo = snapshot().filter { needsScrape(it, force) }
         if (todo.isEmpty()) return
+        RunLog.i("lib", "开始刮削 ${todo.size} 部（TMDB ${if (tmdbKey.isEmpty()) "没填 Key" else "可用"} · 豆瓣兜底 ${if (api != null) "可用" else "不可用"}）")
+        var found = 0
         todo.forEachIndexed { i, t ->
             scanStatus = "刮削 ${i + 1}/${todo.size}：${t.title}"
             notifyChanged()
             runCatching { scrape(t, api, force) }
+                .onSuccess { ok -> if (ok) found++ else RunLog.d("lib", "没刮到：${t.title}（${t.year}）") }
+                .onFailure { e -> RunLog.w("lib", "刮削出错：${t.title}", e) }
             update(t)
             if (i % 5 == 4) notifyChanged()
         }
+        RunLog.i("lib", "刮削结束：${found}/${todo.size} 部找到资料")
     }
 
     /** 刮削一部（TMDB 优先，失败用豆瓣）。返回是否找到了 */
     fun scrape(t: LibTitle, api: Api?, force: Boolean = false, tmdbOverride: Int = 0): Boolean {
         val keepNfo = t.source == "nfo" && !force
         if (tmdbKey.isNotEmpty()) {
-            val ok = runCatching { tmdb(t, keepNfo, tmdbOverride) }.getOrDefault(false)
+            val ok = runCatching { tmdb(t, keepNfo, tmdbOverride) }
+                .onFailure { e -> RunLog.w("scrape", "TMDB 刮削《${t.title}》出错：" + RunLog.brief(e)) }.getOrDefault(false)
             if (ok) return true
         }
         if (api != null && tmdbOverride == 0) {
-            val ok = runCatching { douban(t, api, keepNfo) }.getOrDefault(false)
+            val ok = runCatching { douban(t, api, keepNfo) }
+                .onFailure { e -> RunLog.w("scrape", "豆瓣刮削《${t.title}》出错：" + RunLog.brief(e)) }.getOrDefault(false)
             if (ok) return true
         }
         return false
@@ -1640,7 +1657,7 @@ object LibImages {
     var api: Api? = null
     private val pool = Executors.newFixedThreadPool(4)
     private val main = Handler(Looper.getMainLooper())
-    private val http = OkHttpClient.Builder().connectTimeout(10, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS).build()
+    private val http = OkHttpClient.Builder().addInterceptor(RunLog.http("image", quiet = true)).connectTimeout(10, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS).build()
     private val mem = object : LruCache<String, Bitmap>((Runtime.getRuntime().maxMemory() / 6).toInt().coerceAtLeast(8 shl 20)) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }

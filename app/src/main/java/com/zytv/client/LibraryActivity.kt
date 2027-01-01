@@ -1577,6 +1577,7 @@ class LibraryActivity : Activity() {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (Voice.handleKey(this, event)) return true
+        if (TvPrompt.handleKey(this, event)) return true
         if (kb?.handleKey(event) == true) return true
         return super.dispatchKeyEvent(event)
     }
@@ -1665,6 +1666,8 @@ class LibraryActivity : Activity() {
             true
         }
         et.setOnClickListener { if (!k.isOpen) k.open(et) }
+        // 键盘上按返回：连弹窗一起关掉（不用再按一次）
+        k.onClosed = { reason -> if (reason == "back") closePrompt() }
         k.open(et)
     }
 

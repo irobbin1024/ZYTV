@@ -767,6 +767,8 @@ class PlayerActivity : Activity() {
                 if (com.zytv.client.BuildConfig.DEBUG) {
                     exo.addAnalyticsListener(androidx.media3.exoplayer.util.EventLogger())
                 }
+                // 运行日志：起播耗时、卡顿、加载失败、码率、解码器、轨道、播放错误（见 PlayerLog.kt）
+                exo.addAnalyticsListener(PlayerLog(seriesTitle))
                 // 闪退现场：解码器名字、音视频格式（原生崩溃多半出在某个解码器 + 某种格式上）、掉帧和解码器报错
                 exo.addAnalyticsListener(object : androidx.media3.exoplayer.analytics.AnalyticsListener {
                     override fun onVideoDecoderInitialized(
@@ -1523,9 +1525,48 @@ class PlayerActivity : Activity() {
             .show()
     }
 
+    /* ------------------------------------------------------------ 音画同步（见 AvSync.kt） */
+
+    /** 当前播放器的音频输出：调音画同步就改它的 delayUs */
+    private var avSink: AvSyncSink? = null
+
+    /** 本剧单独记住的值优先，否则用所有片子的默认值 */
+    private fun audioDelayMs(): Int = prefs.audioDelayFor(seriesKey) ?: prefs.audioDelayGlobal
+
+    private fun audioDelayIsPerSeries(): Boolean = prefs.audioDelayFor(seriesKey) != null
+
+    /** 改音画同步并立即生效；[perSeries] = 只记在本剧上（否则改所有片子的默认值） */
+    private fun setAudioDelay(ms: Int, perSeries: Boolean = audioDelayIsPerSeries()) {
+        val v = ms.coerceIn(-AvSync.LIMIT, AvSync.LIMIT)
+        if (perSeries && seriesKey.isNotEmpty()) {
+            prefs.setAudioDelayFor(seriesKey, v)
+        } else {
+            prefs.setAudioDelayFor(seriesKey, null)
+            prefs.audioDelayGlobal = v
+        }
+        avSink?.delayUs = v * 1000L
+        RunLog.i("player", "音画同步：${AvSync.label(v)}（${if (perSeries && seriesKey.isNotEmpty()) "只对本剧" else "所有片子"}）")
+        CrashLog.setContext("音画同步", if (v == 0) null else AvSync.label(v))
+    }
+
     /** 解码方式：0 自动 / 1 强制软解 / 2 强制硬解 */
     private fun buildRenderers(): DefaultRenderersFactory {
-        val factory = DefaultRenderersFactory(this)
+        val factory = object : DefaultRenderersFactory(this) {
+            // 音频输出套一层：音画同步微调（所有片源、所有解码器包括 FFmpeg 都走这里）
+            override fun buildAudioSink(
+                context: android.content.Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean,
+            ): androidx.media3.exoplayer.audio.AudioSink? {
+                val base = super.buildAudioSink(context, enableFloatOutput, enableAudioTrackPlaybackParams) ?: return null
+                return AvSyncSink(base).also {
+                    it.delayUs = audioDelayMs() * 1000L
+                    avSink = it
+                    if (it.delayUs != 0L) RunLog.i("player", "音画同步：${AvSync.label(audioDelayMs())}")
+                }
+            }
+        }
+        factory
             .setEnableDecoderFallback(true)
             // FFmpeg 扩展（DTS / TrueHD / AC3 …）：系统解码器不支持某条音轨时才用它
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
@@ -1969,6 +2010,7 @@ class PlayerActivity : Activity() {
             }
         }
         items += ("倍速：" + speedLabel(p.playbackParameters.speed)) to { showSpeedMenu(resumeAfter = wasPlaying) }
+        items += ("音画同步：" + AvSync.label(audioDelayMs())) to { showInfoPanel("音频") }
         // 字幕 / 音轨（Infuse 下拉面板里的那两栏）：有可选的才出现
         if (trackOptions(androidx.media3.common.C.TRACK_TYPE_TEXT).isNotEmpty()) {
             items += ("字幕：" + selectedTrackLabel(androidx.media3.common.C.TRACK_TYPE_TEXT)) to {
@@ -1994,6 +2036,7 @@ class PlayerActivity : Activity() {
             .setTitle(title)
             .setItems(items.map { it.first }.toTypedArray()) { d, which ->
                 reopened = items[which].first.let {
+                    // 「音画同步」不算：关掉菜单就恢复播放，边播边在信息面板里调
                     it.startsWith("倍速") || it.startsWith("弹幕设置") || it.startsWith("字幕") ||
                         it.startsWith("音轨") || it.startsWith("节目信息") || it.startsWith("在线搜字幕") || it.startsWith("章节")
                 }
@@ -2057,6 +2100,8 @@ class PlayerActivity : Activity() {
             .put("position", formatTime(pos))
             .put("duration", if (dur > 0) formatTime(dur) else "")
             .put("speed", p.playbackParameters.speed.toDouble())
+            .put("audio_delay_ms", audioDelayMs())
+            .put("audio_delay", AvSync.label(audioDelayMs()) + if (audioDelayIsPerSeries()) "（只对本剧）" else "")
             .put("source_name", sourceName)
             .put("vod_id", vodId)
             .put("danmaku", prefs.danmakuEnabled)
@@ -2137,6 +2182,13 @@ class PlayerActivity : Activity() {
                 p.setPlaybackSpeed(v)
                 updateSpeedAction()
                 return ok("倍速 " + speedLabel(v))
+            }
+            "audio_delay" -> {
+                val base = if (args.optBoolean("relative")) audioDelayMs() else 0
+                val v = base + args.optInt("ms", 0)
+                if (v < -AvSync.LIMIT || v > AvSync.LIMIT) return no("音画同步范围 ±${AvSync.LIMIT}ms")
+                setAudioDelay(v, perSeries = if (args.has("series_only")) args.optBoolean("series_only") else audioDelayIsPerSeries())
+                return ok("音画同步：" + AvSync.label(audioDelayMs()))
             }
             "audio" -> {
                 val opts = trackOptions(androidx.media3.common.C.TRACK_TYPE_AUDIO)
@@ -2358,7 +2410,7 @@ class PlayerActivity : Activity() {
         }
     }
 
-    private fun showInfoPanel() {
+    private fun showInfoPanel(startTab: String = "信息") {
         val root = rootFrame ?: return
         hideInfoPanel()
         handler.removeCallbacks(hideUi)
@@ -2412,13 +2464,57 @@ class PlayerActivity : Activity() {
                             searchOnlineSubs(player?.isPlaying == true)
                         }
                     }
-                    if (pills.isEmpty()) {
-                        content.addView(TextView(this).apply {
+                    val trackView: View = if (pills.isEmpty()) {
+                        TextView(this).apply {
                             text = "没有可选的" + name
                             setTextColor(Ui.TEXT_DIM)
                             textSize = 15f
+                        }
+                    } else pillRow(pills)
+                    if (type != androidx.media3.common.C.TRACK_TYPE_AUDIO) {
+                        content.addView(trackView)
+                    } else {
+                        // 音频页：音轨 + 音画同步（边播边调，面板不暂停视频）
+                        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                        col.addView(trackView)
+                        val syncLabel = TextView(this).apply {
+                            text = "音画同步：" + AvSync.label(audioDelayMs())
+                            setTextColor(Ui.TEXT)
+                            textSize = 16f
+                            setPadding(dp(4), dp(18), 0, dp(2))
+                        }
+                        col.addView(syncLabel)
+                        col.addView(TextView(this).apply {
+                            text = "声音比画面早就「推后」，口型慢半拍就「提前」；调完马上生效"
+                            setTextColor(Ui.TEXT_FAINT)
+                            textSize = 13f
+                            setPadding(dp(4), 0, 0, dp(4))
                         })
-                    } else content.addView(pillRow(pills))
+                        val steps = AvSync.STEPS.map { d ->
+                            panelPill(if (d < 0) "提前 ${-d}" else "推后 $d", false) {
+                                setAudioDelay(audioDelayMs() + d)
+                                syncLabel.text = "音画同步：" + AvSync.label(audioDelayMs())
+                            }
+                        } + panelPill("归零", false) {
+                            setAudioDelay(0)
+                            syncLabel.text = "音画同步：" + AvSync.label(audioDelayMs())
+                        }
+                        col.addView(pillRow(steps))
+                        if (seriesKey.isNotEmpty()) {
+                            val per = audioDelayIsPerSeries()
+                            col.addView(pillRow(listOf(
+                                panelPill("所有片子都用这个", !per) {
+                                    setAudioDelay(audioDelayMs(), perSeries = false)
+                                    handler.postDelayed({ if (infoPanel != null && active == name) render(name) }, 100)
+                                },
+                                panelPill("只对本剧生效", per) {
+                                    setAudioDelay(audioDelayMs(), perSeries = true)
+                                    handler.postDelayed({ if (infoPanel != null && active == name) render(name) }, 100)
+                                },
+                            )))
+                        }
+                        content.addView(col)
+                    }
                 }
             }
         }
@@ -2450,8 +2546,9 @@ class PlayerActivity : Activity() {
         panel.addView(content, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(18) })
         root.addView(panel, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP))
         infoPanel = panel
-        render("信息")
-        tabs.getChildAt(0)?.requestFocus()
+        val first = names.indexOf(startTab).coerceAtLeast(0)
+        render(names[first])
+        tabs.getChildAt(first)?.requestFocus()
     }
 
     private fun pillRow(pills: List<View>): View {

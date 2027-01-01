@@ -274,7 +274,7 @@ object Bili {
     /* ------------------------------------------------------------ 网络 */
 
     private val http: OkHttpClient by lazy {
-        OkHttpClient.Builder()
+        OkHttpClient.Builder().addInterceptor(RunLog.http("bili"))
             .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .build()
@@ -1870,6 +1870,7 @@ object Bili {
     /* ------------------------------------------------------------ 出错提示 */
 
     fun readableFailure(error: Throwable, action: String): String {
+        RunLog.w("bili", "${action}失败", error)
         val chain = generateSequence(error) { it.cause }.take(8).toList()
         val bili = chain.filterIsInstance<BiliException>().firstOrNull()
         return when {

@@ -96,11 +96,14 @@ object Quark {
         "Referer" to QuarkApi.REFERER,
     )
 
-    fun readableFailure(e: Throwable, action: String): String = when {
-        e is QuarkApi.QuarkException && e.code == 401 -> "夸克登录已失效，请到「夸克网盘」页重新扫码登录"
-        e is QuarkApi.QuarkException -> "${action}失败：${e.message}"
-        e is java.net.UnknownHostException -> "${action}失败：网络不通"
-        e is java.net.SocketTimeoutException -> "${action}失败：夸克响应超时"
-        else -> "${action}失败：${e.message ?: e.javaClass.simpleName}"
+    fun readableFailure(e: Throwable, action: String): String {
+        RunLog.w("quark", "${action}失败", e)
+        return when {
+            e is QuarkApi.QuarkException && e.code == 401 -> "夸克登录已失效，请到「夸克网盘」页重新扫码登录"
+            e is QuarkApi.QuarkException -> "${action}失败：${e.message}"
+            e is java.net.UnknownHostException -> "${action}失败：网络不通"
+            e is java.net.SocketTimeoutException -> "${action}失败：夸克响应超时"
+            else -> "${action}失败：${e.message ?: e.javaClass.simpleName}"
+        }
     }
 }

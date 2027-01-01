@@ -121,7 +121,11 @@ class Api(baseUrl: String) {
 
     fun currentCookie(): String? = cookie
 
+    /** 运行日志：每个线程上一次 open() 的时间，readBody() 里算耗时 */
+    private val openedAt = ThreadLocal<Long>()
+
     private fun open(path: String): HttpURLConnection {
+        openedAt.set(android.os.SystemClock.elapsedRealtime())
         val conn = URL(baseUrl + path).openConnection() as HttpURLConnection
         conn.connectTimeout = 8000
         conn.readTimeout = 20000
@@ -132,16 +136,26 @@ class Api(baseUrl: String) {
     }
 
     private fun readBody(conn: HttpURLConnection): String {
-        val code = conn.responseCode
+        val t0 = openedAt.get() ?: android.os.SystemClock.elapsedRealtime()
+        val u = conn.url.toString()
+        val code = try {
+            conn.responseCode
+        } catch (e: Exception) {
+            RunLog.httpResult("server", conn.requestMethod, u, -1, t0, err = e)
+            throw e
+        }
         if (code !in 200..299) {
             val err = try {
                 conn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
             } catch (e: Exception) {
                 ""
             }
+            RunLog.httpResult("server", conn.requestMethod, u, code, t0)
+            RunLog.w("server", "服务器返回 $code：" + err.take(300))
             throw HttpError(code, err)
         }
         val text = conn.inputStream.bufferedReader().use { it.readText() }
+        RunLog.httpResult("server", conn.requestMethod, u, code, t0, text.length.toLong())
         // 抓 Set-Cookie（LibreTV 只发一条 ltv_session）
         conn.headerFields.entries
             .firstOrNull { it.key.equals("Set-Cookie", ignoreCase = true) }
@@ -313,6 +327,7 @@ class Api(baseUrl: String) {
                 conn.disconnect()
             }
         } catch (e: Exception) {
+            RunLog.d("server", "豆瓣联想直连失败，改走服务器代理：" + RunLog.brief(e))
             readBody(open("/api/proxy?url=" + enc(url)))
         }
         val arr = JSONArray(text)

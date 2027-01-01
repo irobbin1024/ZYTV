@@ -64,7 +64,7 @@ class QuarkApi(
     /** 分享链接解析结果：pwd_id、提取码、子目录 fid（链接里可能直接指到分享的某个子目录） */
     data class ShareLink(val pwdId: String, val passcode: String, val pdirFid: String)
 
-    private val http = OkHttpClient.Builder()
+    private val http = OkHttpClient.Builder().addInterceptor(RunLog.http("quark"))
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
         .callTimeout(40, TimeUnit.SECONDS)

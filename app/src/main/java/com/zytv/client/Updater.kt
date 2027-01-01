@@ -25,7 +25,7 @@ import java.util.concurrent.TimeUnit
  */
 object Updater {
 
-    private val http = OkHttpClient.Builder()
+    private val http = OkHttpClient.Builder().addInterceptor(RunLog.http("update"))
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .followRedirects(true)
@@ -71,6 +71,7 @@ object Updater {
         for (prefix in MIRRORS) {
             if (cancelled()) throw IOException("已取消")
             try {
+                RunLog.i("update", "下载 $tag：" + RunLog.url(prefix + url))
                 val req = Request.Builder().url(prefix + url).header("User-Agent", "ZYTV-Android").build()
                 http.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
@@ -98,8 +99,10 @@ object Updater {
                         }
                     }
                 }
+                RunLog.i("update", "下载完成：${RunLog.size(out.length())}")
                 return out
             } catch (e: Exception) {
+                RunLog.w("update", "下载失败（${if (prefix.isEmpty()) "直连" else prefix}）：" + RunLog.brief(e))
                 lastError = e
                 out.delete()
                 if (e.message == "已取消") throw e
@@ -110,6 +113,8 @@ object Updater {
 
     /** 交给系统安装器（会弹出系统的「是否更新此应用」确认） */
     fun install(act: Activity, apk: File) {
+        RunLog.i("update", "交给系统安装器：${apk.name} · ${RunLog.size(apk.length())}")
+        RunLog.flushAsync()
         val installer = act.packageManager.packageInstaller
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
             setAppPackageName(act.packageName)
@@ -133,7 +138,10 @@ object Updater {
     /** 安装结果：需要用户确认时拉起系统确认页；失败给个提示 */
     class InstallReceiver : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            when (intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)) {
+            val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
+            RunLog.log(if (status == PackageInstaller.STATUS_FAILURE || status > PackageInstaller.STATUS_SUCCESS) RunLog.W else RunLog.I, "update",
+                "安装结果：状态 $status " + intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE).orEmpty(), null)
+            when (status) {
                 PackageInstaller.STATUS_PENDING_USER_ACTION -> {
                     @Suppress("DEPRECATION")
                     val confirm = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT) ?: return

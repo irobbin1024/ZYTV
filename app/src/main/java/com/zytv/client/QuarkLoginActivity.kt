@@ -48,7 +48,7 @@ object QuarkQr {
 
     class Expired : IOException("二维码已过期")
 
-    private val http = OkHttpClient.Builder()
+    private val http = OkHttpClient.Builder().addInterceptor(RunLog.http("quark"))
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .build()

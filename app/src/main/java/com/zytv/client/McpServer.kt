@@ -42,7 +42,7 @@ class McpServer(ctx: android.content.Context, private val prefs: Prefs, host: Mc
      */
     fun callTool(name: String, args: JSONObject): Pair<Boolean, String> {
         if (!tools.has(name)) return false to "不支持的操作：$name"
-        val r = tools.call(name, args)
+        val r = timedCall("本机", name, args)
         val sc = r.optJSONObject("structuredContent")
         val msg = sc?.optString("message").orEmpty().ifEmpty {
             r.optJSONArray("content")?.optJSONObject(0)?.optString("text").orEmpty()
@@ -71,6 +71,7 @@ class McpServer(ctx: android.content.Context, private val prefs: Prefs, host: Mc
             else -> queryToken.orEmpty()
         }
         if (!same(given, prefs.mcpToken)) {
+            RunLog.w("mcp", "口令不对，拒绝（401）" + if (given.isEmpty()) "：没带口令" else "")
             return json(401, rpcError(null, -32001, "口令不对：在电视的「设置 → AI 助手（MCP）」里查看口令"),
                 cors + mapOf("WWW-Authenticate" to "Bearer realm=\"zytv\""))
         }
@@ -119,8 +120,11 @@ class McpServer(ctx: android.content.Context, private val prefs: Prefs, host: Mc
                 "tools/list" -> JSONObject().put("tools", tools.list())
                 "tools/call" -> {
                     val name = params.optString("name")
-                    if (!tools.has(name)) return rpcError(id, -32602, "没有这个工具：$name")
-                    tools.call(name, params.optJSONObject("arguments") ?: JSONObject())
+                    if (!tools.has(name)) {
+                        RunLog.w("mcp", "调用了不存在的工具：$name")
+                        return rpcError(id, -32602, "没有这个工具：$name")
+                    }
+                    timedCall("AI", name, params.optJSONObject("arguments") ?: JSONObject())
                 }
                 "resources/list" -> JSONObject().put("resources", tools.resources())
                 "resources/templates/list" -> JSONObject().put("resourceTemplates", JSONArray())
@@ -137,13 +141,33 @@ class McpServer(ctx: android.content.Context, private val prefs: Prefs, host: Mc
             }
             JSONObject().put("jsonrpc", "2.0").put("id", id).put("result", result)
         } catch (e: Exception) {
+            RunLog.w("mcp", "处理 $method 出错", e)
             rpcError(id, -32603, e.message ?: e.javaClass.simpleName)
         }
+    }
+
+    /** 调一次工具并记日志：谁调的、参数（打码）、结果、耗时 */
+    private fun timedCall(who: String, name: String, args: JSONObject): JSONObject {
+        val t0 = android.os.SystemClock.elapsedRealtime()
+        val r = try {
+            tools.call(name, args)
+        } catch (e: Exception) {
+            RunLog.w("mcp", "$who 调用 $name 抛异常（${android.os.SystemClock.elapsedRealtime() - t0}ms）参数 ${args.toString().take(300)}", e)
+            throw e
+        }
+        val ms = android.os.SystemClock.elapsedRealtime() - t0
+        val err = r.optBoolean("isError")
+        val text = r.optJSONArray("content")?.optJSONObject(0)?.optString("text").orEmpty()
+        RunLog.log(if (err) RunLog.W else RunLog.I, "mcp",
+            "$who 调用 $name ${args.toString().take(300)} → ${if (err) "失败" else "成功"}（${ms}ms）${text.take(200).replace('\n', ' ')}", null)
+        return r
     }
 
     private fun initialize(params: JSONObject): JSONObject {
         val asked = params.optString("protocolVersion")
         val version = if (asked in PROTOCOLS) asked else PROTOCOLS[0]
+        val client = params.optJSONObject("clientInfo")
+        RunLog.i("mcp", "AI 助手连上：${client?.optString("name").orEmpty().ifEmpty { "未知客户端" }} ${client?.optString("version").orEmpty()} · 协议 $asked → $version")
         return JSONObject()
             .put("protocolVersion", version)
             .put("capabilities", JSONObject()
