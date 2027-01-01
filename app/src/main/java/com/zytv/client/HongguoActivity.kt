@@ -533,6 +533,7 @@ class HongguoActivity : Activity() {
         val box = vCol().apply { setPadding(dp(56), dp(48), dp(56), 0) }
         box.addView(text(title, 26f, Ui.TEXT, bold = true))
         val et = NoScrollEditText(this).apply {
+            kbSuggest = true
             setText(initial)
             setSelection(initial.length)
             setHint(hint)
