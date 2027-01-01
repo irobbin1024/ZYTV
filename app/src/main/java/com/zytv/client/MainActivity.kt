@@ -336,7 +336,6 @@ class MainActivity : Activity() {
         if (!::prefs.isInitialized) return
         when (currentScreen) {
             "recommend" -> showRecommend(autoFocus = false)
-            "hongguo" -> showHongguo()
             "bili" -> showBili()
             "browse" -> showBrowse()
             "history" -> showHistoryCards()
@@ -382,7 +381,6 @@ class MainActivity : Activity() {
             "serversettings" -> if (prefs.serverUrl.isEmpty()) super.onBackPressed() else showSetup()
             "detail" -> backFromDetail()
             "browse" -> showRecommend()
-            "hongguo" -> showRecommend()
             "bili" -> if (blFromSetup) { blFromSetup = false; showSetup() } else showRecommend()
             "bilivideo" -> backFromBiliVideo()
             "biliseason" -> backFromBiliSeason()
@@ -506,7 +504,7 @@ class MainActivity : Activity() {
     private fun openPhoneTab(id: String) {
         when (id) {
             "recommend" -> showRecommend()
-            "hongguo" -> showHongguo()
+            "hongguo" -> openHongguo()
             "quark" -> openQuarkHome()
             "home" -> showHome()
             "setup" -> showSetup()
@@ -3981,574 +3979,22 @@ class MainActivity : Activity() {
 
     /* --------------------------------------------------------------- 红果短剧 */
 
-    /** 上游核心初始化是否成功（读 assets 配置失败时整个入口给出提示，不让 App 崩） */
+    /** 上游核心初始化是否成功（追剧刷新等后台功能用；红果页本身在 HongguoActivity） */
     private var hongguoReady = false
-    /** 当前页签：Hongguo.CATEGORIES 里的 id（hot / latest / c:… / t:…）或 search */
-    private var hgTab = "rank:hot-drama"
-    private val hgItems = ArrayList<Hongguo.Card>()
-    private var hgNext = 0
-    private var hgHasMore = true
-    private var hgLoading = false
-    private var hgError = ""
-    private var hgQuery = ""
-    private var hgSelection = 0
-    private var hgToken = 0
-    private var hgJob: Job? = null
-    /** 海报区：纵向滚动容器里一行一行放可聚焦的海报卡（不用 GridView：它的行高不齐时滚动会错位，鼠标滚轮也不稳） */
-    private var hgScroll: ScrollView? = null
-    private var hgRows: LinearLayout? = null
-    private var hgCards = ArrayList<View>()
-    private var hgColumns = 6
-    private var hgStatus: TextView? = null
 
     /**
-     * 红果短剧页：左栏是页签（最热 / 最新 / 搜索），右栏是海报网格，滚到底自动续页。
-     * 点海报进 ZYTV 原来的详情页（选集、续播、收藏都和其它片源一样），返回时回到原来那张海报。
+     * 红果短剧：独立页面（按「红果短剧 TV」的结构：左侧导航 + 排行榜 / 新剧 / 找剧 / 历史 / 收藏 / 追更 …）。
+     * [card] 非空时直接打开这部剧的详情弹窗。
      */
-    private fun showHongguo() {
-        currentScreen = "hongguo"
-        // 手机竖屏：左栏改成顶部一行（返回 + 页签），海报区在下面占满
-        val phone = isPhone
-        val rowRoot = LinearLayout(this).apply {
-            orientation = if (phone) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
-            setPadding(dp(if (phone) 12 else 40), dp(if (phone) 12 else 22), dp(if (phone) 12 else 40), dp(16))
-            setBackgroundColor(Ui.BG)
-        }
-
-        /* ---- 左栏：页签 ---- */
-        val left = LinearLayout(this).apply {
-            orientation = if (phone) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
-            gravity = if (phone) Gravity.CENTER_VERTICAL else Gravity.NO_GRAVITY
-        }
-        // 手机上有底部 Tab，不需要返回按钮
-        if (!phone) left.addView(button("返回") { showRecommend() }, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)))
-        if (!phone) left.addView(TextView(this).apply {
-            text = "红果短剧"
-            setTextSize(24f)
-            setTextColor(TEXT_COLOR)
-            setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
-            setPadding(dp(4), dp(14), 0, dp(8))
+    private fun openHongguo(page: String = "", card: SearchItem? = null) {
+        startActivity(Intent(this, HongguoActivity::class.java).apply {
+            if (page.isNotEmpty()) putExtra(HongguoActivity.EXTRA_PAGE, page)
+            if (card != null) {
+                putExtra(HongguoActivity.EXTRA_SERIES_ID, card.vodId)
+                putExtra(HongguoActivity.EXTRA_SERIES_TITLE, card.name)
+                putExtra(HongguoActivity.EXTRA_SERIES_COVER, card.pic)
+            }
         })
-        var activeRow: View? = null
-        // 分类页签：精选（最热 / 最新 / 收藏 / 完结 / 男频 / 女频）· 体裁（漫剧 / AI 短剧）· 题材（25 个）· 搜索
-        fun tabView(id: String, label: String): TextView {
-            val active = id == hgTab
-            val tv = TextView(this).apply {
-                text = label
-                setTextSize(if (phone) 15f else 16f)
-                isSingleLine = true
-                setPadding(dp(if (phone) 12 else 16), 0, dp(12), 0)
-                gravity = Gravity.CENTER_VERTICAL
-                isFocusable = true
-                isFocusableInTouchMode = true
-                setTextColor(if (active) TEXT_COLOR else Ui.TEXT_DIM)
-                if (active) setTypeface(typeface, Typeface.BOLD)
-                setOnClickListener { selectHongguoTab(id) }
-            }
-            applyFocusStyle(
-                tv,
-                if (active) Ui.SURFACE_HI else Color.TRANSPARENT,
-                tv,
-                if (active) TEXT_COLOR else Ui.TEXT_DIM,
-                Ui.FOCUS,
-                focusScale = 1.03f,
-                inset = 2,
-                focusedText = Ui.BG,
-            )
-            if (active) activeRow = tv
-            return tv
-        }
-        fun groupLabel(text: String): TextView = TextView(this).apply {
-            this.text = text
-            setTextSize(12f)
-            setTextColor(Ui.TEXT_FAINT)
-            setPadding(dp(if (phone) 8 else 16), dp(if (phone) 0 else 12), dp(4), dp(4))
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val groups = Hongguo.tabs().groupBy { it.group }
-        val accountLabel = if (HongguoAccount.loggedIn) "👤 " + HongguoAccount.nickname.ifEmpty { "红果账号" } else "登录红果账号"
-        if (phone) {
-            // 手机：两行横向滑动 —— 第一行精选 + 体裁 + 搜索，第二行题材
-            val row1 = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            // 第一行：榜单 + 精选 + 体裁（榜单放最前面）
-            (groups["榜单"].orEmpty() + groups["精选"].orEmpty() + groups["体裁"].orEmpty()).forEach { c ->
-                row1.addView(tabView(c.id, c.name), LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)).apply { leftMargin = dp(2) })
-            }
-            row1.addView(tabView("search", "搜索"), LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)).apply { leftMargin = dp(2) })
-            row1.addView(tabView("account", accountLabel), LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)).apply { leftMargin = dp(2) })
-            val row2 = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            if (groups["我的"].orEmpty().isNotEmpty()) {
-                row2.addView(groupLabel("我的"))
-                groups["我的"].orEmpty().forEach { c ->
-                    row2.addView(tabView(c.id, c.name), LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)).apply { leftMargin = dp(2) })
-                }
-            }
-            row2.addView(groupLabel("题材"))
-            groups["题材"].orEmpty().forEach { c ->
-                row2.addView(tabView(c.id, c.name), LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)).apply { leftMargin = dp(2) })
-            }
-            left.orientation = LinearLayout.VERTICAL
-            left.addView(hScroll(row1))
-            left.addView(hScroll(row2))
-            rowRoot.addView(left)
-        } else {
-            // 电视：左栏分组竖排，放不下就上下滚
-            val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-            // 榜单放最前面，搜索跟在榜单后面
-            for ((g, cats) in groups) {
-                if (g == "精选") {
-                    // 没登录：榜单下面放一个「登录红果账号」入口
-                    if (!HongguoAccount.loggedIn) {
-                        list.addView(groupLabel("我的"))
-                        list.addView(tabView("account", accountLabel), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42)))
-                    }
-                    list.addView(tabView("search", "搜索"), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)))
-                }
-                list.addView(groupLabel(g))
-                if (g == "我的") list.addView(tabView("account", accountLabel), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42)))
-                cats.forEach { c ->
-                    list.addView(tabView(c.id, c.name), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42)))
-                }
-            }
-            left.addView(ScrollView(this).apply {
-                isVerticalScrollBarEnabled = false
-                addView(list)
-            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-            rowRoot.addView(left, LinearLayout.LayoutParams(dp(190), ViewGroup.LayoutParams.MATCH_PARENT))
-        }
-
-        /* ---- 右栏：（搜索框）+ 状态 + 海报网格 ---- */
-        val right = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(if (phone) 0 else 28), dp(if (phone) 8 else 0), 0, 0)
-        }
-        // 账号页签：扫码登录 / 账号信息，不显示海报网格
-        if (hgTab == "account") {
-            right.addView(hongguoAccountPanel(), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-            rowRoot.addView(right, if (phone) {
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-            } else {
-                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
-            })
-            setScreen(rowRoot, focusFirst = false)
-            activeRow?.requestFocus()
-            return
-        }
-        var hgSearchBtn: View? = null
-        var hgField: EditText? = null
-        if (hgTab == "search") {
-            val kw = field("按 OK 输入剧名", hgQuery, autoIme = false)
-            (kw as? NoScrollEditText)?.kbSuggest = true
-            kw.imeOptions = EditorInfo.IME_ACTION_SEARCH or
-                EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
-            kw.setOnEditorActionListener { _, actionId, _ ->
-                if (actionId == EditorInfo.IME_ACTION_SEARCH) {
-                    submitHongguoSearch(kw.text.toString())
-                    true
-                } else {
-                    false
-                }
-            }
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            row.addView(kw, LinearLayout.LayoutParams(0, dp(56), 1f))
-            val btn = button("搜索", primary = true) { submitHongguoSearch(kw.text.toString()) }
-            row.addView(btn, LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(56)).apply { leftMargin = dp(10) })
-            right.addView(row)
-            hgSearchBtn = btn
-            hgField = kw
-        }
-        val status = TextView(this).apply {
-            setTextSize(13f)
-            setTextColor(Ui.TEXT_FAINT)
-            setPadding(dp(4), dp(6), 0, dp(4))
-        }
-        hgStatus = status
-        right.addView(status)
-        // 每行几张：右栏宽度 ÷（海报 132dp + 间距 22dp）
-        val dm = resources.displayMetrics
-        val rightDp = dm.widthPixels / dm.density - (if (phone) 40f else 80f + 190f + 28f)
-        hgColumns = ((rightDp + 22f) / 154f).toInt().coerceIn(3, 12)
-        val rowsBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            clipChildren = false
-            clipToPadding = false
-            setPadding(dp(8), dp(8), dp(8), dp(40))
-        }
-        val sc = ScrollView(this).apply {
-            isVerticalScrollBarEnabled = false
-            isFocusable = false
-            descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
-            addView(rowsBox)
-        }
-        // 滚到离底部不到两行时续页（鼠标滚轮、触屏拖动都走这里）
-        sc.setOnScrollChangeListener { _, _, scrollY, _, _ ->
-            if (currentScreen == "hongguo" && scrollY + sc.height >= rowsBox.height - dp(520)) loadHongguo(more = true)
-        }
-        hgScroll = sc
-        hgRows = rowsBox
-        hgCards = ArrayList()
-        right.addView(sc, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-        rowRoot.addView(right, if (phone) {
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-        } else {
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
-        })
-
-        setScreen(rowRoot, focusFirst = false)
-        updateHongguoStatus()
-        when {
-            !hongguoReady -> activeRow?.requestFocus()
-            hgItems.isNotEmpty() -> {
-                appendHongguoCards()
-                sc.post {
-                    // 从详情页返回：焦点回到刚才那张海报，并把它所在的行滚进来
-                    val card = hgCards.getOrNull(hgSelection.coerceIn(0, hgCards.lastIndex))
-                    card?.requestFocus()
-                    (card?.parent as? View)?.let { row -> sc.scrollTo(0, (row.top - dp(40)).coerceAtLeast(0)) }
-                }
-            }
-            hgTab == "search" -> {
-                if (hgQuery.isNotBlank() && !hgLoading) loadHongguo(more = false)
-                // 不默认聚焦输入框：一聚焦电视输入法就会弹出来
-                (if (hgQuery.isBlank()) hgField else hgSearchBtn)?.let { v -> rowRoot.post { v.requestFocus() } }
-            }
-            else -> {
-                loadHongguo(more = false)
-                activeRow?.requestFocus()
-            }
-        }
-    }
-
-    /* ---- 红果账号：扫码登录 / 账号信息 ---- */
-
-    private var hgLoginJob: Job? = null
-
-    private fun hongguoAccountPanel(): View {
-        val phone = isPhone
-        val panel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(if (phone) 4 else 8), dp(if (phone) 16 else 8), dp(8), dp(8))
-        }
-        fun line(text: String, size: Float, color: Int, bold: Boolean = false) = TextView(this).apply {
-            this.text = text
-            setTextSize(size)
-            setTextColor(color)
-            if (bold) setTypeface(typeface, Typeface.BOLD)
-            setPadding(0, dp(4), 0, dp(4))
-        }
-        if (HongguoAccount.loggedIn) {
-            hgLoginJob?.cancel()
-            val head = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            val face = ImageView(this).apply {
-                scaleType = ImageView.ScaleType.CENTER_CROP
-                background = Ui.bg(this@MainActivity, Ui.SURFACE_HI, Ui.R_PILL)
-            }
-            roundClip(face, 36)
-            val url = HongguoAccount.avatar
-            if (url.isNotEmpty()) {
-                face.tag = url
-                imageLoader.load(url, dp(72), dp(72)) { bmp -> if (face.tag == url && bmp != null) face.setImageBitmap(bmp) }
-            }
-            head.addView(face, LinearLayout.LayoutParams(dp(72), dp(72)))
-            val names = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(16), 0, 0, 0)
-            }
-            names.addView(line(HongguoAccount.nickname.ifEmpty { "红果用户" }, 24f, TEXT_COLOR, bold = true))
-            val stats = line(if (HongguoAccount.userId.isNotEmpty()) "ID ${HongguoAccount.userId}" else "", 14f, Ui.TEXT_DIM)
-            names.addView(stats)
-            head.addView(names)
-            panel.addView(head)
-            scope.launch {
-                val st = withContext(Dispatchers.IO) { runCatching { HongguoAccount.stats() }.getOrNull() } ?: return@launch
-                stats.text = listOf(
-                    st.follows?.let { "关注 $it" }, st.fans?.let { "粉丝 $it" }, st.likes?.let { "获赞 $it" },
-                    HongguoAccount.userId.takeIf { it.isNotEmpty() }?.let { "ID $it" },
-                ).filterNotNull().joinToString("  ·  ")
-            }
-            panel.addView(line(
-                "已登录红果短剧：电视上的观看进度、收藏和追剧都会同步到红果账号；" +
-                    "左边「我的」里有追剧、观看记录（手机和电视上看过的）、点赞、预约；「猜你喜欢」按你的账号推荐。",
-                15f, Ui.TEXT_DIM,
-            ).apply { setPadding(0, dp(16), 0, dp(20)) })
-            panel.addView(button("退出登录") {
-                AlertDialog.Builder(this)
-                    .setTitle("退出红果账号？")
-                    .setMessage("只清掉这台设备上的登录态，本机的「最近播放」和追剧不受影响。")
-                    .setPositiveButton("退出") { _, _ ->
-                        HongguoAccount.logout()
-                        toast("已退出红果账号")
-                        hgItems.clear()
-                        if (currentScreen == "hongguo") showHongguo()
-                    }
-                    .setNegativeButton("取消", null)
-                    .show()
-            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(52)))
-            return ScrollView(this).apply {
-                isVerticalScrollBarEnabled = false
-                addView(panel)
-            }
-        }
-
-        panel.addView(line("扫码登录红果短剧", 24f, TEXT_COLOR, bold = true))
-        val body = LinearLayout(this).apply {
-            orientation = if (phone) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
-            gravity = if (phone) Gravity.CENTER_HORIZONTAL else Gravity.CENTER_VERTICAL
-            setPadding(0, dp(12), 0, 0)
-        }
-        val qrSize = dp(if (phone) 200 else 240)
-        val qrBox = FrameLayout(this).apply {
-            background = Ui.bg(this@MainActivity, 0xFFFFFFFF.toInt(), Ui.R_CARD)
-            setPadding(dp(10), dp(10), dp(10), dp(10))
-        }
-        val qrImg = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
-        qrBox.addView(qrImg, FrameLayout.LayoutParams(qrSize, qrSize))
-        body.addView(qrBox)
-        val side = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(if (phone) 0 else 28), dp(if (phone) 14 else 0), 0, 0)
-        }
-        val state = line("正在获取二维码…", 17f, TEXT_COLOR, bold = true)
-        side.addView(state)
-        side.addView(line("1. 打开手机上的红果短剧 App\n2. 用 App 里的「扫一扫」扫左边的二维码\n3. 在手机上确认登录", 15f, Ui.TEXT_DIM))
-        side.addView(line(
-            "登录后：电视上的观看进度、收藏和追剧会同步到红果账号；也能看到手机上的追剧、观看记录、点赞、预约，「猜你喜欢」按账号推荐。凭证只存在本机。" +
-                "第一次登录的手机号要先在官方红果 App 里登录过一次。",
-            13f, Ui.TEXT_FAINT,
-        ).apply { setPadding(0, dp(10), 0, dp(14)) })
-        side.addView(button("刷新二维码") { startHongguoLogin(qrImg, state) },
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)))
-        body.addView(side, LinearLayout.LayoutParams(
-            if (phone) ViewGroup.LayoutParams.MATCH_PARENT else 0, ViewGroup.LayoutParams.WRAP_CONTENT,
-            if (phone) 0f else 1f,
-        ))
-        panel.addView(body)
-        startHongguoLogin(qrImg, state)
-        return ScrollView(this).apply {
-            isVerticalScrollBarEnabled = false
-            addView(panel)
-        }
-    }
-
-    /** 取二维码并每 2 秒问一次；离开账号页签就停 */
-    private fun startHongguoLogin(qrImg: ImageView, state: TextView) {
-        hgLoginJob?.cancel()
-        hgLoginJob = scope.launch {
-            try {
-                state.text = "正在获取二维码…"
-                state.setTextColor(TEXT_COLOR)
-                qrImg.alpha = 1f
-                val (bmp, seconds) = withContext(Dispatchers.IO) { HongguoAccount.startQr() }
-                qrImg.setImageBitmap(bmp)
-                state.text = "等待扫码…（二维码 ${if (seconds > 0) "${seconds / 60} 分钟" else "几分钟"}内有效）"
-                while (currentScreen == "hongguo" && hgTab == "account") {
-                    kotlinx.coroutines.delay(2_000L)
-                    if (currentScreen != "hongguo" || hgTab != "account") break
-                    state.text = "等待扫码…"
-                    val done = withContext(Dispatchers.IO) { HongguoAccount.pollQr() }
-                    if (done) {
-                        toast("红果登录成功" + HongguoAccount.nickname.let { if (it.isNotEmpty()) "：$it" else "" })
-                        hgTab = "my:fav"
-                        hgItems.clear()
-                        hgNext = 0
-                        hgHasMore = true
-                        hgError = ""
-                        hgSelection = 0
-                        showHongguo()
-                        return@launch
-                    }
-                }
-                withContext(Dispatchers.IO) { HongguoAccount.cancelQr() }
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                HongguoAccount.cancelQr()
-                throw e
-            } catch (e: Exception) {
-                state.text = HongguoAccount.readableFailure(e, "登录")
-                state.setTextColor(Ui.DANGER)
-                qrImg.alpha = 0.25f
-            }
-        }
-    }
-
-    private fun selectHongguoTab(id: String) {
-        if (id == hgTab) {
-            if (hgItems.isNotEmpty()) hgCards.getOrNull(0)?.requestFocus()
-            return
-        }
-        hgJob?.cancel()
-        hgTab = id
-        hgItems.clear()
-        hgNext = 0
-        hgHasMore = true
-        hgLoading = false
-        hgError = ""
-        hgSelection = 0
-        showHongguo()
-    }
-
-    private fun submitHongguoSearch(raw: String) {
-        val q = raw.trim()
-        if (q.isEmpty()) {
-            toast("先输入剧名")
-            return
-        }
-        (getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager)
-            ?.hideSoftInputFromWindow(root.windowToken, 0)
-        hgQuery = q
-        hgItems.clear()
-        hgSelection = 0
-        resetHongguoCards()
-        loadHongguo(more = false)
-    }
-
-    private fun updateHongguoStatus() {
-        val st = hgStatus ?: return
-        val label = when (hgTab) {
-            "hot" -> "最热短剧"
-            "latest" -> "最新上架"
-            "search" -> if (hgQuery.isBlank()) "搜索" else "搜索「$hgQuery」"
-            else -> Hongguo.category(hgTab)?.let { c -> if (c.group == "题材") "题材 · ${c.name}" else c.name } ?: "短剧"
-        }
-        st.text = when {
-            !hongguoReady -> "红果模块初始化失败：重新安装一次 ZYTV 试试"
-            hgTab == "search" && hgQuery.isBlank() -> "输入剧名后按「搜索」"
-            hgError.isNotEmpty() && hgItems.isEmpty() -> "加载失败：$hgError（按左栏页签重试）"
-            hgLoading && hgItems.isEmpty() -> "正在加载$label…"
-            hgItems.isEmpty() -> if (hgTab == "search") "没有搜到相关短剧" else "暂时没有内容"
-            else -> "$label  ·  已加载 ${hgItems.size} 部" + when {
-                hgLoading -> "  ·  加载中…"
-                !hgHasMore -> "  ·  到底了"
-                else -> ""
-            }
-        }
-        st.setTextColor(if (hgError.isNotEmpty() && hgItems.isEmpty()) Ui.DANGER else Ui.TEXT_FAINT)
-    }
-
-    private fun loadHongguo(more: Boolean) {
-        if (!hongguoReady) return
-        if (hgTab == "account") return
-        if (hgTab == "search" && hgQuery.isBlank()) return
-        if (more && (hgLoading || !hgHasMore || hgItems.isEmpty())) return
-        if (!more) {
-            hgJob?.cancel()
-            hgNext = 0
-            hgHasMore = true
-        }
-        val tab = hgTab
-        val query = hgQuery
-        val offset = hgNext
-        val seen = hgItems.map { it.id }
-        val token = ++hgToken
-        hgLoading = true
-        hgError = ""
-        updateHongguoStatus()
-        hgJob = scope.launch {
-            try {
-                val page = withContext(Dispatchers.IO) {
-                    if (tab == "search") {
-                        Hongguo.search(query, offset)
-                    } else {
-                        Hongguo.browse(Hongguo.category(tab) ?: Hongguo.CATEGORIES.first(), offset, seen)
-                    }
-                }
-                if (hgTab != tab || hgQuery != query) return@launch
-                if (!more) {
-                    hgItems.clear()
-                    resetHongguoCards()
-                }
-                val known = hgItems.map { it.id }.toHashSet()
-                hgItems.addAll(page.items.filter { known.add(it.id) })
-                hgNext = page.next
-                hgHasMore = page.hasMore
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                hgError = Hongguo.readableFailure(e, "加载")
-            } finally {
-                if (token == hgToken) hgLoading = false
-            }
-            if (currentScreen == "hongguo") {
-                val firstLoad = hgCards.isEmpty()
-                appendHongguoCards()
-                updateHongguoStatus()
-                // 第一页到了而焦点还停在左栏：不抢焦点，用户按右键就进海报区
-                if (firstLoad && root.findFocus() == null) hgCards.getOrNull(0)?.requestFocus()
-            }
-        }
-    }
-
-    private fun resetHongguoCards() {
-        hgRows?.removeAllViews()
-        hgCards.clear()
-    }
-
-    /** 把还没画出来的海报补到网格末尾（续页时只追加，不重建，焦点和滚动位置都不动） */
-    private fun appendHongguoCards() {
-        val rows = hgRows ?: return
-        val cols = hgColumns
-        for (i in hgCards.size until hgItems.size) {
-            val c = hgItems[i]
-            var row = if (i % cols == 0) null else rows.getChildAt(rows.childCount - 1) as? LinearLayout
-            if (row == null) {
-                row = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    clipChildren = false
-                    clipToPadding = false
-                    setPadding(0, dp(14), 0, dp(10))
-                }
-                rows.addView(row)
-            }
-            val index = i
-            val card = posterCard(
-                cover = c.cover,
-                title = c.title,
-                // 榜单：「7139万热度 · 全 24 集」；预约榜：预计上线时间
-                sub = when {
-                    c.upcoming.isNotEmpty() -> c.upcoming
-                    else -> listOf(c.heat, if (c.episodeCount > 0) "全 ${c.episodeCount} 集" else "")
-                        .filter { it.isNotEmpty() }.joinToString(" · ")
-                },
-                badge = when {
-                    c.upcoming.isNotEmpty() -> "预约"
-                    c.rank > 0 -> "No.${c.rank}"
-                    else -> ""
-                },
-                onFocus = {
-                    hgSelection = index
-                    // 焦点走到倒数两行：提前续页
-                    if (index >= hgItems.size - cols * 2) loadHongguo(more = true)
-                },
-                onClick = {
-                    hgSelection = index
-                    if (c.upcoming.isNotEmpty()) {
-                        toast("《${c.title}》还没上线：${c.upcoming}")
-                    } else {
-                        openDetail(Hongguo.toSearchItem(c), from = "hongguo")
-                    }
-                },
-            )
-            row.addView(card)
-            hgCards.add(card)
-        }
     }
 
     /* --------------------------------------------------------------- 哔哩哔哩 */
@@ -7254,7 +6700,7 @@ class MainActivity : Activity() {
                 "search" -> { if (query.isNotEmpty()) searchDraft = query; showHome() }
                 "history" -> showHistoryCards()
                 "live" -> showLive()
-                "hongguo" -> showHongguo()
+                "hongguo" -> openHongguo()
                 "bili" -> showBili()
                 "browse" -> showBrowse()
                 "sources" -> showSources()
@@ -7427,6 +6873,11 @@ class MainActivity : Activity() {
         // 夸克网盘的老条目（旧版夸克页的收藏 / 记录）：统一进新的夸克页
         if (Quark.isQuarkItem(item)) {
             openQuarkHome()
+            return
+        }
+        // 红果短剧（全局搜索、最近播放、追剧里点进来）：进红果页的详情弹窗
+        if (Hongguo.isHongguoItem(item) && item.vodId.isNotEmpty()) {
+            openHongguo(card = item)
             return
         }
         if (from != null) detailFrom = from
@@ -8038,7 +7489,6 @@ class MainActivity : Activity() {
             "history" -> showHistoryCards()
             "recommend" -> showRecommend()
             "browse" -> showBrowse()
-            "hongguo" -> showHongguo()
             "bili" -> showBili()
             else -> if (lastResults.isNotEmpty()) showResults() else showRecommend()
         }
@@ -9162,7 +8612,7 @@ class MainActivity : Activity() {
                 "tv" -> bar.addView(navTab("剧集", mediaType == "tv") { switchCategory("tv") })
                 "anime" -> bar.addView(navTab("动漫", mediaType == "anime") { switchCategory("anime") })
                 "show" -> bar.addView(navTab("综艺", mediaType == "show") { switchCategory("show") })
-                "hongguo" -> bar.addView(navTab("红果短剧", false) { showHongguo() })
+                "hongguo" -> bar.addView(navTab("红果短剧", false) { openHongguo() })
                 "quark" -> bar.addView(navTab("夸克网盘", false) { openQuarkHome() })
                 "bili" -> bar.addView(navTab("哔哩哔哩", false) { blFromSetup = false; showBili() })
                 "search" -> bar.addView(navTab("搜索", false) { showHome() })

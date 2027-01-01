@@ -108,6 +108,10 @@ object Hongguo {
         val heat: String = "",
         /** 预约榜：还没上线，这里是预计上线时间文案（非空 = 不能播） */
         val upcoming: String = "",
+        /** 评分，已经格式化成「8.4」；没有为空 */
+        val score: String = "",
+        /** 题材分类：「逆袭 / 年代 / 重生」（相关推荐按它找同题材的热门） */
+        val category: String = "",
     )
 
     data class Page(val items: List<Card>, val hasMore: Boolean, val next: Int)
@@ -255,6 +259,87 @@ object Hongguo {
         }
         val page = Client.browsePage(cat.genre, opts, seenTail(seen), start)
         return page(page.items, page.hasMore, page.nextSkip, start, seen)
+    }
+
+    /* ------------------------------------------------------------ 红果页（左侧导航版）用的列表 */
+
+    /** 找剧 / 新剧的体裁：全部 / 漫剧 / AI 短剧 */
+    val GENRE_OPTIONS = listOf("short_play" to "全部", "comic_series" to "漫剧", "ai_series" to "AI 剧")
+    val SORT_OPTIONS = listOf("hot_score" to "最高热度", "hot_collect" to "最多收藏", "online_time" to "最新上线")
+    val STATUS_OPTIONS = listOf("" to "全部", "已完结" to "已完结", "连载中" to "连载中")
+    val GENDER_OPTIONS = listOf("" to "全部", "男频" to "男频", "女频" to "女频")
+    val WINDOW_OPTIONS = listOf("today" to "今天", "days_7" to "7 天内", "days_14" to "14 天内", "days_30" to "30 天内")
+
+    /** 题材名（找剧的筛选用） */
+    fun themes(): List<String> = THEME_NAMES
+
+    /**
+     * 找剧 / 新剧：按条件浏览。[theme] 为空 = 不限题材；[days] = days_7 / days_14 / days_30 / days_90。
+     */
+    fun find(
+        genre: String = "short_play",
+        sort: String = "hot_score",
+        theme: String = "",
+        status: String = "",
+        gender: String = "",
+        days: String = "",
+        offset: Int,
+        seen: List<String>,
+    ): Page {
+        val start = offset.coerceAtLeast(0)
+        val opts = LinkedHashMap<String, String>()
+        opts["sort"] = sort
+        opts["limit"] = PAGE_SIZE.toString()
+        if (status.isNotEmpty()) opts["status"] = status
+        if (gender.isNotEmpty()) opts["gender"] = gender
+        if (days.isNotEmpty()) opts["days"] = days
+        if (theme.isNotEmpty()) {
+            val (slot, value) = themeSlot(theme)
+            opts[slot] = value
+        }
+        val page = Client.browsePage(genre, opts, seenTail(seen), start)
+        return page(page.items, page.hasMore, page.nextSkip, start, seen)
+    }
+
+    /** 新剧推荐：不分频道时用「最新」接口，分男频 / 女频时按上线时间浏览近 30 天 */
+    fun newReleases(gender: String, offset: Int, seen: List<String>): Page =
+        if (gender.isEmpty()) latest(offset, seen)
+        else find(sort = "online_time", gender = gender, days = "days_30", offset = offset, seen = seen)
+
+    /** 上新：今天 / 近 7 / 14 / 30 天上线的剧（接口没有具体上线日期，只能按时间窗口） */
+    fun recent(window: String, gender: String, offset: Int, seen: List<String>): Page {
+        if (window == "today" && gender.isEmpty()) {
+            val start = offset.coerceAtLeast(0)
+            val page = Client.latestPage("short_play", true, PAGE_SIZE, start == 0, seenTail(seen), start)
+            return page(page.items, page.hasMore, page.nextSkip, start, seen)
+        }
+        return find(sort = "online_time", gender = gender, days = if (window == "today") "days_7" else window, offset = offset, seen = seen)
+    }
+
+    /** 搜索联想词（官网接口）；失败返回空 */
+    fun suggestions(query: String): List<String> =
+        if (query.isBlank()) emptyList() else runCatching { websiteClient.suggestions(query) }.getOrDefault(emptyList()).take(8)
+
+    /**
+     * 详情弹窗的「相关推荐」：官方「相关作品」（同 IP、不是当前这部的季）+ 同题材的热门，去重后最多 24 部。
+     * 上游没有「看了这部的人还看了」那种推荐接口，这是能拿到的最接近的。
+     */
+    fun related(card: Card): List<Card> {
+        val out = LinkedHashMap<String, Card>()
+        runCatching {
+            relatedClient.related(card.id)
+                .filter { !it.upcoming && it.episodeCount > 0 && it.seasonNumber == 0 && it.series.id != card.id }
+                .forEach { w ->
+                    out.putIfAbsent(w.series.id, Card(w.series.id, w.series.title, cleanUrl(w.series.cover), w.episodeCount, w.series.description))
+                }
+        }
+        val theme = card.category.split('/', '、', ' ').map { it.trim() }.firstOrNull { it in THEME_NAMES }
+        val more = runCatching {
+            if (theme != null) find(theme = theme, offset = 0, seen = emptyList()).items else hot(0, emptyList()).items
+        }.getOrDefault(emptyList())
+        val base = baseTitle(card.title)
+        more.filter { it.id != card.id && baseTitle(it.title) != base }.forEach { out.putIfAbsent(it.id, it) }
+        return out.values.take(24)
     }
 
     /* ------------------------------------------------------------ 榜单 / 猜你喜欢 */
@@ -611,8 +696,21 @@ object Hongguo {
             cover = cleanUrl(Json.optStr(row["cover"], "")),
             episodeCount = Json.optInt(row["episode_cnt"], 0),
             summary = Json.optStr(row["abstract"], ""),
+            score = normScore(row["score"]),
+            category = Json.optStr(row["category"], ""),
         )
     }.distinctBy { it.id }
+
+    /** 评分统一成「8.4」：接口有时给 8.4，有时给 84 */
+    private fun normScore(v: Any?): String {
+        val d = when (v) {
+            is Number -> v.toDouble()
+            is String -> v.trim().toDoubleOrNull() ?: return ""
+            else -> return ""
+        }
+        val x = if (d > 10 && d <= 100) d / 10 else d
+        return if (x <= 0 || x > 10) "" else "%.1f".format(x)
+    }
 
     private fun page(rows: List<*>, hasMore: Boolean, next: Int, offset: Int, seen: List<String>): Page {
         val seenSet = seenTail(seen).toHashSet()
