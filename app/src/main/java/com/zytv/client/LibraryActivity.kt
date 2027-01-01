@@ -81,6 +81,13 @@ class LibraryActivity : Activity() {
 
     /* 首页 / 详情的大背景 */
     private var hero: ImageView? = null
+    /** 首页大图压在海报墙上：边缘烤成透明渐隐，不再盖黑色渐变 */
+    private var heroFade = false
+
+    /** 底色：所有海报拼成的倾斜海报墙（模糊 + 压暗），详情页不显示 */
+    private var wallLayer: FrameLayout? = null
+    private var wallImage: ImageView? = null
+    private var wallKey = ""
     private var heroLogo: ImageView? = null
     private var heroTitle: TextView? = null
     private var heroMeta: TextView? = null
@@ -114,6 +121,7 @@ class LibraryActivity : Activity() {
         }
         root = FrameLayout(this).apply { setBackgroundColor(Ui.BG) }
         setContentView(root)
+        buildWallLayer()
         @Suppress("DEPRECATION")
         window.decorView.systemUiVisibility = (
             View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
@@ -162,6 +170,50 @@ class LibraryActivity : Activity() {
             val mine = MediaLibrary.foldersOf("")
             if (mine.isNotEmpty() && System.currentTimeMillis() - MediaLibrary.lastMediaScanAt > 6 * 60 * 60_000L) {
                 MediaLibrary.scan(mine.map { it.id }, api = api)
+            }
+        }
+        refreshWall()
+    }
+
+    /* ================================================================ 海报墙底色 */
+
+    private fun buildWallLayer() {
+        val layer = FrameLayout(this).apply {
+            isFocusable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        }
+        val iv = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
+        layer.addView(iv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        // 压暗 62%（demo 里定的值）
+        layer.addView(View(this).apply { setBackgroundColor(0x9E0A0A0D.toInt()) },
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        // 底部再渐暗一些：下面两排卡片的字更清楚
+        layer.addView(View(this).apply {
+            background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(0x000A0A0D, 0xBF0A0A0D.toInt()))
+        }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (screenH * 0.44f).toInt(), Gravity.BOTTOM))
+        root.addView(layer, 0, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        wallLayer = layer
+        wallImage = iv
+    }
+
+    /** 海报有增减就重新拼（有缓存时几乎是瞬间的） */
+    private fun refreshWall() {
+        val iv = wallImage ?: return
+        val posters = lib().sortedByDescending { it.addedAt }.map { it.poster }.filter { it.isNotEmpty() }.distinct().take(160)
+        if (posters.isEmpty()) {
+            wallKey = ""
+            iv.setImageDrawable(null)
+            return
+        }
+        val key = PosterWall.keyOf(if (isQuark) "quark" else "lib", posters)
+        if (key == wallKey && iv.drawable != null) return
+        wallKey = PosterWall.load(this, if (isQuark) "quark" else "lib", posters) { k, bmp ->
+            if (isFinishing || isDestroyed || k != wallKey || bmp == null) return@load
+            val first = iv.drawable == null
+            iv.setImageBitmap(bmp)
+            if (first) {
+                iv.alpha = 0f
+                iv.animate().alpha(1f).setDuration(600).start()
             }
         }
     }
@@ -252,6 +304,7 @@ class LibraryActivity : Activity() {
             v.visibility = if (s.isEmpty()) View.GONE else View.VISIBLE
         }
         // 空库正在扫：扫出东西就重画首页；扫完也重画一次
+        if (!MediaLibrary.scanning) refreshWall()
         if (screen == "home" && (emptyShown && lib().isNotEmpty() || !MediaLibrary.scanning)) {
             if (!MediaLibrary.scanning || emptyShown) {
                 emptyShown = false
@@ -287,6 +340,7 @@ class LibraryActivity : Activity() {
         screen = name
         handler.removeCallbacks(heroTask)
         hero = null
+        heroFade = false
         heroLogo = null
         heroTitle = null
         heroMeta = null
@@ -296,7 +350,11 @@ class LibraryActivity : Activity() {
         kb?.dismissSilently()
         kb = null
         promptLayer = null
-        root.removeAllViews()
+        // 海报墙那一层留着，只换页面
+        for (i in root.childCount - 1 downTo 0) {
+            if (root.getChildAt(i) !== wallLayer) root.removeViewAt(i)
+        }
+        wallLayer?.visibility = if (name == "detail") View.GONE else View.VISIBLE
         root.addView(v, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
     }
 
@@ -520,6 +578,12 @@ class LibraryActivity : Activity() {
         }
         page.addView(iv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, h, Gravity.TOP or Gravity.END))
         hero = iv
+        // 首页（不是整屏的详情大图）压在海报墙上：不盖黑色渐变，改成大图自己的边缘渐隐
+        if (wallLayer != null && heightFraction < 0.99f) {
+            heroFade = true
+            iv.scaleType = ImageView.ScaleType.FIT_XY
+            return
+        }
         page.addView(View(this).apply {
             background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, intArrayOf(
                 Ui.BG, (if (strong) 0xE6 else 0xCC) shl 24 or (Ui.BG and 0xFFFFFF), 0x00000000,
@@ -553,7 +617,10 @@ class LibraryActivity : Activity() {
             if (b == null) {
                 iv.animate().alpha(0f).setDuration(200).start()
             } else {
-                iv.setImageBitmap(b)
+                val shown = if (heroFade) {
+                    runCatching { PosterWall.fadeEdges(b, iv.width.takeIf { it > 0 } ?: screenW, iv.layoutParams.height.takeIf { it > 0 } ?: iv.height) }.getOrDefault(b)
+                } else b
+                iv.setImageBitmap(shown)
                 iv.alpha = 0f
                 iv.animate().alpha(1f).setDuration(350).start()
             }
