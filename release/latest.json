@@ -1,0 +1,7 @@
+{
+  "tag": "v2.2.0",
+  "notes": "- fix: 红果找剧输入框打开联想词\n- feat: 红果短剧重构为独立页面（左侧导航：推荐/找剧/排行榜/新剧/历史/收藏/点赞/追更/预约/我的；排行榜按类型筛、带名次；新剧上新窗口；找剧搜索联想 + 筛选；详情弹窗含选集/系列剧/相关推荐；追剧收藏同步账号），删除 MainActivity 旧红果页\n- feat: 媒体库 / 夸克页底色改为倾斜海报墙（全部海报拼图 + 模糊 + 压暗，缓存复用）；首页大图改为边缘透明渐隐\n- feat: 刮削设置新增「测试 TMDB 连接」（接口 / 密钥 / 图片地址 + 耗时，失败时给出原因和建议）；MCP 新增 test_tmdb\n- tools: tv-crash.sh 也从应用私有目录读闪退报告，并抓 logcat 里 ZYTV 的 FATAL / ANR\n- feat: 遥控器语音键——全屏语音输入（不暂停播放、听写时压低音量），本地规则理解指令并调用 MCP 工具执行；附解析器单元测试\n- fix: 扫夸克分享二维码改为交给新夸克页转存（删旧夸克页时漏掉的 addQuarkShare 调用）\n- tools: voice-check.sh 检查电视语音识别服务和遥控器语音键\n- feat: MCP 服务（AI 助手查询 / 控制电视）：38 个工具覆盖状态、在线搜索与播放、媒体库、历史收藏直播、播放控制、遥控、设置片源与更新；设置页新增「AI 助手」\n- refactor: 删除旧夸克页与 QuarkLibrary（夸克统一走媒体库 Infuse 皮）；更新流程、刮削设置拆出 MainActivity；清理废弃 API 警告\n- feat: 播放器 ↓ 键 Infuse 式信息面板（信息 / 字幕 / 音频 / 章节）、原盘章节跳转；原盘 PGS 图形字幕；蓝光 ISO 镜像（网络上按需读 UDF，不下载整个镜像）\n- feat: 媒体库输入改用电视遥控器键盘；共享 / 文件夹 / 刮削设置 / 收藏与手动匹配跟随手机 ⇄ 电视同步，NAS 密码用安卓 Keystore 加密存储；局域网发现（mDNS）和 SMB 共享列表；OpenSubtitles 在线字幕（按 TMDB id 搜、下载后记住）；原盘也能挂外挂字幕\n- feat: 媒体库 / 夸克页加搜索；FFmpeg 音频软解（DTS / TrueHD 等）；更新检查 GitHub 不通时读 jsDelivr 上的 release/latest.json；增量扫描（文件没变不重读 nfo）+ 媒体库 6 小时自动重扫；文件名与蓝光播放列表解析的单元测试；release.sh 发布前检查当前提交是否在电视上装过",
+  "url": "https://github.com/irobbin1024/ZYTV/releases/tag/v2.2.0",
+  "apk": "https://github.com/irobbin1024/ZYTV/releases/download/v2.2.0/ZYTV-2.2.0.apk",
+  "size": 20451169
+}
