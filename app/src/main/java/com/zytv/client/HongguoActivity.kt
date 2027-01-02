@@ -63,6 +63,8 @@ class HongguoActivity : Activity() {
     private lateinit var prefs: Prefs
     private lateinit var root: FrameLayout
     private lateinit var content: LinearLayout
+    /** 页面主体（左侧导航 + 右侧内容）；弹窗打开时屏蔽它的焦点 */
+    private var pageFrame: ViewGroup? = null
     private val navViews = LinkedHashMap<String, TextView>()
     private val scope = MainScope()
     private val isPhone by lazy { Ui.isPhoneMode(this) }
@@ -142,7 +144,7 @@ class HongguoActivity : Activity() {
         super.onResume()
         // 从播放页回来：选集里「看到第几集」、历史列表要更新
         if (modal != null) refreshModalEpisodes()
-        if (page == "hist" && !HongguoAccount.loggedIn) reload()
+        if (page == "hist" && !HongguoAccount.loggedIn) reload(forceRefresh = true)
         updateFollowBadge()
     }
 
@@ -165,6 +167,8 @@ class HongguoActivity : Activity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // 键盘：空格 = 确认（转发成回车，和 OK / 回车一致；输入框里不转发）
+        KeyNav.remapSpace(event, this)?.let { return dispatchKeyEvent(it) }
         if (Voice.handleKey(this, event)) return true
         if (TvPrompt.handleKey(this, event)) return true
         if (kb?.handleKey(event) == true) return true
@@ -188,6 +192,20 @@ class HongguoActivity : Activity() {
             p = p.parent as? View
         }
         return false
+    }
+
+    /**
+     * 详情弹窗 / 输入弹窗打开时，把它下面的页面焦点屏蔽掉：
+     * 方向键只能在弹窗范围内移动，不会跑到背后的侧栏或列表上。
+     */
+    private fun updateFocusTrap() {
+        val frame = pageFrame ?: return
+        val blocked = modal != null || promptLayer != null
+        frame.descendantFocusability = if (blocked) {
+            ViewGroup.FOCUS_BLOCK_DESCENDANTS
+        } else {
+            ViewGroup.FOCUS_BEFORE_DESCENDANTS
+        }
     }
 
     /* ================================================================ 小工具 */
@@ -254,7 +272,7 @@ class HongguoActivity : Activity() {
             setTextColor(normalText)
             if (selected || primary) setTypeface(Typeface.DEFAULT, Typeface.BOLD)
             isFocusable = true
-            isFocusableInTouchMode = !isPhone
+            isFocusableInTouchMode = false
             isClickable = true
             setOnClickListener { onClick() }
             setOnFocusChangeListener { v, has ->
@@ -274,6 +292,9 @@ class HongguoActivity : Activity() {
 
     private fun hScroll(v: View): HorizontalScrollView = HorizontalScrollView(this).apply {
         isHorizontalScrollBarEnabled = false
+        // 容器自己不抢焦点，否则焦点会停在滚动容器上而不是里面的卡片 / 按钮
+        isFocusable = false
+        isFocusableInTouchMode = false
         clipChildren = false
         clipToPadding = false
         addView(v)
@@ -286,6 +307,8 @@ class HongguoActivity : Activity() {
             orientation = if (isPhone) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
         }
         root.addView(frame, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        pageFrame = frame
+        updateFocusTrap()
 
         val side = LinearLayout(this).apply {
             orientation = if (isPhone) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
@@ -322,6 +345,10 @@ class HongguoActivity : Activity() {
             frame.addView(ScrollView(this).apply {
                 isVerticalScrollBarEnabled = false
                 isFillViewport = true
+                // 滚动容器自己不拿焦点，否则方向键会停在容器上、里面的导航项动不了
+                isFocusable = false
+                isFocusableInTouchMode = false
+                descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
                 tag = "hg_sidebar"
                 addView(side)
             }, LinearLayout.LayoutParams(dp(176), ViewGroup.LayoutParams.MATCH_PARENT))
@@ -384,12 +411,23 @@ class HongguoActivity : Activity() {
 
         if (!ready) {
             content.addView(text("红果模块初始化失败：重新安装一次 ZYTV 试试", 16f, Ui.DANGER).apply { setPadding(0, dp(40), 0, 0) })
+            ensurePageFocus()
             return
         }
         when (id) {
             "rank" -> buildRank()
             "me" -> buildMe()
             else -> buildGridPage(id)
+        }
+        ensurePageFocus()
+    }
+
+    /** 页面重建后保证焦点落在当前导航项上（内容被重建把焦点弄丢时也能用方向键继续操作） */
+    private fun ensurePageFocus() {
+        root.post {
+            if (isFinishing || isDestroyed || modal != null || promptLayer != null) return@post
+            val f = root.findFocus()
+            if (f == null || isInSidebar(f)) navViews[page]?.requestFocus()
         }
     }
 
@@ -447,6 +485,9 @@ class HongguoActivity : Activity() {
         val box = vCol().apply { setPadding(dp(6), dp(6), dp(6), dp(48)) }
         val sc = ScrollView(this).apply {
             isVerticalScrollBarEnabled = false
+            isFocusable = false
+            isFocusableInTouchMode = false
+            descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
             clipChildren = false
             clipToPadding = false
             addView(box)
@@ -553,6 +594,7 @@ class HongguoActivity : Activity() {
         layer.addView(box, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         root.addView(layer, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         promptLayer = layer
+        updateFocusTrap()
         val k = TvKeyboard(
             this,
             layer,
@@ -588,6 +630,7 @@ class HongguoActivity : Activity() {
         kb = null
         promptLayer?.let { root.removeView(it) }
         promptLayer = null
+        updateFocusTrap()
         promptReturn?.takeIf { it.isAttachedToWindow }?.requestFocus()
         promptReturn = null
     }
@@ -621,6 +664,9 @@ class HongguoActivity : Activity() {
         val box = vCol().apply { setPadding(dp(4), 0, dp(4), dp(48)) }
         val sc = ScrollView(this).apply {
             isVerticalScrollBarEnabled = false
+            isFocusable = false
+            isFocusableInTouchMode = false
+            descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
             clipChildren = false
             clipToPadding = false
             addView(box)
@@ -663,10 +709,16 @@ class HongguoActivity : Activity() {
         if (c.summary.isNotEmpty()) info.addView(text(c.summary, 13f, Ui.TEXT_DIM, lines = 2).apply { setPadding(0, dp(6), 0, 0); setLineSpacing(0f, 1.2f) })
         row.addView(info, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         val btns = vCol().apply { gravity = Gravity.CENTER_HORIZONTAL; setPadding(dp(12), 0, 0, 0) }
-        val play = tab(if (c.upcoming.isEmpty()) "▶ 播放" else "未上线", primary = c.upcoming.isEmpty(), radius = 8) {
+        // 按钮文字要完整显示：给 WRAP_CONTENT（竖排 LinearLayout 默认给 MATCH_PARENT，会把文字挤掉）
+        val play = tab(if (c.upcoming.isEmpty()) "播放" else "未上线", primary = c.upcoming.isEmpty(), radius = 8) {
             if (c.upcoming.isNotEmpty()) toast("《${c.title}》还没上线：${c.upcoming}") else quickPlay(c)
+        }.apply {
+            minWidth = dp(88)
+            includeFontPadding = false
+            setPadding(dp(18), dp(9), dp(18), dp(9))
         }
-        btns.addView(play)
+        btns.addView(play, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         btns.addView(tab("详情", radius = 8) { openDetail(c) }, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) })
         play.setOnFocusChangeListener { v, has ->
@@ -769,8 +821,13 @@ class HongguoActivity : Activity() {
         set.addView(text("更多播放设置在 ZYTV「设置 → 播放」里", 12f, Ui.TEXT_FAINT).apply { setPadding(0, dp(10), 0, 0) })
         body.addView(set, if (isPhone) LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(12) }
         else LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(16) })
-        content.addView(ScrollView(this).apply { isVerticalScrollBarEnabled = false; addView(body) },
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        content.addView(ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            isFocusable = false
+            isFocusableInTouchMode = false
+            descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+            addView(body)
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
     }
 
     /** 取二维码并每 2 秒问一次；离开「我的」就停 */
@@ -808,9 +865,17 @@ class HongguoActivity : Activity() {
 
     /** 登录状态变了：导航（「我的 · 已登录」）和列表都要重建 */
     private fun rebuildFrame() {
+        modalJob?.cancel()
+        modalSeasonsJob?.cancel()
         root.removeAllViews()
+        pageFrame = null
         modal = null
+        mCard = null
+        mBody = null
+        mSeasonHost = null
         listKey = ""
+        // 换了账号：上一份账号的列表缓存（追剧 / 历史 / 点赞…）不能留着
+        HongguoCache.clearLists()
         buildFrame()
         showPage(page)
         navViews[page]?.requestFocus()
@@ -882,9 +947,11 @@ class HongguoActivity : Activity() {
             val counts = withContext(Dispatchers.IO) { runCatching { Hongguo.episodeCounts(ids) }.getOrNull() } ?: return@launch
             val fresh = prefs.applyFollowCounts(counts.mapKeys { "${Hongguo.SOURCE_URL}#${it.key}" })
             updateFollowBadge()
-            if (page == "follow" && fresh > 0) reload()
+            if (page == "follow" && fresh > 0) reload(forceRefresh = true)
         }
     }
+
+    private var listAt = 0L
 
     private fun reloadIfNeeded() {
         val key = currentKey()
@@ -892,42 +959,82 @@ class HongguoActivity : Activity() {
             renderAppend()
             updateStatus()
             restoreFocus()
+            if (!HongguoCache.isFresh(listAt, HongguoCache.LIST_TTL)) {
+                // 内存里是旧数据：先显示，后台刷新第一页
+                loadList(more = false, replace = true)
+            }
         } else {
             reload()
         }
     }
 
-    private fun reload() {
+    private fun reload(forceRefresh: Boolean = false) {
         listJob?.cancel()
+        val key = currentKey()
+        listKey = key
         items.clear()
         next = 0
         hasMore = true
         loading = false
         error = ""
-        listKey = currentKey()
+        listAt = 0L
         listBox?.removeAllViews()
         listViews.clear()
-        loadList(more = false)
+        val cached = runCatching { HongguoCache.list(key) }.getOrNull()
+        if (cached != null) {
+            // 有缓存就先把列表铺出来（再次进入 / 切回页签立刻有内容）
+            items.addAll(cached.items)
+            next = cached.next
+            hasMore = cached.hasMore
+            listAt = cached.at
+            renderAppend()
+            updateStatus()
+            focusFirstIfNeeded()
+            if (!forceRefresh && HongguoCache.isFresh(cached.at, HongguoCache.LIST_TTL)) return
+            // 过期 / 强制刷新：先显示旧数据，再在后台刷新第一页
+            loadList(more = false, replace = true)
+        } else {
+            updateStatus()
+            loadList(more = false)
+        }
     }
 
-    private fun loadList(more: Boolean) {
+    private fun focusFirstIfNeeded() {
+        if (!firstFocusDone && items.isNotEmpty() && (currentFocus == null || modal == null && !isInSidebar(currentFocus ?: root))) {
+            firstFocusDone = true
+            focusItem(0)
+        }
+    }
+
+    private fun loadList(more: Boolean, replace: Boolean = false) {
         if (!ready || listBox == null) return
         if (more && (loading || !hasMore || items.isEmpty())) return
+        if (!more && !replace && loading) return
         val key = listKey
-        val offset = next
-        val seen = items.map { it.id }
+        val offset = if (replace) 0 else next
+        val seen = if (replace) emptyList() else items.map { it.id }
         val t = ++token
         loading = true
         error = ""
         updateStatus()
         listJob = scope.launch {
+            var prevFocused = -1
             try {
                 val p = withContext(Dispatchers.IO) { fetch(key, offset, seen) }
                 if (key != listKey) return@launch
+                if (replace) {
+                    prevFocused = listViews.indexOfFirst { it == currentFocus || (it is ViewGroup && it.findFocus() != null) }
+                    items.clear()
+                    listBox?.removeAllViews()
+                    listViews.clear()
+                    next = 0
+                }
                 val known = items.map { it.id }.toHashSet()
                 items.addAll(p.items.filter { known.add(it.id) })
                 next = p.next
                 hasMore = p.hasMore
+                listAt = System.currentTimeMillis()
+                runCatching { HongguoCache.saveList(key, items, next, hasMore) }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -939,10 +1046,11 @@ class HongguoActivity : Activity() {
             if (key != listKey) return@launch
             renderAppend()
             updateStatus()
-            if (!firstFocusDone && items.isNotEmpty() && (currentFocus == null || modal == null && !isInSidebar(currentFocus ?: root))) {
-                firstFocusDone = true
-                focusItem(0)
+            if (prevFocused >= 0) {
+                // 刷新后原来的焦点丢了：还给原来那张卡
+                focusItem(prevFocused)
             }
+            focusFirstIfNeeded()
         }
     }
 
@@ -1002,8 +1110,13 @@ class HongguoActivity : Activity() {
 
     private fun focusItem(index: Int) {
         val v = listViews.getOrNull(index.coerceIn(0, (listViews.size - 1).coerceAtLeast(0))) ?: return
-        val target = (v.tag as? View) ?: v.findFocus() ?: focusableIn(v)
-        target?.requestFocus()
+        val target = (v.tag as? View) ?: v.findFocus() ?: focusableIn(v) ?: return
+        // 缓存直接出列表时可能还在 onCreate 里、视图尚未挂到窗口上：延后到挂载后再聚焦
+        if (target.isAttachedToWindow) {
+            target.requestFocus()
+        } else {
+            root.post { if (target.isAttachedToWindow) target.requestFocus() }
+        }
     }
 
     private fun focusableIn(v: View): View? {
@@ -1086,7 +1199,7 @@ class HongguoActivity : Activity() {
     /** 聚焦放大 + 白色描边（和媒体库的海报一致） */
     private fun focusCard(v: View, onFocus: () -> Unit) {
         v.isFocusable = true
-        v.isFocusableInTouchMode = !isPhone
+        v.isFocusableInTouchMode = false
         v.isClickable = true
         val ring = GradientDrawable().apply {
             cornerRadius = dp(10).toFloat()
@@ -1151,14 +1264,17 @@ class HongguoActivity : Activity() {
     private var mSeasons: List<Hongguo.Season>? = null
     private var mRelated: List<Hongguo.Card>? = null
     private var mBody: LinearLayout? = null
+    private var mSeasonHost: LinearLayout? = null
     private var mPlayBtn: TextView? = null
     private var mMeta: TextView? = null
     private var mDesc: TextView? = null
     private var mTitle: TextView? = null
     private var mCover: ImageView? = null
+    private var modalSeasonsJob: Job? = null
 
     private fun openDetail(c: Hongguo.Card, from: View? = currentFocus) {
         modalJob?.cancel()
+        modalSeasonsJob?.cancel()
         if (modal == null) modalReturn = from
         modal?.let { root.removeView(it) }
         mCard = c
@@ -1166,12 +1282,27 @@ class HongguoActivity : Activity() {
         mTab = "eps"
         mSeasons = null
         mRelated = null
+        mSeasonHost = null
 
         val layer = FrameLayout(this).apply {
-            setBackgroundColor(0xB3000000.toInt())
+            setBackgroundColor(Ui.BG)
             isClickable = true
             setOnClickListener { closeModal() }
         }
+        // 整屏背景：封面的模糊大图 + 压暗层（和主界面详情页同一套观感）
+        val backdrop = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            alpha = 0f
+        }
+        layer.addView(backdrop, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        layer.addView(View(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(0xB30A0A0D.toInt(), 0xCC0A0A0D.toInt(), 0xF20A0A0D.toInt()),
+            )
+        }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        setModalBackdrop(backdrop, c.cover)
+
         val dm = resources.displayMetrics
         val panelW = (dm.widthPixels - dp(if (isPhone) 16 else 96)).coerceAtMost(dp(840))
         val panelH = dm.heightPixels - dp(if (isPhone) 24 else 48)
@@ -1220,11 +1351,17 @@ class HongguoActivity : Activity() {
         val tabs = hRow().apply { setPadding(0, dp(12), 0, dp(6)) }
         panel.addView(tabs)
         panel.addView(View(this).apply { setBackgroundColor(Ui.STROKE) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1))
-        val body = vCol().apply { setPadding(dp(4), dp(10), dp(4), dp(16)) }
+        // 列表区要有实色底并裁掉越界内容：滚动时不会盖住上面的标题，卡片空隙也不会透出背后的内容
+        val body = vCol().apply {
+            setPadding(dp(10), dp(10), dp(10), dp(16))
+            setBackgroundColor(Ui.SURFACE)
+        }
         panel.addView(ScrollView(this).apply {
             isVerticalScrollBarEnabled = false
-            clipChildren = false
-            clipToPadding = false
+            isFocusable = false
+            isFocusableInTouchMode = false
+            descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+            setBackgroundColor(Ui.SURFACE)
             addView(body)
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
@@ -1234,21 +1371,27 @@ class HongguoActivity : Activity() {
         mDesc = desc
         mTitle = title
         mCover = cover
-        fun renderTabs() {
+        fun renderTabs(): TextView? {
             tabs.removeAllViews()
-            listOf("eps" to "选集", "series" to "系列剧", "related" to "相关推荐").forEach { (id, label) ->
-                tabs.addView(tab(label, selected = id == mTab, radius = 8) {
+            var active: TextView? = null
+            listOf("eps" to "选集", "related" to "相关推荐").forEach { (id, label) ->
+                val t = tab(label, selected = id == mTab, radius = 8) {
                     mTab = id
-                    renderTabs()
+                    renderTabs()?.requestFocus()
                     renderModalBody()
-                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(6) })
+                }
+                if (id == mTab) active = t
+                tabs.addView(t, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(6) })
             }
+            return active
         }
         renderTabs()
         root.addView(layer, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         modal = layer
+        updateFocusTrap()
         playBtn.requestFocus()
         renderModalBody()
+        loadModalSeasons(c)
 
         modalJob = scope.launch {
             val r = withContext(Dispatchers.IO) { runCatching { Hongguo.detail(Hongguo.toSearchItem(c)) } }
@@ -1258,7 +1401,10 @@ class HongguoActivity : Activity() {
                 title.text = d.info.title.ifEmpty { c.title }
                 meta.text = metaLine(c, d)
                 if (d.info.desc.isNotEmpty()) desc.text = d.info.desc
-                if (c.cover.isEmpty()) loadImage(cover, d.info.cover, dp(90), dp(126))
+                if (c.cover.isEmpty()) {
+                    loadImage(cover, d.info.cover, dp(90), dp(126))
+                    setModalBackdrop(backdrop, d.info.cover)
+                }
                 // 看过详情 = 看到了最新集数：追更的「更新 N 集」清掉
                 prefs.ackFollow(Hongguo.SOURCE_URL, c.id, d.episodes.size, d.info.cover)
                 updateFollowBadge()
@@ -1267,10 +1413,105 @@ class HongguoActivity : Activity() {
             }.onFailure { e ->
                 if (mTab == "eps") {
                     body.removeAllViews()
+                    mSeasonHost = null
                     body.addView(text(Hongguo.readableFailure(e, "获取选集"), 14f, Ui.DANGER))
                 }
             }
         }
+    }
+
+    /** 详情弹窗的模糊封面背景：缩成小图盒式模糊后放大铺满 */
+    private fun setModalBackdrop(img: ImageView, url: String) {
+        if (url.isEmpty()) return
+        img.tag = url
+        LibImages.load(url, dp(48), dp(72)) { bmp ->
+            if (img.tag != url || bmp == null) return@load
+            val soft = Ui.blurBitmap(bmp)
+            img.animate().cancel()
+            img.setImageBitmap(soft)
+            img.animate().alpha(0.6f).setDuration(280).start()
+        }
+    }
+
+    /** 详情弹窗里加载分季（异步；到货后就地填进「选季」区，不重建选集网格，焦点不丢） */
+    private fun loadModalSeasons(c: Hongguo.Card) {
+        modalSeasonsJob?.cancel()
+        modalSeasonsJob = scope.launch {
+            val title = c.title.ifEmpty { mDetail?.info?.title.orEmpty() }
+            val r = withContext(Dispatchers.IO) {
+                runCatching { Hongguo.seasons(c.id, title) }.getOrDefault(emptyList())
+            }
+            if (mCard !== c) return@launch
+            mSeasons = r
+            val host = mSeasonHost
+            if (mTab == "eps" && host != null && host.parent != null) {
+                fillModalSeasons(host, c, r)
+            }
+        }
+    }
+
+    /** 选集上方的「选季」一行：每一季一张小卡（封面 + 第N季 + 集数），当前这一季标「在看」 */
+    private fun fillModalSeasons(host: LinearLayout, c: Hongguo.Card, list: List<Hongguo.Season>) {
+        host.removeAllViews()
+        if (list.size <= 1) {
+            host.visibility = View.GONE
+            return
+        }
+        host.visibility = View.VISIBLE
+        host.addView(text("选季", 14f, Ui.TEXT, bold = true).apply { setPadding(0, 0, 0, dp(6)) })
+        val row = hRow()
+        val ownCover = mDetail?.info?.cover?.takeIf { it.isNotEmpty() } ?: c.cover
+        list.forEach { s ->
+            val current = s.id == c.id
+            row.addView(seasonCard(s, current, if (current) ownCover.ifEmpty { s.cover } else s.cover) {
+                if (!current) {
+                    openDetail(Hongguo.Card(s.id, s.title, s.cover, s.episodeCount, ""))
+                }
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(10) })
+        }
+        host.addView(hScroll(row), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        host.addView(View(this).apply { setBackgroundColor(Ui.STROKE) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1).apply { topMargin = dp(10) })
+    }
+
+    /** 详情弹窗的选季小卡：小封面 + 「第 N 季」+ 集数 / 正在看 */
+    private fun seasonCard(season: Hongguo.Season, current: Boolean, cover: String, onClick: () -> Unit): LinearLayout {
+        val normalBg = if (current) 0xFF2A1E16.toInt() else Ui.SURFACE_HI
+        val card = hRow().apply {
+            isFocusable = true
+            isFocusableInTouchMode = false
+            isClickable = true
+            setPadding(dp(6), dp(6), dp(14), dp(6))
+            background = Ui.bg(this@HongguoActivity, normalBg, 10)
+            setOnClickListener { onClick() }
+        }
+        val img = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = Ui.bg(this@HongguoActivity, Ui.SURFACE, 8)
+        }
+        roundClip(img, 8)
+        loadImage(img, cover, dp(48), dp(66))
+        card.addView(img, LinearLayout.LayoutParams(dp(48), dp(66)))
+        val box = vCol().apply { setPadding(dp(10), 0, 0, 0) }
+        val label = text(season.label + if (current) " · 在看" else "", 15f, if (current) Ui.ACCENT else Ui.TEXT, bold = true, lines = 1)
+        box.addView(label)
+        val sub = when {
+            current -> "正在观看"
+            season.episodeCount > 0 -> "全 ${season.episodeCount} 集"
+            else -> ""
+        }
+        if (sub.isNotEmpty()) box.addView(text(sub, 12f, Ui.TEXT_DIM, lines = 1).apply { setPadding(0, dp(4), 0, 0) })
+        card.addView(box)
+        card.setOnFocusChangeListener { v, has ->
+            v.background = Ui.bg(this@HongguoActivity, if (has) Color.WHITE else normalBg, 10)
+            (v as ViewGroup).getChildAt(1)?.let { child ->
+                ((child as? ViewGroup)?.getChildAt(0) as? TextView)?.setTextColor(
+                    if (has) Ui.BG else if (current) Ui.ACCENT else Ui.TEXT,
+                )
+            }
+            v.animate().scaleX(if (has) 1.04f else 1f).scaleY(if (has) 1.04f else 1f).setDuration(120).start()
+            v.translationZ = if (has) dp(6).toFloat() else 0f
+        }
+        return card
     }
 
     private fun metaLine(c: Hongguo.Card, d: Detail?): String = listOfNotNull(
@@ -1302,12 +1543,21 @@ class HongguoActivity : Activity() {
         val body = mBody ?: return
         val c = mCard ?: return
         body.removeAllViews()
+        mSeasonHost = null
         when (mTab) {
             "eps" -> {
                 val d = mDetail
                 if (d == null) {
                     body.addView(text("正在加载选集…", 14f, Ui.TEXT_FAINT))
                     return
+                }
+                // 每一季放在选集上面（和主界面详情页一样）：只有一季时不显示
+                val seasonHost = vCol().apply { visibility = View.GONE }
+                mSeasonHost = seasonHost
+                body.addView(seasonHost)
+                val seasons = mSeasons
+                if (seasons != null && seasons.size > 1) {
+                    fillModalSeasons(seasonHost, c, seasons)
                 }
                 val cur = resumeIndex(d.episodes)
                 val perRow = if (isPhone) 5 else 10
@@ -1328,7 +1578,7 @@ class HongguoActivity : Activity() {
                         background = normalBg
                         setTextColor(normalFg)
                         isFocusable = true
-                        isFocusableInTouchMode = !isPhone
+                        isFocusableInTouchMode = false
                         isClickable = true
                         setOnClickListener { play(c, d, i) }
                         setOnFocusChangeListener { v, has ->
@@ -1342,30 +1592,6 @@ class HongguoActivity : Activity() {
                 val rest = (perRow - d.episodes.size % perRow) % perRow
                 repeat(rest) { row?.addView(View(this), LinearLayout.LayoutParams(0, dp(36), 1f).apply { rightMargin = dp(8) }) }
                 body.addView(text("深色 = 看完了 · 橙色 = 看到这一集", 12f, Ui.TEXT_FAINT).apply { setPadding(0, dp(4), 0, 0) })
-            }
-            "series" -> {
-                val list = mSeasons
-                if (list == null) {
-                    body.addView(text("正在找这部剧的其它季…", 14f, Ui.TEXT_FAINT))
-                    scope.launch {
-                        val r = withContext(Dispatchers.IO) { runCatching { Hongguo.seasons(c.id, c.title.ifEmpty { mDetail?.info?.title.orEmpty() }) }.getOrDefault(emptyList()) }
-                        if (mCard !== c) return@launch
-                        mSeasons = r
-                        if (mTab == "series") renderModalBody()
-                    }
-                    return
-                }
-                if (list.isEmpty()) {
-                    body.addView(text("这部剧只有一季", 14f, Ui.TEXT_FAINT))
-                    return
-                }
-                val row = hRow()
-                list.forEach { s ->
-                    val card = Hongguo.Card(s.id, s.title, s.cover, s.episodeCount, "")
-                    row.addView(miniCard(card, s.label + if (s.id == c.id) " · 当前" else "") { if (s.id != c.id) openDetail(card) },
-                        LinearLayout.LayoutParams(dp(104), ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(14) })
-                }
-                body.addView(hScroll(row))
             }
             "related" -> {
                 val list = mRelated
@@ -1399,7 +1625,7 @@ class HongguoActivity : Activity() {
         }
     }
 
-    /** 弹窗里的小海报（系列剧 / 相关推荐） */
+    /** 弹窗里的小海报（相关推荐） */
     private fun miniCard(c: Hongguo.Card, sub: String, onClick: () -> Unit): View {
         val col = vCol()
         val card = FrameLayout(this).apply { background = Ui.bg(this@HongguoActivity, Ui.SURFACE_HI, 10) }
@@ -1419,12 +1645,20 @@ class HongguoActivity : Activity() {
 
     private fun closeModal() {
         modalJob?.cancel()
+        modalSeasonsJob?.cancel()
         modal?.let { root.removeView(it) }
         modal = null
         mCard = null
         mBody = null
-        // 追剧 / 收藏可能变了：对应的列表刷新一下
-        if (page == "fav" || page == "follow") reload()
+        mSeasonHost = null
+        mSeasons = null
+        mRelated = null
+        updateFocusTrap()
+        // 追剧 / 收藏可能变了：对应的列表缓存作废并重拉
+        if (page == "fav" || page == "follow") {
+            HongguoCache.removeList(currentKey())
+            reload(forceRefresh = true)
+        }
         modalReturn?.takeIf { it.isAttachedToWindow }?.requestFocus() ?: restoreFocus()
         modalReturn = null
     }

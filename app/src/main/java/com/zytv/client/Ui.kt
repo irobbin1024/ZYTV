@@ -112,4 +112,41 @@ object Ui {
         if (v !is android.widget.EditText && v.isFocusableInTouchMode) v.isFocusableInTouchMode = false
         if (v is android.view.ViewGroup) for (i in 0 until v.childCount) stripTouchFocus(v.getChildAt(i))
     }
+
+    /**
+     * 详情页 / 弹窗的模糊背景：把封面缩到 40px 宽再做两遍盒式模糊，
+     * 交给 ImageView 放大铺满 —— 放大时的双线性插值本身就是一层模糊，
+     * 成本几乎为零，老盒子也跑得动（不依赖 API 31 的 RenderEffect）。
+     */
+    fun blurBitmap(src: android.graphics.Bitmap, width: Int = 40): android.graphics.Bitmap {
+        val w = width.coerceIn(1, 96)
+        val h = (src.height * w / src.width.toFloat()).toInt().coerceIn(1, 120)
+        val small = android.graphics.Bitmap.createScaledBitmap(src, w, h, true)
+            .copy(android.graphics.Bitmap.Config.ARGB_8888, true)
+        val px = IntArray(w * h)
+        small.getPixels(px, 0, w, 0, 0, w, h)
+        repeat(2) { boxBlur(px, w, h, 2) }
+        small.setPixels(px, 0, w, 0, 0, w, h)
+        return small
+    }
+
+    /** 半径 r 的盒式模糊（横、竖各一遍），像素量只有几千，直接在主线程做 */
+    private fun boxBlur(px: IntArray, w: Int, h: Int, r: Int) {
+        val tmp = IntArray(px.size)
+        for (pass in 0..1) {
+            val src = if (pass == 0) px else tmp
+            val dst = if (pass == 0) tmp else px
+            for (y in 0 until h) for (x in 0 until w) {
+                var a = 0; var rr = 0; var g = 0; var b = 0; var n = 0
+                for (k in -r..r) {
+                    val xx = if (pass == 0) (x + k).coerceIn(0, w - 1) else x
+                    val yy = if (pass == 0) y else (y + k).coerceIn(0, h - 1)
+                    val c = src[yy * w + xx]
+                    a += c ushr 24; rr += (c shr 16) and 0xFF; g += (c shr 8) and 0xFF; b += c and 0xFF
+                    n++
+                }
+                dst[y * w + x] = ((a / n) shl 24) or ((rr / n) shl 16) or ((g / n) shl 8) or (b / n)
+            }
+        }
+    }
 }

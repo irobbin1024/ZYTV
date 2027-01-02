@@ -128,7 +128,8 @@ class LibraryActivity : Activity() {
                 View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
                 View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
             )
-        if (isPhone) Ui.clickOnFirstTap(root)
+        // 鼠标 / 触屏点一下就生效（不用先点一下拿焦点）：手机如此，电视接上鼠标也要这样
+        Ui.clickOnFirstTap(root)
         MediaLibrary.onChanged = { onLibraryChanged() }
         CrashLog.setContext("页面", "媒体库")
 
@@ -1576,6 +1577,8 @@ class LibraryActivity : Activity() {
     private var promptReturnFocus: View? = null
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // 键盘：空格 = 确认（转发成回车，和 OK / 回车一致；输入框里不转发）
+        KeyNav.remapSpace(event, this)?.let { return dispatchKeyEvent(it) }
         if (Voice.handleKey(this, event)) return true
         if (TvPrompt.handleKey(this, event)) return true
         if (kb?.handleKey(event) == true) return true

@@ -52,6 +52,7 @@ object Hongguo {
     /** 上游核心的一次性初始化（与上游 HongguoApplication.onCreate 相同的调用），可重复调用 */
     fun init(context: Context) {
         HongguoAccount.init(context)
+        HongguoCache.init(context)
         if (initialized) return
         synchronized(this) {
             if (initialized) return
@@ -206,7 +207,21 @@ object Hongguo {
 
     private fun themeSlot(name: String): Pair<String, String> {
         val known = themeSlots ?: synchronized(this) {
-            themeSlots ?: runCatching { loadThemeSlots() }.getOrDefault(emptyMap()).also { themeSlots = it }
+            themeSlots ?: run {
+                val disk = HongguoCache.themeSlots()
+                val result = if (disk != null && HongguoCache.isFresh(disk.at, HongguoCache.THEME_TTL)) {
+                    disk.slots
+                } else {
+                    val fetched = runCatching { loadThemeSlots() }.getOrDefault(emptyMap())
+                    if (fetched.isNotEmpty()) {
+                        HongguoCache.saveThemeSlots(fetched)
+                        fetched
+                    } else {
+                        disk?.slots ?: emptyMap()
+                    }
+                }
+                result.also { themeSlots = it }
+            }
         }
         return known[name] ?: ("theme" to name)
     }
@@ -325,6 +340,17 @@ object Hongguo {
      * 上游没有「看了这部的人还看了」那种推荐接口，这是能拿到的最接近的。
      */
     fun related(card: Card): List<Card> {
+        val cached = HongguoCache.related(card.id)
+        if (cached != null && HongguoCache.isFresh(cached.at, HongguoCache.RELATED_TTL)) return cached.cards
+        val fresh = fetchRelated(card)
+        if (fresh.isNotEmpty()) {
+            HongguoCache.saveRelated(card.id, fresh)
+            return fresh
+        }
+        return cached?.cards ?: emptyList()
+    }
+
+    private fun fetchRelated(card: Card): List<Card> {
         val out = LinkedHashMap<String, Card>()
         runCatching {
             relatedClient.related(card.id)
@@ -430,8 +456,22 @@ object Hongguo {
         return Page(cards(page.items), page.hasMore, page.nextSkip)
     }
 
-    /** 详情：转成 ZYTV 的 Detail，每一集都是一个伪地址 */
+    /**
+     * 详情：转成 ZYTV 的 Detail，每一集都是一个伪地址。
+     * 选集一般不会变：本地有缓存就直接用（一天内），过期了再请求；请求失败时退回旧缓存。
+     */
     fun detail(item: SearchItem): Detail {
+        val sid = item.vodId
+        val cached = HongguoCache.detail(sid)
+        if (cached != null && HongguoCache.isFresh(cached.at, HongguoCache.DETAIL_TTL)) return cached.detail
+        return try {
+            fetchDetail(item).also { HongguoCache.saveDetail(sid, it) }
+        } catch (e: Exception) {
+            if (cached != null) cached.detail else throw e
+        }
+    }
+
+    private fun fetchDetail(item: SearchItem): Detail {
         val sid = item.vodId
         val result = Client.getEpisodes(sid)
         val meta = Json.optObj(result["meta"]) ?: emptyMap<String, Any>()
@@ -448,10 +488,13 @@ object Hongguo {
         }.take(4).joinToString(" / ")
         val status = Json.optStr(meta["status"], "")
         val heat = Json.optStr(meta["heat_text"], "").trim()
+        // 上游没有 series_title 时会拿剧 ID 当标题：这种「标题」不能用，退回卡片上的片名
+        val metaTitle = Json.optStr(meta["title"], "").trim()
+        val title = metaTitle.takeIf { it.isNotEmpty() && it != sid } ?: item.name
         return Detail(
             episodes = episodes,
             info = VideoInfo(
-                title = Json.optStr(meta["title"], item.name).ifBlank { item.name },
+                title = title,
                 cover = cleanUrl(Json.optStr(meta["cover"], item.pic)).ifBlank { item.pic },
                 desc = Json.optStr(meta["abstract"], "").ifBlank { item.remarks },
                 remarks = listOf(status, heat).filter { it.isNotBlank() }.joinToString(" · "),
@@ -496,6 +539,7 @@ object Hongguo {
     private val SEASON_CHINESE = Regex("第\\s*([一二两三四五六七八九十]{1,4})\\s*[季部]")
     private val SEASON_TAIL = Regex("[\\s（(【\\[]*第\\s*[0-9一二两三四五六七八九十]{1,4}\\s*[季部][\\s）)】\\]]*")
     private val seasonCache = HashMap<String, Pair<Long, List<Season>>>()
+    private val seasonLocks = HashMap<String, Any>()
 
     /** 片名里的季数：「第二季」「第2季」「第十一部」；没有返回 0 */
     fun seasonNumber(title: String): Int {
@@ -518,19 +562,34 @@ object Hongguo {
      * 成功拿到的结果按剧 ID 记在本地（同一部剧的每一季都记），内存里再缓存 10 分钟。
      */
     fun seasons(seriesId: String, title: String): List<Season> {
-        synchronized(seasonCache) {
+        if (seriesId.isEmpty()) return emptyList()
+        fun freshMemory(): List<Season>? = synchronized(seasonCache) {
             seasonCache[seriesId]?.let { (at, list) ->
-                if (System.currentTimeMillis() - at < 10 * 60_000L) return list
+                if (list.isNotEmpty() && System.currentTimeMillis() - at < 10 * 60_000L) list else null
             }
         }
-        val fromApi = runCatching { seasonsFromRelated(seriesId, title) }.getOrNull()
-        // 接口说没有别的季（或接口失败）时再用搜索兜一次；两边都失败才用本地记录
-        val list = fromApi?.takeIf { it.isNotEmpty() }
-            ?: runCatching { seasonsFromSearch(seriesId, title) }.getOrNull()?.takeIf { it.isNotEmpty() || fromApi == null }
-            ?: fromApi
-            ?: return storedSeasons(seriesId)
-        remember(seriesId, list)
-        return list
+        freshMemory()?.let { return it }
+        val lock = synchronized(seasonLocks) { seasonLocks.getOrPut(seriesId) { Any() } }
+        synchronized(lock) {
+            freshMemory()?.let { return it }
+            val disk = HongguoCache.seasons(seriesId)
+            if (disk != null && HongguoCache.isFresh(disk.at, HongguoCache.SEASON_TTL)) {
+                cacheMemory(seriesId, disk.list)
+                return disk.list
+            }
+            val fromApi = runCatching { seasonsFromRelated(seriesId, title) }.getOrNull()
+            // 接口说没有别的季（或接口失败）时再用搜索兜一次；两边都失败才用本地记录
+            val fromSearch = if (fromApi.isNullOrEmpty()) {
+                runCatching { seasonsFromSearch(seriesId, title) }.getOrNull()
+            } else null
+            val list = fromApi?.takeIf { it.isNotEmpty() }
+                ?: fromSearch?.takeIf { it.isNotEmpty() }
+                ?: disk?.list?.takeIf { it.isNotEmpty() }
+                ?: storedSeasons(seriesId)
+            if (list.isEmpty()) return list
+            remember(seriesId, list)
+            return list
+        }
     }
 
     private val relatedClient by lazy {
@@ -592,7 +651,9 @@ object Hongguo {
             }
         if (byNumber.values.none { it.id == seriesId }) {
             val n = seasonNumber(title).takeIf { it > 0 } ?: 1
-            if (byNumber[n] == null) byNumber[n] = Season(seriesId, title, n, "", 0)
+            // 同一季号撞车时当前这部优先：否则选集里会找不到正在看的这一季
+            val mine = found.values.firstOrNull { it.id == seriesId }
+            byNumber[n] = Season(seriesId, title, n, mine?.cover.orEmpty(), mine?.episodeCount ?: 0)
         }
         return byNumber.values.sortedBy { it.number }.takeIf { it.size >= 2 }.orEmpty()
     }
@@ -604,12 +665,16 @@ object Hongguo {
 
     private fun seasonPrefs() = appContext?.getSharedPreferences("hongguo_seasons", Context.MODE_PRIVATE)
 
-    private fun remember(seriesId: String, list: List<Season>) {
+    private fun cacheMemory(seriesId: String, list: List<Season>) {
         val now = System.currentTimeMillis()
         synchronized(seasonCache) {
             seasonCache[seriesId] = now to list
             list.forEach { seasonCache[it.id] = now to list }
         }
+    }
+
+    private fun remember(seriesId: String, list: List<Season>) {
+        cacheMemory(seriesId, list)
         if (list.isEmpty()) return
         val arr = org.json.JSONArray()
         list.forEach { s ->
@@ -620,6 +685,7 @@ object Hongguo {
         }
         val text = arr.toString()
         seasonPrefs()?.edit()?.apply { list.forEach { putString(it.id, text) } }?.apply()
+        HongguoCache.saveSeasons(seriesId, list)
     }
 
     private fun storedSeasons(seriesId: String): List<Season> {

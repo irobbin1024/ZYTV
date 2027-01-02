@@ -166,7 +166,8 @@ class PlayerActivity : Activity() {
     private var nextSeasonChecked = false
     /** 本季已经放完、下一季还在查：查到就立刻进 */
     private var pendingSeasonJump = false
-    private val seasonExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+    /** 分季 / 下一季查询用多线程：选集里的分季查询不会被后台预取下一季堵住 */
+    private val seasonExecutor = java.util.concurrent.Executors.newFixedThreadPool(3)
     private var sourceName = ""
     private var sourceUrl = ""
     private var vodId = ""
@@ -331,6 +332,13 @@ class PlayerActivity : Activity() {
         if (hasHongguo) {
             // 进程被回收后直接恢复到播放页时，首页那次初始化不存在，这里再做一次（幂等）
             runCatching { Hongguo.init(this) }
+            // 旧入口 / 历史记录可能没带剧 ID 或片名：从分集地址和详情缓存里补出来，选集才能查分季
+            if (vodId.isEmpty()) {
+                vodId = Hongguo.parseEpisodeUrl(urls.firstOrNull().orEmpty())?.first.orEmpty()
+            }
+            if (seriesTitle.isEmpty() && vodId.isNotEmpty()) {
+                seriesTitle = HongguoCache.detail(vodId)?.detail?.info?.title.orEmpty()
+            }
         }
         if (!isLive && urls.any { Quark.isQuark(it) }) Quark.init(this)
         if (urls.any { Bili.isBili(it) || Bili.isLive(it) }) Bili.init(this)
@@ -688,8 +696,8 @@ class PlayerActivity : Activity() {
         buildPicker(root)
 
         setContentView(root)
-        // 手机：按钮点一下就生效（不用先点一下拿焦点）
-        if (isPhone) Ui.clickOnFirstTap(root)
+        // 鼠标 / 触屏点一下就生效（不用先点一下拿焦点）：手机如此，电视接上鼠标也要这样
+        Ui.clickOnFirstTap(root)
 
         if (urls.isEmpty()) {
             Toast.makeText(this, "没有播放地址", Toast.LENGTH_SHORT).show()
@@ -1169,8 +1177,13 @@ class PlayerActivity : Activity() {
     }
 
     private fun loadPickerSeasons() {
-        if (vodId.isEmpty()) return
-        val sid = vodId
+        val sid = vodId.ifEmpty { Hongguo.parseEpisodeUrl(urls.firstOrNull().orEmpty())?.first.orEmpty() }
+        if (sid.isEmpty()) {
+            pickerSeasonsLoaded = true
+            if (pickerVisible) renderSeasonRow()
+            return
+        }
+        if (vodId.isEmpty()) vodId = sid
         val title = seriesTitle
         seasonExecutor.execute {
             val list = runCatching { Hongguo.seasons(sid, title) }.getOrDefault(emptyList())
@@ -1183,10 +1196,12 @@ class PlayerActivity : Activity() {
         }
     }
 
-    /** 选季一行：只有一季时不显示 */
+    /** 选季一行：只有一季时不显示。重建时把焦点还给正在选的那一季，避免焦点丢失后方向键没反应 */
     private fun renderSeasonRow() {
         val row = pickerSeasonRow ?: return
         val sc = pickerSeasonScroll ?: return
+        val focused = row.findFocus()
+        val focusedId = (focused as? View)?.let { pickerSeasons.getOrNull(row.indexOfChild(it))?.id }
         row.removeAllViews()
         if (pickerSeasons.size <= 1) {
             sc.visibility = if (!pickerSeasonsLoaded) View.VISIBLE else View.GONE
@@ -1200,18 +1215,33 @@ class PlayerActivity : Activity() {
             return
         }
         sc.visibility = View.VISIBLE
+        var focusTarget: View? = null
         pickerSeasons.forEach { season ->
             val active = season.id == pickerShownSeason
             val playing = season.id == vodId
-            row.addView(actionButton(season.label + if (playing) " · 在看" else "") {
+            // 正在播的这一季以播放器里的集数为准（接口返回的季列表里当前季可能没带集数）
+            val count = if (playing) urls.size else season.episodeCount
+            val label = season.label + (if (count > 0) " · $count 集" else "") + if (playing) " · 在看" else ""
+            val normal = Ui.bg(this@PlayerActivity, if (active) Ui.ACCENT else 0x33FFFFFF, Ui.R_BTN)
+            val focusedBg = Ui.bg(this@PlayerActivity, Ui.FOCUS, Ui.R_BTN)
+            val normalText = if (active) Ui.ON_ACCENT else Ui.TEXT
+            val btn = actionButton(label) {
                 selectPickerSeason(season)
             }.apply {
-                if (active) {
-                    background = Ui.bg(this@PlayerActivity, Ui.ACCENT, Ui.R_BTN)
-                    setTextColor(Ui.ON_ACCENT)
+                background = normal
+                setTextColor(normalText)
+                setOnFocusChangeListener { v, has ->
+                    v.background = if (has) focusedBg else normal
+                    (v as TextView).setTextColor(if (has) Ui.BG else normalText)
+                    v.animate().scaleX(if (has) 1.06f else 1f).scaleY(if (has) 1.06f else 1f).setDuration(120).start()
                 }
-            })
+            }
+            if (focused != null && (season.id == focusedId || (focusedId == null && active))) {
+                focusTarget = btn
+            }
+            row.addView(btn)
         }
+        if (focused != null) (focusTarget ?: row.getChildAt(0))?.requestFocus()
     }
 
     private fun selectPickerSeason(season: Hongguo.Season) {
@@ -3329,6 +3359,8 @@ class PlayerActivity : Activity() {
 
     /** 遥控器语音键：在播放页也能用，语音界面盖在视频上面，视频继续播 */
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // 键盘：空格 = 确认（转发成回车，和 OK / 回车一致）
+        KeyNav.remapSpace(event, this)?.let { return dispatchKeyEvent(it) }
         if (Voice.handleKey(this, event)) return true
         return super.dispatchKeyEvent(event)
     }

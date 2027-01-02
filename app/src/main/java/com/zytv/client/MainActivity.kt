@@ -268,9 +268,10 @@ class MainActivity : Activity() {
         root.setBackgroundColor(Ui.BG)
         setContentView(root)
         hideSystemUi()
+        // 鼠标 / 触屏点一下就生效（不用先点一下拿焦点）：手机如此，电视接上鼠标也要这样
+        Ui.clickOnFirstTap(root)
         if (isPhone) {
-            // 手机：点一下就生效；刘海 / 挖孔屏顶部让出安全区，顶栏不被摄像头挡住
-            Ui.clickOnFirstTap(root)
+            // 刘海 / 挖孔屏顶部让出安全区，顶栏不被摄像头挡住
             root.setOnApplyWindowInsetsListener { v, insets ->
                 val cut = if (android.os.Build.VERSION.SDK_INT >= 28) insets.displayCutout else null
                 v.setPadding(cut?.safeInsetLeft ?: 0, cut?.safeInsetTop ?: 0, cut?.safeInsetRight ?: 0, 0)
@@ -412,6 +413,8 @@ class MainActivity : Activity() {
      * 所以在派发之前判断：邻居不在同一个栏里，就直接吞掉按键。
      */
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // 键盘：空格 = 确认（转发成回车，和 OK / 回车一致；输入框里不转发）
+        KeyNav.remapSpace(event, this)?.let { return dispatchKeyEvent(it) }
         // 遥控器语音键 / 语音界面开着时的按键
         if (Voice.handleKey(this, event)) return true
         // 自带键盘的输入弹窗（刮削设置等）
