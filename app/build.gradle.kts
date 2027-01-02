@@ -51,6 +51,12 @@ android {
     }
 
     buildTypes {
+        debug {
+            // local.properties 配了固定 keystore 时 debug 包也用它签名：
+            // install-tv.sh / release.sh 都编 debug 包，换电脑后只要用同一把 keystore 就能直接覆盖安装，
+            // 不会因为各台电脑自动生成的 ~/.android/debug.keystore 不同而签名对不上、被迫卸载丢数据
+            if (hasSigning) signingConfig = signingConfigs.getByName("release")
+        }
         release {
             optimization {
                 enable = false

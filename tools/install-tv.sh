@@ -13,6 +13,8 @@
 #   bash tools/install-tv.sh --no-build          # 不重新编译，直接装上次的包
 #   bash tools/install-tv.sh --build-only        # 只编译 APK，不连电视、不安装（可加 --release）
 #                                                #   产物复制到 dist/ZYTV-<版本号>-debug.apk，方便拷 U 盘或发给别人
+#   bash tools/install-tv.sh --allow-uninstall   # 覆盖安装失败（例如签名变了）时，明确允许卸载重装
+#                                                #   会先尽量备份应用数据，装完再恢复；不加这个参数绝不会自动卸载
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -25,12 +27,14 @@ IP=""
 BUILD=1
 BUILD_ONLY=0
 RELEASE=0
+ALLOW_UNINSTALL=0
 FLAVOR_ARGS=()
 for a in "$@"; do
   case "$a" in
     --no-build) BUILD=0 ;;
     --build-only|-b) BUILD_ONLY=1 ;;
     --release) RELEASE=1; FLAVOR_ARGS=(-Pzytv.release=true) ;;
+    --allow-uninstall|--force-reinstall) ALLOW_UNINSTALL=1 ;;
     -*) die "未知参数：$a" ;;
     *) IP="$a" ;;
   esac
@@ -67,7 +71,8 @@ LAST_IP_FILE="$ROOT/.tv-ip"
 [ -z "$IP" ] && [ -f "$LAST_IP_FILE" ] && IP="$(cat "$LAST_IP_FILE")"
 [ -z "$IP" ] && die "请带上电视的 IP，例如：bash tools/install-tv.sh 192.168.1.50（电视 设置 → 网络 里能看到）"
 [[ "$IP" == *:* ]] || IP="$IP:5555"
-echo "${IP%:5555}" > "$LAST_IP_FILE"
+IP_ONLY="${IP%:5555}"
+echo "$IP_ONLY" > "$LAST_IP_FILE"
 
 # adb：优先用 local.properties 里的 SDK，其次 PATH
 SDK="$(grep -E '^sdk.dir=' local.properties 2>/dev/null | cut -d= -f2- || true)"
@@ -93,11 +98,65 @@ echo "    已连接：$("$ADB" -s "$IP" shell getprop ro.product.model | tr -d '
 [ "$BUILD" = 1 ] && build_apk
 [ -f "$APK" ] || die "没找到 ${APK}，先编译"
 
+PKG="com.zytv.client"
+
 say "安装 ZYTV（$(du -h "$APK" | cut -f1)）"
-if ! "$ADB" -s "$IP" install -r "$APK"; then
-  echo "    覆盖安装失败（常见原因：电视上已有同包名、但签名不同的 ZYTV）→ 卸载旧版后重装"
-  "$ADB" -s "$IP" uninstall com.zytv.client || true
-  "$ADB" -s "$IP" install "$APK"
+INSTALL_OUT=""
+# -r 覆盖安装；-d 允许版本号比电视上已装的低（否则测旧分支时会触发卸载重装）
+if INSTALL_OUT="$("$ADB" -s "$IP" install -r -d "$APK" 2>&1)"; then
+  printf '%s\n' "$INSTALL_OUT"
+else
+  printf '%s\n' "$INSTALL_OUT"
+  # 覆盖安装失败时绝不能悄悄卸载旧版：adb uninstall 会清掉 /data/data 下的全部配置、
+  # 片源、媒体库、追剧收藏和播放进度。这里先说明原因；只有明确加 --allow-uninstall 才卸载重装。
+  if printf '%s' "$INSTALL_OUT" | grep -qiE 'UPDATE_INCOMPATIBLE|signatures do not match|INCONSISTENT_CERTIFICATES'; then
+    echo "    原因：电视上已装的 ZYTV 和这个 APK 签名不一致（INSTALL_FAILED_UPDATE_INCOMPATIBLE）。"
+    echo "    常见触发：换了电脑 / 重装系统后 ~/.android/debug.keystore 重新生成了；"
+    echo "              装过别人用别的签名打的包；debug 包和用别的 keystore 签的包混装。"
+    echo "    想保留数据继续覆盖：找回原来的 ~/.android/debug.keystore 再编译；或者先同步/记好配置。"
+  elif printf '%s' "$INSTALL_OUT" | grep -qiE 'VERSION_DOWNGRADE'; then
+    echo "    原因：这个 APK 的版本号比电视上已装的低（INSTALL_FAILED_VERSION_DOWNGRADE）。"
+  elif printf '%s' "$INSTALL_OUT" | grep -qiE 'INSUFFICIENT_STORAGE|NO_SPACE'; then
+    echo "    原因：电视存储空间不足（INSTALL_FAILED_INSUFFICIENT_STORAGE）。"
+  else
+    echo "    覆盖安装失败，原因见上面的 adb 输出。"
+  fi
+  if [ "$ALLOW_UNINSTALL" != 1 ]; then
+    echo "    为了不丢配置，脚本不会自动卸载旧版（电视上的 ZYTV 和数据都还在）。"
+    echo "    确认要「卸载旧版 → 装新版」时，明确加 --allow-uninstall 重试："
+    echo "      bash tools/install-tv.sh $IP_ONLY --no-build --allow-uninstall"
+    echo "      （会先尽量用 run-as 备份应用数据，装完再恢复；只有 debuggable 包能备份）"
+    die "已取消安装（未改动电视上的 ZYTV）"
+  fi
+
+  # 用户明确允许卸载：先备份应用数据（debug 包 debuggable，可用 run-as），再卸载 / 安装 / 恢复
+  BACKUP="$ROOT/app/build/tv-data-backup.tar"
+  mkdir -p "$(dirname "$BACKUP")"
+  HAD_BACKUP=0
+  if "$ADB" -s "$IP" shell run-as "$PKG" true >/dev/null 2>&1; then
+    echo "    备份电视上的 ZYTV 应用数据…"
+    if "$ADB" -s "$IP" exec-out run-as "$PKG" sh -c "cd /data/data/$PKG && tar cf - shared_prefs files databases no_backup 2>/dev/null || true" > "$BACKUP" && [ -s "$BACKUP" ]; then
+      HAD_BACKUP=1
+      echo "    已备份：$BACKUP（$(du -h "$BACKUP" | cut -f1)）"
+    else
+      rm -f "$BACKUP"
+      echo "    没备份到应用数据（继续卸载会丢原有配置）"
+    fi
+  else
+    echo "    当前安装包不是 debuggable（或系统不支持 run-as），无法自动备份；继续卸载会丢原有配置"
+  fi
+  echo "    卸载旧版…"
+  "$ADB" -s "$IP" uninstall "$PKG" >/dev/null || true
+  echo "    安装新版…"
+  "$ADB" -s "$IP" install "$APK" || die "卸载后重新安装失败，请检查 APK 是否有效"
+  if [ "$HAD_BACKUP" = 1 ]; then
+    echo "    恢复应用数据…"
+    if "$ADB" -s "$IP" shell "run-as $PKG sh -c 'cd /data/data/$PKG && tar xf -'" < "$BACKUP"; then
+      echo "    数据已恢复（备份文件仍保留在 $BACKUP）"
+    else
+      echo "    自动恢复失败，备份文件还在：$BACKUP"
+    fi
+  fi
 fi
 
 # 记下装到电视上的是哪个提交：release.sh 用它确认「发布的版本在电视上试过」
